@@ -156,8 +156,8 @@ The sections below explain every step and setting in detail.
    ```
 2. Clone the repository:
    ```
-   git clone https://github.com/Fahim59/perf-agent.git
-   cd perf-agent
+   git clone https://github.com/Fahim59/Performance_Test_Agent.git
+   cd Performance_Test_Agent
    ```
 3. In the same folder, run:
    ```
