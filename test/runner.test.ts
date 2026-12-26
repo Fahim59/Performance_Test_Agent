@@ -1,0 +1,779 @@
+import { Environment, healthCheckUrl } from "../src/schema/environment.js";
+import { validationStatus } from "../src/precheck.js";
+import type { ValidationVerdict } from "../src/run/smoke.js";
+import { describe, it, expect } from "vitest";
+import { readFileSync, mkdirSync, mkdtempSync, writeFileSync, existsSync, readdirSync, utimesSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { paths, useProject, initProject, projectContents, removeProject, projectFile, projectRoot } from "../src/util/paths.js";
+import { Profile, profileName, observedJourney } from "../src/schema/profile.js";
+import { validateYamlText } from "../src/schema/load.js";
+import { toK6Options, vuSizing, mixedScript } from "../src/mapping/k6.js";
+import { buildTimeline, expectedJourneys, resolveObservePhases, phaseAt, defaultObservePhases } from "../src/phases.js";
+import { parseDuration } from "../src/util/duration.js";
+import { Stats } from "../src/run/stats.js";
+import { proposeVerdict, TOOLING, finalVerdict, type ReportData } from "../src/report/summarize.js";
+import { compareRuns } from "../src/report/compare.js";
+import { silenceMs } from "../src/run/watch.js";
+import { thresholdRow } from "../src/report/summary.js";
+import { parseLogLine } from "../src/run/k6.js";
+import { buildChromePlan } from "../src/chrome/plan.js";
+import { lintChromeSteps } from "../src/validate.js";
+import { assembleObservation, keepScreenshot } from "../src/chrome/observation.js";
+import { ChromeSteps } from "../src/schema/journey.js";
+
+const projectsDir = mkdtempSync(join(tmpdir(), "perf-projects-"));
+initProject("demo", projectsDir);
+useProject("demo", projectsDir);
+
+const tpl = (t: string) =>
+  readFileSync(`templates/profiles/${t}.yaml`, "utf8").replace("journey: CHANGE_ME", "journey: demo").replace("environment: CHANGE_ME", "environment: env");
+
+const mixedTpl = () =>
+  readFileSync("templates/profiles/mixed.yaml", "utf8")
+    .replace("name: CHANGE_ME", "name: shop_mix")
+    .replace("environment: CHANGE_ME", "environment: env")
+    .replace("journey: CHANGE_ME_1,", "journey: browse,")
+    .replace("journey: CHANGE_ME_2,", "journey: checkout,")
+    .replace("  journey: CHANGE_ME_2", "  journey: checkout");
+
+/** Load template with the `load:` block replaced. */
+const loadWith = (block: string) => tpl("load").replace(/^load:\n[\s\S]*?(?=^# Phases)/m, `load:\n${block}\n`);
+
+const parse = (text: string) => {
+  const r = validateYamlText(text, Profile);
+  if (!r.ok) throw new Error(JSON.stringify(r.errors));
+  return r.value;
+};
+
+describe("durations", () => {
+  it("parses friendly durations", () => {
+    expect(parseDuration("30s")).toBe(30);
+    expect(parseDuration("2m")).toBe(120);
+    expect(parseDuration("1m30s")).toBe(90);
+    expect(parseDuration(45)).toBe(45);
+    expect(() => parseDuration("two minutes")).toThrow();
+  });
+});
+
+describe("projects", () => {
+  it("selects only an existing, named project and keeps the previous one on error", () => {
+    expect(() => useProject(undefined, projectsDir)).toThrow("missing --project <name>. Projects: demo");
+    expect(() => useProject("other", projectsDir)).toThrow('unknown project "other"');
+    expect(() => useProject("..", projectsDir)).toThrow("unknown project");
+    expect(paths.run("r1")).toBe(join(projectsDir, "demo", "runs", "r1"));
+  });
+  it("init-project creates the files to fill in, never overwrites, rejects path names", () => {
+    expect(existsSync(paths.environment("demo"))).toBe(true);
+    expect(() => initProject("demo", projectsDir)).toThrow("already exists");
+    expect(() => initProject("../x", projectsDir)).toThrow("usage");
+  });
+  it("remove-project deletes only the named, confirmed project, and never during a test", () => {
+    const dir = mkdtempSync(join(tmpdir(), "perf-remove-"));
+    for (const n of ["shop", "shop2"]) initProject(n, dir);
+    const run = join(dir, "shop", "runs", "r1");
+    mkdirSync(run, { recursive: true });
+    const status = join(run, "status.json");
+    writeFileSync(status, '{"state":"running"}');
+    expect(projectContents("shop", dir).find((c) => c.entry === "runs/")).toMatchObject({ files: 1, bytes: 19 });
+
+    for (const confirm of [undefined, "", "shop2", "SHOP"]) expect(() => removeProject("shop", confirm, dir)).toThrow("nothing deleted");
+    for (const bad of ["..", ".", "", "shop/runs", "other"]) expect(() => removeProject(bad, bad, dir)).toThrow("nothing deleted");
+    expect(() => removeProject("shop", "shop", dir)).toThrow("a test is running");
+    expect(existsSync(status)).toBe(true);
+
+    utimesSync(status, new Date(0), new Date(0)); // a crashed run must not block removal forever
+    removeProject("shop", "shop", dir);
+    expect(readdirSync(dir)).toEqual(["shop2"]);
+    expect(projectContents("shop2", dir).length).toBeGreaterThan(0);
+  });
+  it("profile paths stay inside the selected project", () => {
+    const f = join(projectRoot(), "profiles", "a", "load.yaml");
+    expect(projectFile("profiles/a/load.yaml")).toBe(f);
+    expect(projectFile(f)).toBe(f);
+    expect(() => projectFile(join(projectsDir, "other", "profiles", "a", "load.yaml"))).toThrow("not inside project");
+  });
+});
+
+describe("templates", () => {
+  for (const t of ["load", "stress", "spike", "custom"]) it(`${t} template is valid once journey/env are set`, () => expect(parse(tpl(t)).test_type).toBe(t));
+  it("mixed template is valid once name/env/journeys are set", () => expect(parse(mixedTpl()).test_type).toBe("mixed"));
+  it("mixed template placeholders fail validation until edited", () => {
+    const r = validateYamlText(readFileSync("templates/profiles/mixed.yaml", "utf8").replace("environment: CHANGE_ME", "environment: env"), Profile);
+    expect(r.ok).toBe(false);
+  });
+});
+
+describe("defaults", () => {
+  it("fills every nested default when a profile leaves the sections out", () => {
+    const p = parse("test_type: load\njourney: demo\nenvironment: env\nload: { journeys_per_minute: 10, duration: 1m }\nthresholds: { response_time: { p95_ms: 800 }, business_success_rate_percent: 99 }");
+    expect(p.load_tolerance).toEqual({ min_achieved_percent: 90, max_dropped_percent: 5 });
+    expect(p.virtual_users).toEqual({ expected_journey_seconds: 5 });
+    expect(p.browser_observation).toEqual({ enabled: true, journeys_per_phase: 1, max_wait_for_result: 30, max_steps: 20, settle: 30 });
+    expect(p.live_summary_every).toBe(30);
+    const e = Environment.parse({ name: "e", base_url: "https://x.test", max_journeys_per_minute: 1 });
+    expect(e.health_check).toEqual([{ path: "/", expect_status: 200, timeout_seconds: 10 }]);
+  });
+});
+
+describe("friendly errors", () => {
+  it("names a missing value and a value of the wrong type differently", () => {
+    const msg = (load: string) => {
+      const r = validateYamlText(tpl("spike").replace(/peak_rate: \d+/, load), Profile);
+      return r.ok ? "" : r.errors.map((e) => `${e.path}: ${e.message}`).join("; ");
+    };
+    expect(msg("")).toContain("spike.peak_rate: required value is missing");
+    expect(msg("peak_rate: fast")).toContain("peak_rate must be a whole number");
+  });
+  it("points at typos with a suggestion and a line number", () => {
+    const r = validateYamlText(tpl("load").replace("journeys_per_minute: 30", "journey_per_minute: 30"), Profile);
+    expect(r.ok).toBe(false);
+    if (r.ok) return;
+    const typo = r.errors.find((e) => e.message.includes("journey_per_minute"));
+    expect(typo?.message).toContain('did you mean "journeys_per_minute"');
+    expect(typo?.line).toBeGreaterThan(5);
+  });
+  it("rejects fractional rates and bad durations", () => {
+    const r = validateYamlText(tpl("load").replace("journeys_per_minute: 30", "journeys_per_minute: 2.5").replace("duration: 5m", "duration: five"), Profile);
+    expect(r.ok).toBe(false);
+    if (!r.ok) expect(r.errors.map((e) => e.path)).toEqual(expect.arrayContaining(["load.journeys_per_minute", "load.duration"]));
+  });
+  it("rejects unknown test_type", () => {
+    const r = validateYamlText(tpl("load").replace("test_type: load", "test_type: soak"), Profile);
+    expect(r.ok).toBe(false);
+  });
+});
+
+describe("load mapping", () => {
+  const p = parse(tpl("load"));
+  const o = toK6Options(p, "r1");
+  it("uses constant-arrival-rate for steady, ramping for warmup", () => {
+    expect(o.scenarios.steady).toMatchObject({ executor: "constant-arrival-rate", rate: 30, timeUnit: "1m", duration: "300s", startTime: "30s" });
+    expect(o.scenarios.warmup).toMatchObject({ executor: "ramping-arrival-rate", startRate: 0, stages: [{ duration: "30s", target: 30 }] });
+  });
+  it("maps thresholds", () => {
+    expect(o.thresholds["http_req_duration{kind:measured}"]).toEqual(["p(95)<800", "p(99)<1500"]);
+    expect(o.thresholds.business_success).toEqual(["rate>=0.99"]);
+    expect(o.thresholds.http_req_failed).toEqual(["rate<=0.01"]);
+  });
+  it("sizes VUs from peak rate x journey time", () => {
+    expect(vuSizing(p, buildTimeline(p))).toEqual({ preAllocatedVUs: 4, maxVUs: 10 });
+  });
+});
+
+describe("stress mapping", () => {
+  const p = parse(tpl("stress"));
+  const tl = buildTimeline(p);
+  it("builds steps up to max_rate with ramps between", () => {
+    expect(tl.phases.filter((x) => x.name.startsWith("step_")).map((x) => x.rate_to)).toEqual([10, 20, 30, 40, 50, 60]);
+    expect(tl.phases[1]).toMatchObject({ name: "ramp_to_step_2", kind: "ramp", rate_from: 10, rate_to: 20 });
+    expect(tl.total_s).toBe(6 * 120 + 5 * 10);
+  });
+  it("uses ramping-arrival-rate", () => {
+    const s = toK6Options(p, "r").scenarios.stress as any;
+    expect(s.executor).toBe("ramping-arrival-rate");
+    expect(s.startRate).toBe(10);
+    expect(s.stages.slice(0, 3)).toEqual([{ duration: "120s", target: 10 }, { duration: "10s", target: 20 }, { duration: "120s", target: 20 }]);
+  });
+  it("resolves aliases", () => {
+    expect(resolveObservePhases(tl, ["first_step", "last_step", "bogus"])).toEqual({ phases: ["step_1", "step_6"], unknown: ["bogus"] });
+  });
+});
+
+describe("spike mapping", () => {
+  const p = parse(tpl("spike"));
+  const tl = buildTimeline(p);
+  it("has normal, ramp_up, peak, ramp_down, recovery", () => {
+    expect(tl.phases.map((x) => x.name)).toEqual(["normal", "ramp_up", "peak", "ramp_down", "recovery"]);
+    expect((toK6Options(p, "r").scenarios.spike as any).stages).toEqual([
+      { duration: "60s", target: 10 },
+      { duration: "20s", target: 60 },
+      { duration: "60s", target: 60 },
+      { duration: "20s", target: 10 },
+      { duration: "120s", target: 10 },
+    ]);
+  });
+  it("integrates expected journeys over ramps", () => {
+    expect(expectedJourneys(tl, 0, 60)).toBeCloseTo(10);
+    expect(expectedJourneys(tl, 60, 80)).toBeCloseTo(((10 + 60) / 2) * (20 / 60));
+    expect(phaseAt(tl, 90)?.name).toBe("peak");
+  });
+});
+
+describe("reachability", () => {
+  const p = parse(tpl("load").replace("  warmup: 30s", ""));
+  const tl = buildTimeline(p);
+  it("flags load not reached below tolerance", () => {
+    const s = new Stats(tl, p.load_tolerance);
+    for (let i = 0; i < 25; i++) s.add({ metric: "journey_started", t: i * 2.4, value: 1, tags: {} });
+    const w = s.window(0, 60);
+    expect(w.achieved_percent).toBeCloseTo(83.3, 0);
+    expect(w.reached).toBe(false);
+    for (let i = 0; i < 4; i++) s.add({ metric: "journey_started", t: 59, value: 1, tags: {} });
+    expect(s.window(0, 60).reached).toBe(true);
+  });
+  it("the last phase includes journeys that time out after it ended, an earlier phase does not", () => {
+    const tl = buildTimeline(parse(tpl("spike")));
+    const s = new Stats(tl, { min_achieved_percent: 90, max_dropped_percent: 5 });
+    const late = tl.total_s + 25;
+    s.add({ metric: "http_req_duration", t: late, value: 30000, tags: { kind: "measured" } });
+    s.add({ metric: "business_success", t: late, value: 0, tags: {} });
+    s.add({ metric: "http_req_failed", t: late, value: 1, tags: {} });
+    expect(s.phaseStats("recovery")).toMatchObject({ business_failed: 1, http_failed: 1, p95_ms: 30000 });
+    expect(s.phaseStats("peak")).toMatchObject({ business_failed: 0, http_failed: 0, p95_ms: null });
+  });
+  it("only measured requests count for latency", () => {
+    const s = new Stats(tl, p.load_tolerance);
+    s.add({ metric: "http_req_duration", t: 1, value: 100, tags: { kind: "measured" } });
+    s.add({ metric: "http_req_duration", t: 1, value: 9000, tags: { kind: "setup" } });
+    expect(s.window(0, 10).p95_ms).toBe(100);
+  });
+});
+
+describe("log parsing", () => {
+  it("reads T0 and results from k6 json logs", () => {
+    expect(parseLogLine('{"level":"info","msg":"PERF_T0 1700000000000","source":"console"}').t0).toBe(1700000000000);
+    expect(parseLogLine('{"level":"info","msg":"PERF_RESULT {\\"ok\\":true,\\"result\\":1,\\"failures\\":[],\\"ms\\":5}"}').result?.ok).toBe(true);
+  });
+});
+
+describe("verdict proposal", () => {
+  const base = (): ReportData =>
+    ({
+      state: "finished",
+      k6_exit_code: 0,
+      test_type: "load",
+      thresholds: [{ metric: "business_success", rule: "rate>=0.99", ok: true, actual: "100%" }],
+      load: { phases: [{ name: "steady", reached: true, achieved_percent: 99, dropped_percent: 0 }] },
+      observations: { planned_phases: ["steady"], total: 1, complete: 1, incomplete: 0, skipped: [], browser_limit_s: null, worst_measured_s: 1, list: [{ obs_id: "o", status: "complete" }] },
+    }) as any;
+  it("says why when the journey script stopped the run", () => {
+    const v = proposeVerdict({ ...base(), state: "failed", k6_exit_code: 108, k6_errors: ["login refused"] });
+    expect(v.verdict).toBe("INCONCLUSIVE");
+    expect(v.reasons.join("; ")).toContain("stopped the run: login refused");
+  });
+  it("PASS when everything holds", () => expect(proposeVerdict(base()).verdict).toBe("PASS"));
+  it("PASS with a note when a browser journey ran outside the phase it was planned for", () => {
+    const d = base();
+    d.observations.list = [{ obs_id: "peak-1", status: "complete", phase_requested: "peak", phases_spanned: ["ramp_down", "recovery"] } as any];
+    const v = proposeVerdict(d);
+    expect(v.verdict).toBe("PASS");
+    expect(v.reasons.join("; ")).toContain("browser not fully measured in peak: observation peak-1 ran in ramp_down and recovery");
+    d.thresholds[0].ok = false;
+    expect(proposeVerdict(d).verdict).toBe("FAIL");
+  });
+  it("PASS when the browser journey stayed inside its phase", () => {
+    const d = base();
+    d.observations.list = [{ obs_id: "steady-1", status: "complete", phase_requested: "steady", phases_spanned: ["steady"] } as any];
+    expect(proposeVerdict(d).verdict).toBe("PASS");
+  });
+  it("INCONCLUSIVE when load not reached, even if thresholds pass", () => {
+    const d = base();
+    d.load.phases[0].reached = false;
+    expect(proposeVerdict(d).verdict).toBe("INCONCLUSIVE");
+  });
+  it("FAIL on threshold or incomplete observation", () => {
+    const d = base();
+    d.thresholds[0].ok = false;
+    expect(proposeVerdict(d).verdict).toBe("FAIL");
+    const e = base();
+    (e.observations.list[0] as any).status = "incomplete";
+    expect(proposeVerdict(e).verdict).toBe("FAIL");
+  });
+  const phase = (name: string, target: number, o = {}) => ({
+    name, target_from: target, target_to: target, reached: true, achieved_percent: 100, dropped_percent: 0,
+    avg_ms: 100, p95_ms: 200, p99_ms: 300, measured_total: 200, business_total: 100, business_failed: 0, http_total: 200, http_failed: 0, ...o,
+  });
+  const limits = { thresholds: { response_time: { p95_ms: 800 }, business_success_rate_percent: 99, http_error_rate_max_percent: 1 } };
+  const stress = (...phases: unknown[]) => Object.assign(base(), { test_type: "stress", profile: limits, load: { phases } }) as ReportData;
+  it("FAIL when a threshold broke and the load was not reached: a collapsed system is not 'unknown'", () => {
+    const d = base();
+    d.load.phases[0].reached = false;
+    d.thresholds[0].ok = false;
+    expect(proposeVerdict(d).verdict).toBe("FAIL");
+  });
+  it("FAIL when one step breaks a limit that the whole run hides, and names the capacity", () => {
+    const v = proposeVerdict(stress(phase("step_1", 60), phase("step_2", 120), phase("step_3", 180, { p95_ms: 1200 })));
+    expect(v.verdict).toBe("FAIL");
+    expect(v.reasons.join("; ")).toContain("limit broken in step_3: p95 1200ms (limit 800ms)");
+    expect(v.reasons.join("; ")).toContain("held up to step_2 (120/min); first broken at step_3 (180/min)");
+    expect(proposeVerdict(stress(phase("step_1", 60, { business_failed: 3 }))).verdict).toBe("FAIL");
+  });
+  it("names no capacity when a higher step held after a lower one broke", () => {
+    const r = proposeVerdict(stress(phase("step_1", 60), phase("step_2", 120, { p95_ms: 1200 }), phase("step_3", 180), phase("step_4", 240, { p95_ms: 1200 }))).reasons.join("; ");
+    expect(r).toContain("no clear capacity. Limits or load broke at step_2 (120/min), step_4 (240/min), but higher steps up to step_3 (180/min) held");
+    expect(r).not.toContain("held up to");
+  });
+  it("notes a browser step that passed but took longer than its max wait", () => {
+    const d = base();
+    const rec = JSON.stringify({ id: "open", result: "ok", started_at_ms: 1, ended_at_ms: 22584, duration_ms: 22583, success: true });
+    const plan = { mode: "observe", steps: [{ n: 1, id: "open", kind: "measured", do: "", commits: false, max_wait_ms: 20000 }] } as any;
+    d.observations.list = [{ ...assembleObservation({ obs_id: "s-1", phase_requested: "steady", outputs: [rec] }, plan), phases_spanned: ["steady"] } as any];
+    const v = proposeVerdict(d);
+    expect(v.verdict).toBe("PASS");
+    expect(v.reasons.join("; ")).toContain("browser step open in s-1 took 22.6s, over its 20s max wait");
+  });
+  it("per-phase limits skip ramps, tiny samples and a single failure", () => {
+    const v = proposeVerdict(stress(phase("step_1", 60, { p95_ms: 1200, measured_total: 10, business_total: 5, business_failed: 1 }), phase("ramp_to_step_2", 120, { target_from: 60, p95_ms: 1200 }), phase("step_2", 120)));
+    expect(v.verdict).toBe("PASS");
+    expect(v.reasons.join("; ")).toContain("no breaking point found up to step_2");
+  });
+  it("shows a 100% success rule as 100%, not 1%", () => {
+    expect(thresholdRow({ metric: "business_success", rule: "rate>=1", ok: true, actual: "" })[1]).toBe("At least 100%");
+    expect(thresholdRow({ metric: "business_success", rule: "rate>=0.995", ok: true, actual: "" })[1]).toBe("At least 99.5%");
+  });
+  it("INCONCLUSIVE when k6 did not finish", () => {
+    const d = base();
+    d.state = "failed";
+    expect(proposeVerdict(d).verdict).toBe("INCONCLUSIVE");
+  });
+});
+
+describe("load options B, C, D (virtual users)", () => {
+  it("B: users + duration -> constant-vus, warmup -> ramping-vus", () => {
+    const p = parse(loadWith("  users: 20\n  duration: 5m\n  warmup: 30s"));
+    const o = toK6Options(p, "r");
+    expect(o.scenarios.warmup).toMatchObject({ executor: "ramping-vus", startVUs: 0, stages: [{ duration: "30s", target: 20 }] });
+    expect(o.scenarios.steady).toMatchObject({ executor: "constant-vus", vus: 20, duration: "300s", startTime: "30s" });
+    expect(buildTimeline(p)).toMatchObject({ unit: "users", peak_rate: 20, total_s: 330 });
+  });
+  it("C: users + iterations -> shared-iterations with default max_duration 10m", () => {
+    const p = parse(loadWith("  users: 20\n  iterations: 500"));
+    expect(toK6Options(p, "r").scenarios.steady).toMatchObject({ executor: "shared-iterations", vus: 20, iterations: 500, maxDuration: "600s" });
+    expect(buildTimeline(p)).toMatchObject({ iterations: 500, open_ended: true, total_s: 600 });
+  });
+  it("D: users + iterations_per_user -> per-vu-iterations", () => {
+    const p = parse(loadWith("  users: 4\n  iterations_per_user: 25\n  max_duration: 2m"));
+    expect(toK6Options(p, "r").scenarios.steady).toMatchObject({ executor: "per-vu-iterations", vus: 4, iterations: 25, maxDuration: "120s" });
+    expect(buildTimeline(p).iterations).toBe(100);
+  });
+  it("rejects mixed-up combinations with a clear message", () => {
+    const msgs = (block: string) => {
+      const r = validateYamlText(loadWith(block), Profile);
+      return r.ok ? [] : r.errors.map((e) => e.message);
+    };
+    expect(msgs("  journeys_per_minute: 10\n  users: 5\n  duration: 1m").join()).toContain("exactly ONE of journeys_per_minute");
+    expect(msgs("  users: 5\n  duration: 1m\n  iterations: 10").join()).toContain("exactly ONE of duration, iterations");
+    expect(msgs("  users: 5\n  iterations: 10\n  warmup: 10s").join()).toContain("warmup works only with a duration");
+    expect(msgs("  journeys_per_minute: 10\n  iterations: 10").join()).toContain("iterations work only with users");
+  });
+  it("users reachability compares active VUs with target", () => {
+    const p = parse(loadWith("  users: 10\n  duration: 1m"));
+    const s = new Stats(buildTimeline(p), p.load_tolerance);
+    for (let t = 0; t < 30; t++) s.add({ metric: "vus", t, value: 10, tags: {} });
+    expect(s.window(0, 30)).toMatchObject({ reached: true, active_users: 10, target_users: 10 });
+    const s2 = new Stats(buildTimeline(p), p.load_tolerance);
+    for (let t = 0; t < 30; t++) s2.add({ metric: "vus", t, value: 6, tags: {} });
+    expect(s2.window(0, 30).reached).toBe(false);
+  });
+  it("iteration modes are reached only if every planned journey started", () => {
+    const p = parse(loadWith("  users: 2\n  iterations: 10\n  max_duration: 1m"));
+    const s = new Stats(buildTimeline(p), p.load_tolerance);
+    for (let t = 0; t < 9; t++) s.add({ metric: "vus", t, value: 2, tags: {} }), s.add({ metric: "journey_started", t, value: 1, tags: {} });
+    expect(s.phaseStats("steady")).toMatchObject({ reached: false, planned_iterations: 10, started: 9 });
+    s.add({ metric: "journey_started", t: 9, value: 1, tags: {} });
+    expect(s.phaseStats("steady").reached).toBe(true);
+  });
+  it("iteration runs that end before k6 samples `vus` are judged on journeys alone", () => {
+    const p = parse(loadWith("  users: 3\n  iterations: 30"));
+    const s = new Stats(buildTimeline(p), p.load_tolerance);
+    for (let i = 0; i < 30; i++) s.add({ metric: "journey_started", t: i / 100, value: 1, tags: {} });
+    expect(s.phaseStats("steady")).toMatchObject({ reached: true, achieved_percent: 100, active_users: null });
+  });
+});
+
+describe("custom stages", () => {
+  it("rate unit -> one ramping-arrival-rate with named phases", () => {
+    const p = parse(tpl("custom"));
+    const tl = buildTimeline(p);
+    expect(tl.phases.map((x) => x.name)).toEqual(["ramp_up", "hold", "ramp_up_2", "hold_2", "ramp_down"]);
+    const s = toK6Options(p, "r").scenarios.custom as any;
+    expect(s).toMatchObject({ executor: "ramping-arrival-rate", startRate: 0, timeUnit: "1m" });
+    expect(s.stages[0]).toEqual({ duration: "120s", target: 30 });
+    expect(defaultObservePhases(tl, "custom")).toEqual(["hold_2"]);
+  });
+  it("users unit -> ramping-vus", () => {
+    const p = parse(tpl("custom").replace("unit: journeys_per_minute", "unit: users"));
+    expect(toK6Options(p, "r").scenarios.custom).toMatchObject({ executor: "ramping-vus", startVUs: 0 });
+  });
+  it("unnamed stages get stage_N; duplicate names are rejected", () => {
+    const base = tpl("custom").replace(/  stages:\n[\s\S]*?(?=\n# Phases)/, "  stages:\n    - { duration: 1m, target: 5 }\n    - { duration: 1m, target: 5 }");
+    expect(buildTimeline(parse(base)).phases.map((x) => x.name)).toEqual(["stage_1", "stage_2"]);
+    const dup = tpl("custom").replace("name: hold_2,", "name: hold,   ");
+    expect(validateYamlText(dup, Profile).ok).toBe(false);
+  });
+});
+
+describe("mixed journeys", () => {
+  const p = parse(mixedTpl());
+  const o = toK6Options(p, "r");
+  it("one warmup + steady scenario per journey, tagged and exec'd separately", () => {
+    expect(Object.keys(o.scenarios)).toEqual(["browse_warmup", "browse_steady", "checkout_warmup", "checkout_steady"]);
+    expect(o.scenarios.checkout_steady).toMatchObject({ executor: "constant-arrival-rate", rate: 18, exec: "j_checkout", tags: { pj: "checkout" } });
+  });
+  it("thresholds apply to the mix and to every journey", () => {
+    expect(o.thresholds["http_req_duration{kind:measured,pj:browse}"]).toEqual(o.thresholds["http_req_duration{kind:measured}"]);
+    expect(o.thresholds["business_success{pj:checkout}"]).toBeDefined();
+  });
+  it("generated entry script imports each journey", () => {
+    const js = mixedScript(p);
+    expect(js).toContain("import { journey as j_browse } from '../../journeys/browse/k6.js';");
+    expect(js).toContain("export { j_browse, j_checkout };");
+  });
+  it("timeline sums journeys; names and observed journey resolve", () => {
+    const tl = buildTimeline(p);
+    expect(tl.peak_rate).toBe(60);
+    expect(tl.parts?.map((x) => x.timeline.peak_rate)).toEqual([42, 18]);
+    expect([profileName(p), observedJourney(p)]).toEqual(["shop_mix", "checkout"]);
+  });
+  it("the mix is reached only if every journey reached its own rate", () => {
+    const tl = buildTimeline(p);
+    const s = new Stats(tl, p.load_tolerance);
+    // steady starts at 30s; 60s window: browse expects 42, checkout 18
+    for (let i = 0; i < 42; i++) s.add({ metric: "journey_started", t: 30 + i, value: 1, tags: { pj: "browse" } });
+    for (let i = 0; i < 10; i++) s.add({ metric: "journey_started", t: 30 + i, value: 1, tags: { pj: "checkout" } });
+    expect(s.window(30, 90, "browse").reached).toBe(true);
+    expect(s.window(30, 90, "checkout").reached).toBe(false);
+    expect(s.window(30, 90).reached).toBe(false);
+  });
+  it("rejects mixing users and journeys_per_minute, and duplicates", () => {
+    const bad = mixedTpl().replace("journey: checkout, journeys_per_minute: 18", "journey: checkout, users: 5");
+    expect(validateYamlText(bad, Profile).ok).toBe(false);
+    const dup = mixedTpl().replace("journey: checkout,", "journey: browse,");
+    expect(validateYamlText(dup, Profile).ok).toBe(false);
+  });
+});
+
+describe("evaluation rules added after the first demo run", () => {
+  const base = (): ReportData =>
+    ({
+      state: "finished",
+      k6_exit_code: 0,
+      test_type: "load",
+      thresholds: [{ metric: "business_success", rule: "rate>=0.99", ok: true, actual: "100%" }],
+      load: { phases: [{ name: "warmup", reached: false, achieved_percent: 50, dropped_percent: 0 }, { name: "steady", reached: true, achieved_percent: 104, dropped_percent: 0 }] },
+      observations: { planned_phases: ["steady"], total: 1, complete: 1, incomplete: 0, skipped: [], browser_limit_s: null, worst_measured_s: 1, list: [{ obs_id: "o", status: "complete" }] },
+    }) as any;
+  it("warmup never decides load reachability", () => expect(proposeVerdict(base()).verdict).toBe("PASS"));
+  it("a tooling-caused incomplete observation is INCONCLUSIVE, not FAIL", () => {
+    const d = base();
+    d.observations.list[0] = { obs_id: "o", status: "incomplete", failure_cause: "tooling", error: "Detached while handling command" } as any;
+    const v = proposeVerdict(d);
+    expect(v.verdict).toBe("INCONCLUSIVE");
+    expect(v.reasons.join(" ")).toContain("tooling");
+  });
+  it("every error the observer marks as tooling counts as tooling; a missing page result does not", () => {
+    expect(TOOLING.test('tooling: Failed to execute JavaScript: CDP sendCommand "Runtime.evaluate" timed out after 45000ms')).toBe(true);
+    expect(TOOLING.test("expected result not visible within 30s")).toBe(false);
+  });
+  it("small windows get one journey of slack", () => {
+    const p = parse(tpl("load").replace("  warmup: 30s", ""));
+    const s = new Stats(buildTimeline(p), p.load_tolerance);
+    s.add({ metric: "journey_started", t: 1, value: 1, tags: {} });
+    expect(s.window(0, 4).reached).toBe(true); // expected 2, started 1
+  });
+});
+
+// ---- Chrome plan: generated page JS executed against a tiny fake DOM --------------------------------------
+type FakeEl = { text?: string; value?: string; tag?: string; onClick?: () => void; visible?: boolean };
+function fakePage(els: Record<string, FakeEl>, bodyText: () => string) {
+  const store = new Map<string, string>();
+  const mk = (sel: string, e: FakeEl) => ({
+    sel,
+    get innerText() { return e.text ?? ""; },
+    get value() { return e.value ?? ""; },
+    tagName: e.tag ?? "BUTTON",
+    children: [] as unknown[],
+    get offsetWidth() { return e.visible === false ? 0 : 1; },
+    offsetHeight: 1,
+    getClientRects: () => [1],
+    click: () => e.onClick?.(),
+    focus: () => {}, blur: () => {}, dispatchEvent: () => true,
+    _e: e,
+  });
+  const all = () => Object.entries(els).map(([k, e]) => mk(k, e));
+  class HTMLInputElement {}
+  Object.defineProperty(HTMLInputElement.prototype, "value", { set(this: any, v: string) { this._e.value = v; }, configurable: true });
+  const g = globalThis as any;
+  g.HTMLInputElement = HTMLInputElement; g.HTMLTextAreaElement = HTMLInputElement;
+  g.sessionStorage = { getItem: (k: string) => store.get(k) ?? null, setItem: (k: string, v: string) => void store.set(k, String(v)), removeItem: (k: string) => void store.delete(k) };
+  g.location = { href: "https://x.test/create", origin: "https://x.test", pathname: "/create" };
+  g.document = {
+    get body() { return { innerText: bodyText() }; },
+    querySelector: (sel: string) => all().find((e) => e.sel === sel) ?? null,
+    querySelectorAll: (sel: string) => (sel === "body *" ? all() : all().filter((e) => sel.split(",").map((x) => x.trim()).includes(e.sel) || e.sel.startsWith(sel + "#"))),
+  };
+  return store;
+}
+/** Run the plan like the observer (every javascript item, in order), keep the outputs verbatim, assemble like the runner. */
+async function runOutputs(plan: ReturnType<typeof buildChromePlan>): Promise<string[]> {
+  const outputs: string[] = [];
+  for (const chunk of plan.chunks)
+    for (const item of chunk) if (item.name === "javascript_tool") outputs.push(String(await new Function(`return (async () => ${item.input.text as string})()`)()));
+  return outputs;
+}
+async function runChunks(plan: ReturnType<typeof buildChromePlan>): Promise<any> {
+  const outputs = await runOutputs(plan);
+  for (const o of outputs) expect(o.length).toBeLessThan(1000);
+  return assembleObservation({ obs_id: "t", outputs }, plan);
+}
+
+describe("chrome plan", () => {
+  const base = (steps: unknown[], success: Record<string, unknown> = { text: "Done" }) =>
+    ChromeSteps.parse({ journey: "demo", start_url: "{{base_url}}/create", stop_rule: "stop", success, steps });
+  const typeName = { id: "name", kind: "measured", do: "type name", action: "type", selector: "#n", value: "PERF {{run_id}} {{uid}}", expect_selector: "#n" };
+
+  it("substitutes run_id and data, resolves {{uid}} in the page, and refuses unknown placeholders", () => {
+    const cs = base([typeName, { id: "phone", kind: "measured", do: "phone", action: "type", selector: "#p", value: "{{data.phone}}", expect_selector: "#p" }]);
+    const plan = buildChromePlan(cs, "https://x.test/", 30, 50, { dataRow: { phone: "555-0101" }, runId: "run-1" });
+    const text = JSON.stringify(plan.chunks);
+    expect(text).toContain("555-0101");
+    expect(text).toContain('\\"PERF run-1 \\" + (sessionStorage.getItem(\\"perf_uid\\")');
+    expect(text).not.toMatch(/\{\{\s*(run_id|data\.phone|base_url)\s*\}\}/);
+    expect(() => buildChromePlan(cs, "https://x.test", 30, 50, { runId: "r" })).toThrow(/unresolved placeholder \{\{data\.phone\}\}.*test_data\.file/);
+    const bad = base([typeName]);
+    bad.start_url = "{{base_url}}/{{uid}}";
+    expect(() => buildChromePlan(bad, "https://x.test", 30, 50)).toThrow(/unresolved placeholder \{\{uid\}\}/);
+  });
+
+  it("runs a journey in few batch calls: open start URL + reset first, collect last", () => {
+    const steps = Array.from({ length: 20 }, (_, i) => ({ id: `s${i}`, kind: "measured", do: `s${i}`, action: "none", expect_text: "x" }));
+    const plan = buildChromePlan(base(steps), "https://x.test", 30, 50, { runId: "r" });
+    expect(plan.chunks).toHaveLength(3);
+    expect(plan.chunks[0].slice(0, 3).map((b) => b.name)).toEqual(["navigate", "computer", "javascript_tool"]);
+    expect(plan.chunks[0][0].input.url).toBe("https://x.test/create");
+    expect(String(plan.chunks[2].at(-1)!.input.text)).toContain("summary: true");
+    expect(plan.chunks.flat().filter((b) => b.name === "javascript_tool")).toHaveLength(1 + 20 + 1);
+    expect(plan.steps.map((s) => s.n)).toEqual(steps.map((_, i) => i + 1));
+  });
+
+  it("refuses a navigate step to another origin (step records live in the site's sessionStorage)", () => {
+    const cs = base([{ id: "o", kind: "measured", do: "o", action: "navigate", url: "https://other.test/x", expect_text: "x" }]);
+    expect(() => buildChromePlan(cs, "https://x.test", 30, 50)).toThrow(/another origin/);
+  });
+
+  it("observe: steps run in order, a failure stops the rest as not_run, collect builds the observation", async () => {
+    let saved = false;
+    fakePage({ "#n": { tag: "INPUT" }, "#save": { text: "Save", onClick: () => (saved = true) } }, () => (saved ? "Done" : "Form"));
+    const cs = base([
+      typeName,
+      { id: "open_status", kind: "measured", do: "open", action: "click", text: "Select Status", expect_text: "x", max_wait: "1s" },
+      { id: "save", kind: "measured", do: "save", action: "click", text: "Save", commits: true, expect_text: "Done" },
+    ]);
+    const obs = await runChunks(buildChromePlan(cs, "https://x.test", 1, 50, { runId: "r" }));
+    expect(obs.status).toBe("incomplete");
+    expect(obs.steps.map((s: any) => s.result)).toEqual(["ok", "failed", "not_run"]);
+    expect(obs.steps[1].error).toBe('click target not found: "Select Status"');
+    expect(obs.error).toBe('click target not found: "Select Status"');
+    expect(saved).toBe(false);
+  });
+
+  it("observe: a complete journey reports success and the business result of the last step", async () => {
+    let saved = false;
+    const els: Record<string, FakeEl> = { "#n": { tag: "INPUT" }, "#save": { text: "Save", onClick: () => (saved = true) } };
+    fakePage(els, () => (saved ? `Done ${els["#n"].value}` : "Form"));
+    const cs = base([typeName, { id: "save", kind: "measured", do: "save", action: "click", text: "Save", commits: true, expect_text: "Done" }], { text: "Done", capture_js: "document.body.innerText" });
+    const obs = await runChunks(buildChromePlan(cs, "https://x.test", 1, 50, { runId: "run-9" }));
+    expect(obs.status).toBe("complete");
+    expect(obs.success_condition_met).toBe(true);
+    expect(obs.business_result).toMatch(/^Done PERF run-9 run-9-/);
+    expect(obs.steps.every((s: any) => s.duration_ms >= 0 && s.started_at_ms > 0)).toBe(true);
+  });
+
+  it("click with text falls back to any element with exactly that text (e.g. a span used as a dropdown)", async () => {
+    let opened = false;
+    fakePage({ "span.p-select-label": { text: "Select Order Status", onClick: () => (opened = true) } }, () => (opened ? "Ready for Pickup" : ""));
+    const cs = base([{ id: "open", kind: "measured", do: "open", action: "click", text: "Select Order Status", expect_text: "Ready for Pickup" }], { text: "Ready for Pickup" });
+    const obs = await runChunks(buildChromePlan(cs, "https://x.test", 1, 50));
+    expect(obs.status).toBe("complete");
+  });
+
+  it("dry-run: ends before the first commits step and records every failing step", async () => {
+    let saved = false;
+    fakePage({ "#n": { tag: "INPUT" }, "#save": { text: "Save", onClick: () => (saved = true) } }, () => "Form");
+    const cs = base([
+      { id: "bad1", kind: "measured", do: "b1", action: "click", text: "Nope 1", expect_text: "x" },
+      typeName,
+      { id: "bad2", kind: "measured", do: "b2", action: "click", selector: "#missing", expect_text: "x" },
+      { id: "save", kind: "measured", do: "save", action: "click", text: "Save", commits: true, expect_text: "Done" },
+      { id: "after", kind: "setup", do: "after", action: "none", expect_text: "Done" },
+    ]);
+    const plan = buildChromePlan(cs, "https://x.test", 1, 50, { mode: "dry-run" });
+    expect(plan.stopped_before).toBe("save");
+    expect(plan.steps.map((s) => s.id)).toEqual(["bad1", "name", "bad2"]);
+    const obs = await runChunks(plan);
+    expect(obs.dry_run).toBe(true);
+    expect(obs.failed_steps).toEqual(["bad1", "bad2"]);
+    expect(obs.steps[1].result).toBe("ok");
+    expect(saved).toBe(false);
+  });
+
+  it("page output never carries step descriptions and redacts cookie/query-like text", async () => {
+    fakePage({ "#x": { text: "X" } }, () => "session=abc123; theme=dark; see /p?token=secret now");
+    const cs = base([
+      { id: "open", kind: "measured", do: "Click it (role=combobox; label span)", action: "click", selector: "#x", expect_text: "never there", max_wait: "1s" },
+    ]);
+    const plan = buildChromePlan(cs, "https://x.test", 1, 50);
+    const outputs = await runOutputs(plan);
+    const all = outputs.join(" | ");
+    expect(all).not.toContain("role=combobox");
+    expect(all).not.toContain("abc123");
+    expect(all).not.toContain("token=secret");
+    expect(all).toContain("[redacted]");
+    const obs = assembleObservation({ obs_id: "t", outputs }, plan);
+    expect(obs.steps[0]).toMatchObject({ id: "open", result: "timeout" });
+    expect(obs.steps[0].expected).toBeUndefined();
+  });
+
+  it("opens the start URL once when step 1 navigates there (a second navigation detached the debugger)", () => {
+    const cs = base([{ id: "open", kind: "measured", do: "open", action: "navigate", url: "{{base_url}}/create", expect_text: "x" }, typeName]);
+    const first = buildChromePlan(cs, "https://x.test", 30, 50).chunks[0];
+    expect(first.filter((b) => b.name === "navigate")).toHaveLength(1);
+    expect(first.slice(0, 4).map((b) => b.name)).toEqual(["navigate", "computer", "javascript_tool", "javascript_tool"]);
+    expect(String(first[2].input.text)).toContain("journey start");
+  });
+
+  it("assembles from verbatim outputs: a lost or cut output leaves that step not_run; recovery records fill in", async () => {
+    fakePage({ "#n": { tag: "INPUT" } }, () => "Form");
+    const cs = base([typeName, { id: "wait", kind: "measured", do: "w", action: "none", expect_text: "Form" }], { text: "Form" });
+    const plan = buildChromePlan(cs, "https://x.test", 1, 50, { runId: "r" });
+    const outputs = await runOutputs(plan);
+    const cut = outputs.map((o) => (o.includes('"id":"wait"') ? o.slice(0, 40) : o));
+    const partial = assembleObservation({ obs_id: "t", outputs: cut }, plan);
+    expect(partial.status).toBe("incomplete");
+    expect(partial.steps.map((s) => s.result)).toEqual(["ok", "not_run"]);
+    const recovered = String(await new Function(`return (async () => ${plan.collect.input.text as string})()`)());
+    const full = assembleObservation({ obs_id: "t", outputs: [...cut, recovered] }, plan);
+    expect(full.status).toBe("complete");
+    expect(full.success_condition_met).toBe(true);
+    const tooling = assembleObservation({ obs_id: "t", outputs, error: "tooling: Debugger is not attached" }, plan);
+    expect(tooling.status).toBe("incomplete");
+    expect(tooling.error).toMatch(/^tooling:/);
+  });
+
+  it("lint warns about a vanished confirmation as final success, navigates on clicks, and missing commits", () => {
+    const cs = base(
+      [
+        { id: "save", kind: "measured", do: "save", action: "click", text: "Save", navigates: true, expect_text: "Order created successfully" },
+        { id: "list", kind: "setup", do: "list", action: "none", expect_text: "Showing 1 to 1 of 1 items" },
+      ],
+      { text: "Order created successfully" },
+    );
+    const rec = { actions: [{ id: "save", name: "s", kind: "measured", apis: [{ method: "POST", path: "/api/v1/Orders", expect_status: 200 }] }], test_data: { unique_per_iteration: false, columns: [] } } as any;
+    const { errors, warnings } = lintChromeSteps(cs, rec);
+    expect(errors).toEqual([]);
+    expect(warnings.join("\n")).toMatch(/may be gone by then/);
+    expect(warnings.join("\n")).toMatch(/step save has navigates: true/);
+    expect(warnings.join("\n")).toMatch(/no Chrome step has commits: true.*POST \/api\/v1\/Orders/);
+  });
+});
+
+describe("failure screenshot", () => {
+  it("is copied next to the observation and survives temp cleanup", () => {
+    const d = mkdtempSync(join(tmpdir(), "perf-shot-"));
+    const shot = join(d, "screenshot-1.jpg");
+    writeFileSync(shot, "img");
+    const kept = keepScreenshot(shot, join(d, "steady-1"));
+    expect(kept).toBe(join(d, "steady-1.jpg"));
+    expect(readFileSync(kept!, "utf8")).toBe("img");
+    expect(keepScreenshot(join(d, "gone.jpg"), join(d, "steady-1"))).toBe(kept);
+    expect(keepScreenshot(join(d, "gone.jpg"), join(d, "other"))).toBe(join(d, "gone.jpg"));
+    expect(keepScreenshot(null, join(d, "other"))).toBeNull();
+  });
+});
+
+describe("environment health checks", () => {
+  const env = (hc: unknown) => Environment.safeParse({ name: "e", base_url: "https://web.test/", max_journeys_per_minute: 10, variables: { API_BASE_URL: "https://api.test" }, health_check: hc });
+
+  it("a single check stays valid and becomes a list", () => {
+    const r = env({ path: "/login" });
+    expect(r.success).toBe(true);
+    if (r.success) expect(r.data.health_check.map((h) => healthCheckUrl(r.data, h))).toEqual(["https://web.test/login"]);
+  });
+
+  it("a list may check a separate backend through a variable", () => {
+    const r = env([{ name: "frontend", path: "/" }, { name: "backend", url: "{{API_BASE_URL}}/api/v1/Orders", expect_status: 401 }]);
+    expect(r.success).toBe(true);
+    if (r.success) {
+      expect(r.data.health_check.map((h) => healthCheckUrl(r.data, h))).toEqual(["https://web.test/", "https://api.test/api/v1/Orders"]);
+      expect(r.data.health_check[1].expect_status).toBe(401);
+    }
+  });
+
+  it("an unknown variable in a check URL is an error", () => {
+    const r = env([{ url: "{{NOPE}}/x" }]);
+    expect(r.success).toBe(false);
+    if (!r.success) expect(r.error.issues[0].message).toContain("{{NOPE}}");
+  });
+});
+
+describe("final verdict in report banners", () => {
+  const run = (id: string, text: string | null) => {
+    if (text !== null) {
+      mkdirSync(paths.run(id), { recursive: true });
+      writeFileSync(paths.runFile(id, "analysis.md"), text, "utf8");
+    }
+  };
+  const d = (id: string, verdict: "PASS" | "FAIL" | "INCONCLUSIVE") => ({ run_id: id, verdict_proposal: { verdict, reasons: [] } }) as unknown as ReportData;
+  it("lets the investigation downgrade a mechanical PASS", () => {
+    run("zz-test-down", "### Verdict\nINCONCLUSIVE, based on 1 browser observation.\n");
+    expect(finalVerdict(d("zz-test-down", "PASS"))).toMatchObject({ verdict: "INCONCLUSIVE", mechanical: "PASS", downgraded: true, why: "INCONCLUSIVE, based on 1 browser observation." });
+  });
+  it("accepts the 'Proposed verdict: X' wording and keeps PASS", () => {
+    run("zz-test-same", "### Verdict\nProposed verdict: PASS, based on 1 browser observation.\n");
+    expect(finalVerdict(d("zz-test-same", "PASS")).downgraded).toBe(false);
+  });
+  it("never upgrades FAIL or INCONCLUSIVE to PASS", () => {
+    run("zz-test-up", "### Verdict\nPASS, looks fine.\n");
+    expect(finalVerdict(d("zz-test-up", "FAIL")).verdict).toBe("FAIL");
+    expect(finalVerdict(d("zz-test-up", "INCONCLUSIVE")).verdict).toBe("INCONCLUSIVE");
+  });
+  it("uses the mechanical verdict when there is no analysis", () => {
+    expect(finalVerdict(d("zz-test-none", "PASS")).verdict).toBe("PASS");
+  });
+});
+
+describe("compare two runs", () => {
+  const run = (phase = {}, o = {}): ReportData =>
+    ({
+      journey: "shop", test_type: "load", base_url: "http://x", state: "finished", profile: { load: { journeys_per_minute: 30, duration: 300 } },
+      load: { phases: [{ name: "steady", target_from: 30, target_to: 30, reached: true, achieved_percent: 100, dropped_percent: 0, avg_ms: 200, p95_ms: 300, p99_ms: 400, measured_total: 300, business_total: 150, business_failed: 0, http_total: 450, http_failed: 0, ...phase }] },
+      ...o,
+    }) as any;
+  it("flags a slower phase, but not a change inside the tolerance or a tiny absolute one", () => {
+    expect(compareRuns(run(), run({ p95_ms: 350 }), 20).result).toBe("NO_REGRESSION");
+    const c = compareRuns(run(), run({ p95_ms: 450 }), 20);
+    expect(c).toMatchObject({ result: "SLOWER_OR_WORSE", reasons: ["steady: p95 300ms -> 450ms (+50%)"] });
+    expect(compareRuns(run({ p95_ms: 5 }), run({ p95_ms: 10 }), 20).result).toBe("NO_REGRESSION");
+  });
+  it("flags new failures and load that is no longer reached, not a single failure", () => {
+    expect(compareRuns(run(), run({ business_failed: 1 }), 20).result).toBe("NO_REGRESSION");
+    expect(compareRuns(run(), run({ business_failed: 6 }), 20).reasons).toEqual(["steady: failed journeys 0% -> 4%"]);
+    expect(compareRuns(run(), run({ reached: false, achieved_percent: 70 }), 20).result).toBe("SLOWER_OR_WORSE");
+  });
+  it("refuses runs that did not test the same thing", () => {
+    for (const other of [run({}, { journey: "x" }), run({}, { base_url: "http://y" }), run({}, { state: "stopped" }), run({}, { profile: { load: { journeys_per_minute: 60, duration: 300 } } })])
+      expect(compareRuns(run(), other, 20).result).toBe("NOT_COMPARABLE");
+    expect(compareRuns(run({ reached: false }), run(), 20).result).toBe("NOT_COMPARABLE");
+    expect(compareRuns(run(), run(), 20, { a: { shop: "1" }, b: { shop: "2" } }).reasons[0]).toContain("different k6 script");
+  });
+  it("silence is null until the runner has written something", () => expect(silenceMs("no-such-run")).toBeNull());
+});
+
+describe("validation status", () => {
+  const v = { passed: true, checked_at: "t", match_notes: [], asset_hashes: { k6: "a", chrome: "b" } } as unknown as ValidationVerdict;
+  it("passes when hashes match", () => expect(validationStatus(v, { k6: "a", chrome: "b" }, true).ok).toBe(true));
+  it("is stale when k6.js changed", () => expect(validationStatus(v, { k6: "x", chrome: "b" }, true).detail).toMatch(/changed since validation/));
+  it("ignores chrome.md when not checked", () => expect(validationStatus(v, { k6: "a", chrome: "x" }, false).ok).toBe(true));
+  it("fails when never validated", () => expect(validationStatus(undefined, { k6: "a", chrome: "b" }, true).ok).toBe(false));
+});
+
+describe("environment source_repo", () => {
+  it("is optional", () => {
+    const base = { name: "e", base_url: "https://x.example.com", max_journeys_per_minute: 5 };
+    expect(Environment.safeParse(base).success).toBe(true);
+    expect(Environment.safeParse({ ...base, source_repo: "C:/code/app" }).success).toBe(true);
+    expect(Environment.safeParse({ ...base, source_repo: ["C:/code/api", "C:/code/web"] }).success).toBe(true);
+    expect(Environment.safeParse({ ...base, source_repo: [] }).success).toBe(false);
+  });
+});

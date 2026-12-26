@@ -1,0 +1,175 @@
+import { existsSync, readFileSync } from "node:fs";
+import { parse as parseYaml } from "yaml";
+import { Profile, journeysOf, observedJourney } from "./schema/profile.js";
+import { Environment } from "./schema/environment.js";
+import { JourneyRecord, ChromeSteps } from "./schema/journey.js";
+import { validateYamlFile, validateYamlText, formatErrors, type FriendlyError } from "./schema/load.js";
+import { buildTimeline, defaultObservePhases, resolveObservePhases, type Timeline } from "./phases.js";
+import { paths } from "./util/paths.js";
+import { buildChromePlan, firstDataRow } from "./chrome/plan.js";
+
+export interface Bundle {
+  profile: Profile;
+  env: Environment;
+  timeline: Timeline;
+  observePhases: string[];
+  warnings: string[];
+}
+
+/** Measured on 5 real load-run observations (23 steps): 56-70s from OBSERVE_NOW to the first step, then about 4s per step. */
+const OBSERVER_START_S = 60;
+const OBSERVER_STEP_S = 4;
+
+export type Checked<T> = { ok: true; value: T } | { ok: false; report: string };
+
+/** Validate a profile plus everything it references. Returns a printable report on failure. */
+export function loadBundle(profileFile: string): Checked<Bundle> {
+  const pr = validateYamlFile(profileFile, Profile);
+  if (!pr.ok) return { ok: false, report: `Profile is not valid:\n${formatErrors(profileFile, pr.errors)}` };
+  const profile = pr.value;
+  const errs: string[] = [];
+  const warnings: string[] = [];
+  const bo = profile.browser_observation;
+
+  const envFile = paths.environment(profile.environment);
+  const er = validateYamlFile(envFile, Environment);
+  if (!er.ok) return { ok: false, report: `Environment "${profile.environment}" is not valid:\n${formatErrors(envFile, er.errors)}` };
+  const env = er.value;
+
+  const timeline = buildTimeline(profile);
+  if (timeline.unit === "journeys_per_minute" && timeline.peak_rate > env.max_journeys_per_minute) {
+    errs.push(
+      `peak rate ${timeline.peak_rate}/min exceeds environment cap max_journeys_per_minute=${env.max_journeys_per_minute} (${envFile}). Lower the profile or ask the environment owner to raise the cap.`,
+    );
+  }
+  if (timeline.unit === "users") {
+    // Closed model: estimate the journey rate from users and journey time, so the safety cap still applies.
+    const est = estimatedPeakRate(profile, timeline);
+    if (est > env.max_journeys_per_minute) {
+      errs.push(
+        `${timeline.peak_rate} users x 60 / ${profile.virtual_users.expected_journey_seconds}s per journey = about ${est} journeys/min, above the environment cap max_journeys_per_minute=${env.max_journeys_per_minute} (${envFile}). Lower users, or set virtual_users.expected_journey_seconds to the real journey time.`,
+      );
+    }
+    if (timeline.iterations)
+      warnings.push(
+        `iteration mode: the run ends as soon as ${timeline.iterations} journeys are done (at most ${timeline.total_s}s). If that is shorter than the settle time, Chrome does not observe anything.`,
+      );
+  }
+  if (profile.test_type === "mixed" && bo.enabled && bo.journey && !journeysOf(profile).includes(bo.journey))
+    errs.push(`browser_observation.journey "${bo.journey}" is not in mixed.journeys (${journeysOf(profile).join(", ")})`);
+  if (profile.test_type !== "mixed" && bo.journey && bo.journey !== profile.journey)
+    errs.push(`browser_observation.journey is only for mixed tests; remove it (Chrome follows "${profile.journey}")`);
+
+  let observePhases: string[] = [];
+  if (bo.enabled) {
+    const requested = bo.observe_during ?? defaultObservePhases(timeline, profile.test_type);
+    const r = resolveObservePhases(timeline, requested);
+    if (r.unknown.length) {
+      errs.push(
+        `browser_observation.observe_during has unknown phase(s): ${r.unknown.join(", ")}. Valid: ${timeline.phases
+          .map((p) => p.name)
+          .join(", ")}${profile.test_type === "stress" ? ", first_step, last_step, all_steps" : ""}`,
+      );
+    }
+    observePhases = r.phases;
+    const cs = loadChromeSteps(observedJourney(profile));
+    const steps = cs.ok ? cs.value.steps.length : 0;
+    for (const name of observePhases) {
+      const ph = timeline.phases.find((p) => p.name === name)!;
+      const dur = ph.end_s - ph.start_s;
+      const settle = Math.min(bo.settle, dur * 0.2);
+      const need = settle + Math.max(bo.max_wait_for_result * bo.journeys_per_phase, OBSERVER_START_S + OBSERVER_STEP_S * steps * bo.journeys_per_phase);
+      if (need > dur) {
+        warnings.push(
+          `phase "${name}" lasts ${dur}s but its Chrome observation needs about ${Math.round(need)}s (settle + observer start + ${steps} steps). Steps will probably end in a later phase, so the browser timing will not describe this phase. Use a longer phase, or do not observe it.`,
+        );
+      }
+    }
+  }
+
+  for (const j of journeysOf(profile))
+    if (!existsSync(paths.journeyK6(j))) errs.push(`journey script missing: ${paths.journeyK6(j)} (run journey preparation first)`);
+  if (bo.enabled && !existsSync(paths.journeyChrome(observedJourney(profile))))
+    errs.push(`Chrome steps missing: ${paths.journeyChrome(observedJourney(profile))}`);
+
+  if (errs.length) return { ok: false, report: `Profile ${profileFile} has problems:\n  - ${errs.join("\n  - ")}` };
+  return { ok: true, value: { profile, env, timeline, observePhases, warnings } };
+}
+
+/** users x 60 / expected journey seconds: rough journeys per minute a closed-model test produces. */
+export function estimatedPeakRate(p: Profile, tl: Timeline): number {
+  return tl.unit === "users" ? Math.round((tl.peak_rate * 60) / p.virtual_users.expected_journey_seconds) : tl.peak_rate;
+}
+
+export function loadJourneyRecord(name: string): Checked<JourneyRecord> {
+  const f = paths.journeyRecord(name);
+  const r = validateYamlFile(f, JourneyRecord);
+  return r.ok ? { ok: true, value: r.value } : { ok: false, report: `Journey record not valid:\n${formatErrors(f, r.errors)}` };
+}
+
+/** Parse YAML front matter from journeys/<name>/chrome.md */
+export function loadChromeSteps(name: string): Checked<ChromeSteps> {
+  const f = paths.journeyChrome(name);
+  if (!existsSync(f)) return { ok: false, report: `missing ${f}` };
+  const text = readFileSync(f, "utf8").replace(/\r\n/g, "\n");
+  const m = text.match(/^---\n([\s\S]*?)\n---/);
+  if (!m) return { ok: false, report: `${f}: needs YAML front matter between --- lines` };
+  const r = validateYamlText(m[1], ChromeSteps);
+  if (!r.ok) return { ok: false, report: `Chrome steps not valid:\n${formatErrors(f, r.errors.map(offsetLine))}` };
+  return { ok: true, value: r.value };
+}
+const offsetLine = (e: FriendlyError): FriendlyError => (e.line ? { ...e, line: e.line + 1 } : e);
+
+/**
+ * Checks on saved Chrome steps beyond the schema. Errors block; warnings point at patterns that broke real
+ * validations (a vanished confirmation as final success, page-load timing on app route changes, a dry run that
+ * would submit data).
+ */
+export function lintChromeSteps(cs: ChromeSteps, rec: JourneyRecord | null): { errors: string[]; warnings: string[] } {
+  const errors: string[] = [];
+  const warnings: string[] = [];
+  try {
+    buildChromePlan(cs, "https://lint.invalid", 30, 1000, { dataRow: rec ? firstDataRow(rec.test_data.file) : {}, runId: "lint" });
+  } catch (e) {
+    errors.push(String((e as Error).message ?? e));
+  }
+  const last = cs.steps[cs.steps.length - 1];
+  if (cs.success.text) {
+    const earlier = cs.steps.slice(0, -1).find((s) => s.expect_text === cs.success.text);
+    if (earlier && last.expect_text !== cs.success.text)
+      warnings.push(
+        `success.text "${cs.success.text}" is what step ${earlier.id} waits for, but success is checked after the last step (${last.id}). A confirmation message may be gone by then; use what the last step shows.`,
+      );
+  }
+  for (const s of cs.steps.filter((s) => s.navigates))
+    warnings.push(`step ${s.id} has navigates: true. Use it only when the click loads a new document; single-page-app route changes must leave it false or the timing is wrong.`);
+  const commits = cs.steps.filter((s) => s.commits);
+  if (commits.length > 1) warnings.push(`steps ${commits.map((s) => s.id).join(", ")} all have commits: true; a dry run stops before the first one.`);
+  const writes = (rec?.actions ?? []).filter((a) => a.kind === "measured").flatMap((a) => a.apis).filter((a) => a.method !== "GET" && a.method !== "HEAD" && a.method !== "OPTIONS");
+  if (!commits.length && writes.length)
+    warnings.push(
+      `no Chrome step has commits: true, but the journey sends ${writes.map((a) => `${a.method} ${a.path}`).join(", ")}. Mark the step that creates data (e.g. Save) so a dry run stops before it.`,
+    );
+  return { errors, warnings };
+}
+
+/** Static checks on a k6 journey script: required exports and no forbidden patterns. */
+export function lintK6Script(name: string): string[] {
+  const f = paths.journeyK6(name);
+  if (!existsSync(f)) return [`missing ${f}`];
+  const src = readFileSync(f, "utf8");
+  const problems: string[] = [];
+  if (!/export\s+const\s+options\s*=\s*perfOptions\(\)/.test(src))
+    problems.push("must declare `export const options = perfOptions();` (the runner owns load settings)");
+  if (!/export\s+(const|function)\s+journey\b/.test(src)) problems.push("must export `journey` (the scenario exec function)");
+  if (!/export\s*\{[^}]*\bsetup\b[^}]*\bhandleSummary\b[^}]*\}\s*from\s*['"]\.\.\/\.\.\/\.\.\/\.\.\/lib\/perf\.js['"]/.test(src))
+    problems.push("must re-export `{ setup, handleSummary } from '../../../../lib/perf.js'`");
+  if (/playwright/i.test(src)) problems.push("Playwright is not allowed");
+  if (/\bscenarios\s*:/.test(src) || /\bexecutor\s*:/.test(src)) problems.push("must not define scenarios/executors (profiles + runner do that)");
+  if (/\bsleep\s*\(/.test(src) && /retry|attempt/i.test(src)) problems.push("looks like a retry loop; retries are not allowed");
+  return problems;
+}
+
+export function loadYamlLoose(file: string): any {
+  return parseYaml(readFileSync(file, "utf8"));
+}

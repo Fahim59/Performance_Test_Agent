@@ -1,0 +1,373 @@
+import { readObservations } from "../chrome/observation.js";
+import { existsSync, readFileSync } from "node:fs";
+import { paths, readJson, writeJson } from "../util/paths.js";
+import { phaseAt, type Timeline } from "../phases.js";
+import type { PhaseStats, Bucket, JourneyStats } from "../run/stats.js";
+import { thresholdResults, isEvaluated } from "../run/runner.js";
+
+/** Errors from the browser tooling itself, not from the system under test. The observer marks them "tooling: ...". */
+export const TOOLING = /^\s*tooling:|Detached while handling command|extension is not connected|browser_batch|No tab with id|Cannot access a chrome|debugger/i;
+
+export type Verdict = "PASS" | "FAIL" | "INCONCLUSIVE";
+
+export interface ObservationStep {
+  max_wait_ms?: number;
+  id: string;
+  kind: "setup" | "measured";
+  started_at_ms: number;
+  ended_at_ms: number;
+  duration_ms: number;
+  result: "ok" | "failed" | "timeout" | "not_run";
+  expected?: string;
+  error?: string | null;
+  evidence?: string | null;
+  start_phase?: string | null;
+  end_phase?: string | null;
+}
+
+export interface Observation {
+  obs_id: string;
+  phase_requested: string;
+  status: "complete" | "incomplete";
+  started_at_ms: number;
+  ended_at_ms: number;
+  steps: ObservationStep[];
+  success_condition_met: boolean;
+  business_result?: unknown;
+  error?: string | null;
+  screenshot?: string | null;
+  tool_calls?: number;
+  measured_ms?: number;
+  phases_spanned?: string[];
+  /** "app" when the page did not show the expected result; "tooling" when the browser tooling failed. */
+  failure_cause?: "app" | "tooling" | null;
+}
+
+export interface ReportData {
+  run_id: string;
+  /** Journey name, or the mix name for mixed tests (also the reports/<name>/ folder). */
+  journey: string;
+  test_type: string;
+  /** How the load was set: journeys_per_minute (arrival rate) or users (virtual users). */
+  unit: "journeys_per_minute" | "users";
+  /** Plain-words description of the load model, e.g. "20 users, 500 journeys shared (k6 shared-iterations)". */
+  load_model: string;
+  /** Mixed tests: whole-run numbers per journey. Empty otherwise. */
+  per_journey: JourneyStats[];
+  observed_journey: string | null;
+  environment: string;
+  base_url: string;
+  k6_exit_code: number | null;
+  state: string;
+  t0: string | null;
+  duration_s: number;
+  profile: any;
+  load: { reached_all: boolean; phases: PhaseStats[]; journeys_started: number; journeys_expected: number; dropped_total: number };
+  thresholds: { metric: string; rule: string; ok: boolean; actual: string }[];
+  overall: { p95_ms: number | null; p99_ms: number | null; avg_ms: number | null; business_success_rate: number | null; http_error_rate: number | null; iterations: number | null };
+  observations: {
+    planned_phases: string[];
+    total: number;
+    complete: number;
+    incomplete: number;
+    skipped: { phase: string; reason: string; achieved_percent: number }[];
+    browser_limit_s: number | null;
+    worst_measured_s: number | null;
+    list: Observation[];
+  };
+  failed_samples: { check: string; count: number; example: unknown }[];
+  k6_errors: string[];
+  verdict_proposal: { verdict: Verdict; reasons: string[] };
+  timeseries: Bucket[];
+}
+
+export function summarize(runId: string): ReportData {
+  const tl = readJson<Timeline & { observe_phases: string[] }>(paths.runFile(runId, "timeline.json"));
+  const profile = readJson(paths.runFile(runId, "profile.resolved.json"));
+  if (!tl || !profile) throw new Error(`run ${runId} has no timeline/profile; was it started with the runner?`);
+  const meta = readJson(paths.runFile(runId, "run-meta.json")) ?? {};
+  const summary = readJson(paths.runFile(runId, "summary.json"));
+  const phases = readJson<PhaseStats[]>(paths.runFile(runId, "phases.json")) ?? [];
+  const events = readEvents(runId);
+  const t0: number | null = meta.t0_ms ?? null;
+
+  const m = summary?.metrics ?? {};
+  const dur = m["http_req_duration{kind:measured}"]?.values ?? {};
+  const thresholds = summary
+    ? thresholdResults(summary).map((t) => ({ ...t, actual: actualFor(m[t.metric]?.values, t.rule) }))
+    : [];
+
+  // Observations: written by the chrome-observer subagent, one JSON file each.
+  const list: Observation[] = [];
+  {
+    for (const o of readObservations(runId) as unknown as Observation[]) {
+      for (const s of o.steps ?? []) {
+        if (t0 && s.started_at_ms) s.start_phase = phaseAt(tl, (s.started_at_ms - t0) / 1000)?.name ?? "after_test";
+        if (t0 && s.ended_at_ms) s.end_phase = phaseAt(tl, (s.ended_at_ms - t0) / 1000)?.name ?? "after_test";
+      }
+      o.phases_spanned = [...new Set((o.steps ?? []).flatMap((s) => [s.start_phase, s.end_phase]).filter(Boolean) as string[])];
+      o.measured_ms = (o.steps ?? []).filter((s) => s.kind === "measured").reduce((a, s) => a + (s.duration_ms ?? 0), 0);
+      const bad = (o.steps ?? []).find((s) => s.result !== "ok" && s.result !== "not_run");
+      o.failure_cause = o.status === "complete" ? null : [bad?.error, o.error].some((e) => TOOLING.test(e ?? "")) ? "tooling" : "app";
+      list.push(o);
+    }
+  }
+  const skipped = events
+    .filter((e) => e.event === "observation_skipped")
+    .map((e) => ({ phase: e.phase, reason: e.reason, achieved_percent: e.achieved_percent }));
+  const browserLimit = profile.thresholds?.browser_journey_max_seconds ?? null;
+  const worst = list.filter((o) => o.status === "complete").reduce<number | null>((w, o) => Math.max(w ?? 0, (o.measured_ms ?? 0) / 1000), null);
+
+  // Group failed k6 journey samples by check name for evidence.
+  const samples = readJson<any[]>(paths.runFile(runId, "failed-samples.json")) ?? [];
+  const groups = new Map<string, { check: string; count: number; example: unknown }>();
+  for (const s of samples)
+    for (const f of s.failures ?? []) {
+      const g = groups.get(f.check) ?? { check: f.check, count: 0, example: f.evidence };
+      g.count++;
+      groups.set(f.check, g);
+    }
+
+  const data: ReportData = {
+    run_id: runId,
+    journey: profile.test_type === "mixed" ? profile.name : profile.journey,
+    test_type: profile.test_type,
+    unit: tl.unit ?? "journeys_per_minute",
+    load_model: describeLoad(profile),
+    per_journey: readJson<JourneyStats[]>(paths.runFile(runId, "journeys.json")) ?? [],
+    observed_journey: profile.browser_observation?.enabled === false ? null : profile.test_type === "mixed" ? (profile.browser_observation?.journey ?? profile.mixed.journeys[0].journey) : profile.journey,
+    environment: profile.environment,
+    base_url: meta.base_url ?? "",
+    k6_exit_code: meta.k6_exit_code ?? null,
+    state: meta.state ?? "unknown",
+    t0: t0 ? new Date(t0).toISOString() : null,
+    duration_s: tl.total_s,
+    profile,
+    load: {
+      reached_all: phases.length > 0 && phases.filter(isEvaluated).every((p) => p.reached),
+      phases,
+      journeys_started: phases.reduce((a, p) => a + p.started, 0),
+      journeys_expected: Math.round(phases.reduce((a, p) => a + p.expected, 0)),
+      dropped_total: phases.reduce((a, p) => a + p.dropped, 0),
+    },
+    thresholds,
+    overall: {
+      p95_ms: num(dur["p(95)"]),
+      p99_ms: num(dur["p(99)"]),
+      avg_ms: num(dur.avg),
+      business_success_rate: num(m.business_success?.values?.rate),
+      http_error_rate: num(m.http_req_failed?.values?.rate),
+      iterations: num(m.iterations?.values?.count),
+    },
+    observations: {
+      planned_phases: tl.observe_phases ?? [],
+      total: list.length,
+      complete: list.filter((o) => o.status === "complete").length,
+      incomplete: list.filter((o) => o.status !== "complete").length,
+      skipped,
+      browser_limit_s: browserLimit,
+      worst_measured_s: worst === null ? null : Math.round(worst * 100) / 100,
+      list,
+    },
+    failed_samples: [...groups.values()].sort((a, b) => b.count - a.count).slice(0, 5),
+    k6_errors: events.filter((e) => e.event === "k6_error").map((e) => e.message).slice(0, 10),
+    verdict_proposal: { verdict: "INCONCLUSIVE", reasons: [] },
+    timeseries: readJson<Bucket[]>(paths.runFile(runId, "timeseries.json")) ?? [],
+  };
+  data.verdict_proposal = proposeVerdict(data);
+  writeJson(paths.runFile(runId, "report-data.json"), data);
+  return data;
+}
+
+/**
+ * Verdict shown in report banners. Starts from the runner's mechanical proposal; the investigation
+ * (runs/<id>/analysis.md, first words under "### Verdict") may DOWNGRADE a mechanical PASS to FAIL or
+ * INCONCLUSIVE. It can never turn FAIL or INCONCLUSIVE into PASS: such a line is ignored.
+ */
+export function finalVerdict(d: ReportData): { verdict: Verdict; mechanical: Verdict; downgraded: boolean; why: string } {
+  const mechanical = d.verdict_proposal.verdict;
+  const f = paths.runFile(d.run_id, "analysis.md");
+  if (mechanical !== "PASS" || !existsSync(f)) return { verdict: mechanical, mechanical, downgraded: false, why: "" };
+  const m = readFileSync(f, "utf8").match(/^#{2,4}\s*Verdict\s*\r?\n+\s*(?:\*\*)?(?:Proposed verdict:|Verdict:)?\s*(?:\*\*)?\s*(PASS|FAIL|INCONCLUSIVE)\b/im);
+  const v = (m?.[1]?.toUpperCase() as Verdict | undefined) ?? mechanical;
+  const para = readFileSync(f, "utf8").match(/^#{2,4}\s*Verdict\s*\r?\n+([\s\S]*?)(?:\r?\n\s*\r?\n|$)/im)?.[1]?.replace(/\s+/g, " ").trim() ?? "";
+  return { verdict: v, mechanical, downgraded: v !== mechanical, why: v !== mechanical ? para.slice(0, 500) : "" };
+}
+
+/** Success rate under the human's limit (used to colour the report cards). */
+export function isBelowSuccessLimit(d: ReportData): boolean {
+  const rate = d.overall.business_success_rate;
+  return rate !== null && rate * 100 < (d.profile?.thresholds?.business_success_rate_percent ?? 100);
+}
+
+/**
+ * Browser journeys that ran partly or fully outside their planned phase. The browser tooling is slow, which says
+ * nothing about the system: it limits what the browser timing shows, it does not change the verdict.
+ */
+export function browserPhaseNotes(d: ReportData): string[] {
+  return d.observations.list
+    .filter((o) => o.status === "complete" && o.phase_requested && o.phases_spanned?.some((p) => p !== o.phase_requested))
+    .map((o) => `browser not fully measured in ${o.phase_requested}: observation ${o.obs_id} ran in ${o.phases_spanned!.join(" and ")}`);
+}
+
+/**
+ * Steps that succeeded but took longer than their own max wait. This happens on page loads: the browser tool returns
+ * after the page's load event, and the expected content may have been visible earlier. So it is a note, not a FAIL.
+ */
+export function browserSlowSteps(d: ReportData): string[] {
+  return d.observations.list.flatMap((o) =>
+    (o.steps ?? [])
+      .filter((s) => s.result === "ok" && s.max_wait_ms && (s.duration_ms ?? 0) > s.max_wait_ms)
+      .map((s) => `browser step ${s.id} in ${o.obs_id} took ${Math.round(s.duration_ms! / 100) / 10}s, over its ${s.max_wait_ms! / 1000}s max wait (full page load; the content may have been visible earlier)`),
+  );
+}
+
+/** One plain line saying why the banner is not a clean PASS; for PASS, only the browser coverage note (if any). */
+export function verdictWhy(d: ReportData): string {
+  const fv = finalVerdict(d);
+  if (fv.verdict === "PASS") return [...browserPhaseNotes(d), ...browserSlowSteps(d)].join("; ");
+  if (fv.downgraded) return fv.why;
+  return d.verdict_proposal.reasons.join("; ");
+}
+
+/**
+ * The human's limits applied to each held phase (ramps and warmup excluded). k6 judges the whole run only, so a
+ * slow last step or recovery can hide behind the fast phases. Too few samples for a percentile, or a single
+ * failure, is not judged here; the whole-run thresholds still count it.
+ */
+export function phaseLimitFailures(d: ReportData): { phase: string; target: number; problems: string[] }[] {
+  const t = d.profile?.thresholds;
+  if (!t) return [];
+  const out: { phase: string; target: number; problems: string[] }[] = [];
+  for (const p of d.load.phases) {
+    if (!isEvaluated(p) || p.target_from !== p.target_to) continue;
+    const n = p.measured_total ?? p.http_total;
+    const problems: string[] = [];
+    const slow = (label: string, v: number | null, limit: number | undefined, minN: number) => {
+      if (limit && v !== null && n >= minN && v >= limit) problems.push(`${label} ${v}ms (limit ${limit}ms)`);
+    };
+    slow("avg", p.avg_ms, t.response_time?.avg_ms, 1);
+    slow("p95", p.p95_ms, t.response_time?.p95_ms, 20);
+    slow("p99", p.p99_ms, t.response_time?.p99_ms, 100);
+    const pct = (failed: number, total: number) => Math.round((failed / total) * 10000) / 100;
+    if (p.business_failed > 1 && pct(p.business_failed, p.business_total) > 100 - t.business_success_rate_percent)
+      problems.push(`${p.business_failed} of ${p.business_total} journeys failed (limit ${Math.round((100 - t.business_success_rate_percent) * 100) / 100}%)`);
+    if (p.http_failed > 1 && pct(p.http_failed, p.http_total) > t.http_error_rate_max_percent)
+      problems.push(`${p.http_failed} of ${p.http_total} requests failed (limit ${t.http_error_rate_max_percent}%)`);
+    if (problems.length) out.push({ phase: p.name, target: p.target_to, problems });
+  }
+  return out;
+}
+
+/**
+ * Stress tests: the last step that held every limit, and the first that did not. When a higher step held again,
+ * the break did not follow the load, so no step may be read as the capacity.
+ */
+function stressCapacity(d: ReportData, broken: Set<string>): string | null {
+  const steps = d.load.phases.filter((p) => p.name.startsWith("step_"));
+  if (d.test_type !== "stress" || !steps.length) return null;
+  const at = (p: PhaseStats) => `${p.name} (${p.target_to}/min)`;
+  const i = steps.findIndex((p) => !p.reached || broken.has(p.name));
+  if (i < 0) return `stress: no breaking point found up to ${at(steps[steps.length - 1])}`;
+  const heldLater = steps.slice(i + 1).filter((p) => p.reached && !broken.has(p.name));
+  if (heldLater.length) {
+    const bad = steps.filter((p) => !p.reached || broken.has(p.name));
+    return `stress: no clear capacity. Limits or load broke at ${bad.map(at).join(", ")}, but higher steps up to ${at(heldLater[heldLater.length - 1])} held, so the breaks do not follow the load alone`;
+  }
+  return i === 0 ? `stress: limits or load did not hold even at ${at(steps[0])}` : `stress: limits held up to ${at(steps[i - 1])}; first broken at ${at(steps[i])}`;
+}
+
+/**
+ * Mechanical verdict. A broken limit is a FAIL even when the target load was not reached: a system too slow to
+ * take the load is worse, not unknown. Load not reached with every limit held is INCONCLUSIVE.
+ * The reporting agent explains it; it may not turn a FAIL or INCONCLUSIVE into a PASS.
+ */
+export function proposeVerdict(d: ReportData): { verdict: Verdict; reasons: string[] } {
+  const reasons: string[] = [];
+  if (d.state !== "finished" || !d.thresholds.length) {
+    reasons.push(`k6 run did not finish normally (state=${d.state}, exit=${d.k6_exit_code}); no trustworthy summary`);
+    if (d.k6_exit_code === 108) reasons.push(`the journey script stopped the run: ${d.k6_errors[0] ?? "no reason logged"}`);
+    return { verdict: "INCONCLUSIVE", reasons };
+  }
+  const notReached = d.load.phases.filter((p) => isEvaluated(p) && !p.reached);
+  const failedThresholds = d.thresholds.filter((t) => !t.ok);
+  const phaseFailures = phaseLimitFailures(d);
+  const limitBroken = failedThresholds.length > 0 || phaseFailures.length > 0;
+  const incomplete = d.observations.list.filter((o) => o.status !== "complete" && o.failure_cause !== "tooling");
+  const toolingFailed = d.observations.list.filter((o) => o.status !== "complete" && o.failure_cause === "tooling");
+  const usable = d.observations.list.filter((o) => o.status === "complete" || o.failure_cause !== "tooling");
+  const slow = d.observations.browser_limit_s !== null && d.observations.worst_measured_s !== null && d.observations.worst_measured_s > d.observations.browser_limit_s;
+
+  if (notReached.length) {
+    reasons.push(`target load not reached in: ${notReached.map((p) => `${p.name} (${p.achieved_percent}%, dropped ${p.dropped_percent}%)`).join(", ")}`);
+  }
+  for (const t of failedThresholds) reasons.push(`threshold failed: ${t.metric} ${t.rule} (actual ${t.actual})`);
+  for (const f of phaseFailures) reasons.push(`limit broken in ${f.phase}: ${f.problems.join(", ")}`);
+  const capacity = stressCapacity(d, new Set(phaseFailures.map((f) => f.phase)));
+  if (capacity) reasons.push(capacity);
+  for (const o of incomplete) reasons.push(`browser observation ${o.obs_id} incomplete (app did not show the expected result): ${o.error ?? "a step failed"}`);
+  for (const o of toolingFailed) reasons.push(`browser observation ${o.obs_id} incomplete because of a browser tooling error, says nothing about the app: ${o.error ?? ""}`);
+  reasons.push(...browserSlowSteps(d));
+  if (slow) reasons.push(`browser measured journey ${d.observations.worst_measured_s}s > limit ${d.observations.browser_limit_s}s`);
+  if (d.observations.planned_phases.length && usable.length === 0) reasons.push("no usable browser observation was recorded");
+
+  if (notReached.length && !limitBroken) {
+    if (d.test_type === "stress") reasons.push("stress: the load generator or the system could not sustain the higher steps; capacity limit needs human interpretation");
+    return { verdict: "INCONCLUSIVE", reasons };
+  }
+  if (limitBroken || incomplete.length || slow) return { verdict: "FAIL", reasons };
+  if (d.observations.planned_phases.length && usable.length === 0) return { verdict: "INCONCLUSIVE", reasons };
+  const notes = browserPhaseNotes(d);
+  reasons.push(`load reached in every phase, all thresholds passed, all browser observations complete${notes.length ? ", but not all inside their phase" : ""}`, ...notes);
+  return { verdict: "PASS", reasons };
+}
+
+/** One line that says how load was generated, in the profile's own words plus the k6 executor. */
+export function describeLoad(p: any): string {
+  const d = (s: number | undefined) => (s === undefined ? "" : `${s}s`);
+  switch (p.test_type) {
+    case "load": {
+      const l = p.load;
+      if (l.mode === "users_duration") return `${l.users} virtual users for ${d(l.duration)}${l.warmup ? ` after ${d(l.warmup)} warmup` : ""} (k6 constant-vus)`;
+      if (l.mode === "shared_iterations") return `${l.users} virtual users share ${l.iterations} journeys, max ${d(l.max_duration)} (k6 shared-iterations)`;
+      if (l.mode === "per_user_iterations") return `${l.users} virtual users x ${l.iterations_per_user} journeys each, max ${d(l.max_duration)} (k6 per-vu-iterations)`;
+      return `${l.journeys_per_minute} journeys/min for ${d(l.duration)}${l.warmup ? ` after ${d(l.warmup)} warmup` : ""} (k6 constant-arrival-rate)`;
+    }
+    case "stress":
+      return `steps from ${p.stress.start_rate} to ${p.stress.max_rate} journeys/min, +${p.stress.step_size} every ${d(p.stress.step_duration)} (k6 ramping-arrival-rate)`;
+    case "spike":
+      return `${p.spike.normal_rate} -> ${p.spike.peak_rate} -> ${p.spike.normal_rate} journeys/min (k6 ramping-arrival-rate)`;
+    case "custom":
+      return `${p.custom.stages.length} custom stages in ${p.custom.unit === "users" ? "virtual users (k6 ramping-vus)" : "journeys/min (k6 ramping-arrival-rate)"}`;
+    case "mixed":
+      return `${p.mixed.journeys.map((j: any) => `${j.journey} ${j.users !== undefined ? `${j.users} users` : `${j.journeys_per_minute}/min`}`).join(" + ")} for ${d(p.mixed.duration)} (k6 scenarios)`;
+    default:
+      return "";
+  }
+}
+
+function actualFor(values: any, rule: string): string {
+  if (!values) return "n/a";
+  const key = rule.split(/[<>=]/)[0].trim();
+  const v = values[key];
+  if (v === undefined) return "n/a";
+  return key === "rate" ? `${Math.round(v * 10000) / 100}%` : `${Math.round(v * 10) / 10}ms`;
+}
+
+const num = (v: unknown) => (typeof v === "number" ? Math.round(v * 10000) / 10000 : null);
+
+function readEvents(runId: string): any[] {
+  const f = paths.runFile(runId, "events.jsonl");
+  if (!existsSync(f)) return [];
+  return readFileSync(f, "utf8")
+    .split("\n")
+    .filter(Boolean)
+    .map((l) => {
+      try {
+        return JSON.parse(l);
+      } catch {
+        return null;
+      }
+    })
+    .filter(Boolean);
+}

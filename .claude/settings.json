@@ -1,0 +1,30 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(npm run -s perf -- validate:*)",
+      "Bash(npm run -s perf -- plan:*)",
+      "Bash(npm run -s perf -- lint-journey:*)",
+      "Bash(npm run -s perf -- validation-status:*)",
+      "Bash(npm run -s perf -- status:*)",
+      "Bash(npm run -s perf -- watch:*)",
+      "Bash(npm run -s perf -- summarize:*)",
+      "Bash(npm run -s perf -- report:*)",
+      "Bash(npm run -s perf -- compare:*)",
+      "Bash(npm run -s perf -- init-profile:*)",
+      "Bash(npm run -s perf -- validation-verdict:*)",
+      "Bash(npm test)",
+      "Bash(npm run typecheck)"
+    ],
+    "ask": [
+      "Bash(npm run -s perf -- run:*)",
+      "Bash(npm run -s perf -- precheck:*)",
+      "Bash(npm run -s perf -- validate-journey:*)",
+      "Bash(npm run -s perf -- stop:*)"
+    ],
+    "deny": [
+      "Bash(npx playwright:*)",
+      "Bash(npm install playwright:*)",
+      "Bash(npm i playwright:*)"
+    ]
+  }
+}

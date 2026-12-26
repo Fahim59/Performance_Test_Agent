@@ -1,0 +1,114 @@
+import { z } from "zod";
+import { durationField } from "./profile.js";
+
+const ApiCall = z
+  .object({
+    method: z.enum(["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"]),
+    path: z.string().startsWith("/"),
+    expect_status: z.number().int().default(200),
+    notes: z.string().optional(),
+  })
+  .strict();
+
+const Action = z
+  .object({
+    id: z.string().regex(/^[a-z0-9_]+$/),
+    name: z.string(),
+    kind: z.enum(["setup", "measured"]),
+    apis: z.array(ApiCall).default([]),
+  })
+  .strict();
+
+/** journeys/<name>/journey.yaml — the discovery record the human approves. */
+export const JourneyRecord = z
+  .object({
+    name: z.string().regex(/^[a-z0-9_]+$/),
+    title: z.string(),
+    user_story: z.string(),
+    default_environment: z.string(),
+    start: z.object({ path: z.string().startsWith("/"), description: z.string() }).strict(),
+    end: z.object({ description: z.string() }).strict(),
+    success_condition: z
+      .object({
+        business: z.string(),
+        ui: z.string(),
+        api: z.string(),
+      })
+      .strict(),
+    actions: z.array(Action).min(1),
+    test_data: z
+      .object({
+        file: z.string().optional(),
+        unique_per_iteration: z.boolean().default(false),
+        columns: z.array(z.string()).default([]),
+      })
+      .strict()
+      .prefault({}),
+    open_questions: z.array(z.string()).default([]),
+    approval: z
+      .object({
+        approved_by: z.string(),
+        approved_at: z.string(),
+        approved_items: z.array(z.enum(["start", "end", "success_condition"])),
+      })
+      .strict()
+      .nullable()
+      .default(null),
+  })
+  .strict();
+export type JourneyRecord = z.infer<typeof JourneyRecord>;
+
+const ChromeStep = z
+  .object({
+    id: z.string().regex(/^[a-z0-9_]+$/),
+    kind: z.enum(["setup", "measured"]),
+    /** Plain-language description for humans. The observer does not interpret it. */
+    do: z.string(),
+    /** What the browser does. The runner turns this into page JS; no AI reasoning at run time. */
+    action: z.enum(["navigate", "click", "type", "none"]),
+    /** navigate: URL, may use {{base_url}} */
+    url: z.string().optional(),
+    /** click/type: CSS selector of the element (optional for click when `text` is given). */
+    selector: z.string().optional(),
+    /** click: visible text of the element to click (exact match after trim). */
+    text: z.string().optional(),
+    /** type: value to enter. May use {{data.<column>}} for test data. */
+    value: z.string().optional(),
+    /**
+     * click: true only when the click loads a NEW DOCUMENT (full page load). Timing then uses the navigation start.
+     * Single-page-app route changes (URL changes without a page load) must leave this false.
+     */
+    navigates: z.boolean().default(false),
+    /** true for the action that creates or changes data (e.g. Save, Submit, Pay). A dry run stops before it. */
+    commits: z.boolean().default(false),
+    /** Done when this text is visible on the page (preferred: cheapest). */
+    expect_text: z.string().optional(),
+    /** ...or when this CSS selector matches a visible element. */
+    expect_selector: z.string().optional(),
+    /** Optional JS expression evaluated after success; its string value is the business result. */
+    capture_js: z.string().optional(),
+    /** Per-step wait cap; the profile's max_wait_for_result is the upper bound. */
+    max_wait: durationField("max_wait").optional(),
+  })
+  .strict()
+  .refine((s) => s.expect_text || s.expect_selector, { message: "each step needs expect_text or expect_selector" })
+  .refine((s) => s.action !== "navigate" || s.url, { message: "navigate needs url" })
+  .refine((s) => s.action !== "click" || s.selector || s.text, { message: "click needs selector or text" })
+  .refine((s) => s.action !== "type" || (s.selector && s.value !== undefined), { message: "type needs selector and value" });
+
+/** Front matter of journeys/<name>/chrome.md */
+export const ChromeSteps = z
+  .object({
+    journey: z.string(),
+    start_url: z.string(),
+    stop_rule: z.string(),
+    /** Business success: checked after the last step. */
+    success: z
+      .object({ text: z.string().optional(), selector: z.string().optional(), capture_js: z.string().optional() })
+      .strict()
+      .refine((s) => s.text || s.selector, { message: "success needs text or selector" }),
+    steps: z.array(ChromeStep).min(1),
+  })
+  .strict();
+export type ChromeSteps = z.infer<typeof ChromeSteps>;
+export type ChromeStep = z.infer<typeof ChromeStep>;

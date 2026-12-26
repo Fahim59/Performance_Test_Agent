@@ -1,0 +1,74 @@
+# =============================================================================
+# MIXED profile  (/mixed_test <mix-name>)
+# Question it answers: "Do our journeys meet targets when they run AT THE SAME TIME?"
+# Several journeys, each with its own traffic, in one k6 run (k6 scenarios).
+# Edit the values, then run:  npm run perf -- validate profiles/<mix-name>/mixed.yaml --project <project>
+# Durations: 30s, 2m, 1m30s, 1h.
+# =============================================================================
+test_type: mixed
+name: CHANGE_ME                # name of this mix; reports go to reports/<name>/
+environment: CHANGE_ME         # environments/<environment>.yaml
+
+mixed:
+  duration: 5m                 # how long all journeys run together
+  warmup: 30s                  # optional: ramp every journey from 0 first
+  # Every journey must be prepared and validated (/prepare_journey) first.
+  # Each journey uses ONE of:
+  #   journeys_per_minute  (k6 constant-arrival-rate, RECOMMENDED)
+  #   users                (k6 constant-vus)
+  # All journeys in one mix must use the same one.
+  journeys:
+    - { journey: CHANGE_ME_1, journeys_per_minute: 42 }   # e.g. 70% browse
+    - { journey: CHANGE_ME_2, journeys_per_minute: 18 }   # e.g. 30% checkout
+
+# Phases: warmup (if set), steady.
+# Thresholds below apply to the whole mix AND to every journey separately.
+# virtual_users.max (option A sizing) applies per journey.
+# ---------------------------------------------------------------------------
+# Who: a load generator (k6) sends many API journeys; ONE real user is watched
+# in Chrome. These settings control the Chrome part. Keep them small: every
+# observation costs AI tokens.
+# ---------------------------------------------------------------------------
+browser_observation:
+  # Which journey Chrome follows (one real user). Default: the first journey in the list.
+  journey: CHANGE_ME_2
+  enabled: true
+  # Phases in which Chrome performs the saved steps once. See "Phases" above.
+  observe_during: [steady]
+  # How many real-user journeys per observed phase (1-5). Default 1.
+  journeys_per_phase: 1
+  # Hard cap per step: if the expected text/element is not there in time,
+  # the observation ends as "incomplete" with evidence. No retries.
+  max_wait_for_result: 30s
+  # Hard cap on browser steps per observation.
+  max_steps: 20
+  # Wait this long after a phase starts (max 20% of the phase) before
+  # checking the target load was reached and opening Chrome.
+  settle: 30s
+
+# ---------------------------------------------------------------------------
+# Pass / fail rules. YOU set these; the AI never changes them.
+# ---------------------------------------------------------------------------
+thresholds:
+  response_time:          # measured actions only (setup like login is excluded)
+    p95_ms: 800           # 95% of measured requests faster than this
+    p99_ms: 1500          # optional
+    # avg_ms: 400         # optional
+  business_success_rate_percent: 99   # journeys whose business checks all passed
+  http_error_rate_max_percent: 1      # failed HTTP requests, all requests
+  # browser_journey_max_seconds: 10   # optional: real-user measured time in Chrome
+
+# When is the target load "reached"? If not reached, Chrome is skipped for that
+# phase and the report says the result is not valid for the requested load.
+load_tolerance:
+  min_achieved_percent: 90   # journeys started vs planned
+  max_dropped_percent: 5     # journeys k6 could not start (no free virtual user)
+
+# Load generator sizing. Usually leave as is.
+virtual_users:
+  expected_journey_seconds: 5   # rough time of one journey; sizes the VU pool (option A)
+                                # and estimates journeys/min for the environment cap (B, C, D)
+  # max: 200                    # option A only: hard cap on virtual users
+
+# How often a live summary line is shown in chat during the run.
+live_summary_every: 30s

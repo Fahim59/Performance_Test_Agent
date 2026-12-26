@@ -1,0 +1,36 @@
+# REFERENCE ONLY - shows the shape of a discovery record. Not a real journey.
+# The journey-discovery agent writes journeys/<name>/journey.yaml in this shape.
+# A human approves start, end and success_condition; the agent always writes approval: null.
+name: example_search_product
+title: Search for a product
+user_story: >
+  As a signed-in shopper, I search for a product by name,
+  so that I can see matching products.
+default_environment: CHANGE_ME          # file name in environments/ without .yaml
+start:
+  path: /login
+  description: Login page visible. User not signed in.
+end:
+  description: Search results page shows at least one product card.
+success_condition:
+  business: The shopper sees at least one product matching the search term.
+  ui: 'Text "results for" visible and at least one element ".product-card".'
+  api: GET /api/products?q=<term> returns 200 with items.length > 0.
+actions:
+  - id: login
+    name: Sign in with a test user
+    kind: setup                         # setup = not counted in response-time thresholds
+    apis:
+      - { method: POST, path: /api/login, expect_status: 200, notes: returns a session token }
+  - id: search
+    name: Search for a product
+    kind: measured                      # measured = counted in thresholds
+    apis:
+      - { method: GET, path: /api/products, expect_status: 200 }
+test_data:
+  file: data/example_search_product.csv
+  unique_per_iteration: false
+  columns: [username, password, search_term]
+open_questions:
+  - Should login be measured or setup only?
+approval: null

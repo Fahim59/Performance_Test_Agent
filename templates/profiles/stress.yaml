@@ -1,0 +1,63 @@
+# =============================================================================
+# STRESS TEST profile  (/stress_test <journey>)
+# Question it answers: "At what load does the journey stop meeting targets?"
+# Load climbs in steps: start_rate, start_rate+step_size, ... up to max_rate.
+# Edit the values, then run:  npm run perf -- validate profiles/<journey>/stress.yaml --project <project>
+# =============================================================================
+test_type: stress
+journey: CHANGE_ME
+environment: CHANGE_ME
+
+stress:
+  start_rate: 10               # journeys/min on the first step
+  step_size: 10                # added on each next step
+  step_duration: 2m            # how long each step is held
+  max_rate: 60                 # last step (inclusive)
+  ramp_between_steps: 10s      # time to move from one step to the next
+
+# Phases: step_1, ramp_to_step_2, step_2, ... (aliases: first_step, last_step, all_steps)
+# ---------------------------------------------------------------------------
+# Who: a load generator (k6) sends many API journeys; ONE real user is watched
+# in Chrome. These settings control the Chrome part. Keep them small: every
+# observation costs AI tokens.
+# ---------------------------------------------------------------------------
+browser_observation:
+  enabled: true
+  # Phases in which Chrome performs the saved steps once. See "Phases" above.
+  observe_during: [first_step, last_step]
+  # How many real-user journeys per observed phase (1-5). Default 1.
+  journeys_per_phase: 1
+  # Hard cap per step: if the expected text/element is not there in time,
+  # the observation ends as "incomplete" with evidence. No retries.
+  max_wait_for_result: 30s
+  # Hard cap on browser steps per observation.
+  max_steps: 20
+  # Wait this long after a phase starts (max 20% of the phase) before
+  # checking the target load was reached and opening Chrome.
+  settle: 30s
+
+# ---------------------------------------------------------------------------
+# Pass / fail rules. YOU set these; the AI never changes them.
+# ---------------------------------------------------------------------------
+thresholds:
+  response_time:          # measured actions only (setup like login is excluded)
+    p95_ms: 800           # 95% of measured requests faster than this
+    p99_ms: 1500          # optional
+    # avg_ms: 400         # optional
+  business_success_rate_percent: 99   # journeys whose business checks all passed
+  http_error_rate_max_percent: 1      # failed HTTP requests, all requests
+  # browser_journey_max_seconds: 10   # optional: real-user measured time in Chrome
+
+# When is the target load "reached"? If not reached, Chrome is skipped for that
+# phase and the report says the result is not valid for the requested load.
+load_tolerance:
+  min_achieved_percent: 90   # journeys started vs planned
+  max_dropped_percent: 5     # journeys k6 could not start (no free virtual user)
+
+# Load generator sizing. Usually leave as is.
+virtual_users:
+  expected_journey_seconds: 5   # rough time of one journey; sizes the VU pool
+  # max: 200                    # hard cap on virtual users
+
+# How often a live summary line is shown in chat during the run.
+live_summary_every: 30s

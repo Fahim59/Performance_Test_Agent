@@ -1,0 +1,4 @@
+# Keep LF everywhere: YAML/template parsing in the runner breaks on CRLF checkouts (Windows core.autocrlf=true).
+* text=auto eol=lf
+*.png binary
+*.jpg binary

@@ -1,0 +1,6 @@
+node_modules/
+.env
+.claude/settings.local.json
+
+# Project data (addresses, test data, reports) is private: never commit it here
+/projects/

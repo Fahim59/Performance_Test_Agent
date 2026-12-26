@@ -1,0 +1,15 @@
+# Copy to environments/<name>.yaml
+name: CHANGE_ME
+base_url: https://staging.example.com
+health_check:
+  path: /health
+  expect_status: 200
+  timeout_seconds: 10
+# Separate backend? Use a list; `url` may use {{NAME}} from variables:
+# health_check:
+#   - { name: frontend, path: / }
+#   - { name: backend, url: "{{API_BASE_URL}}/health", expect_status: 200 }
+max_journeys_per_minute: 120                    # agreed with the environment owner
+required_env_vars: [PERF_USER, PERF_PASSWORD]   # values from shell or .env
+variables: {}                                   # non-secret values, available as __ENV.<KEY> in k6
+# source_repo: [C:/code/my-backend, C:/code/my-frontend]   # optional, local app source folder(s); read only by /recommendation

@@ -1,0 +1,163 @@
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { paths, ensureDir } from "../util/paths.js";
+import { formatDuration } from "../util/duration.js";
+import type { ReportData } from "./summarize.js";
+import { renderSummaryHtml } from "./summary.js";
+import { renderTechnicalHtml } from "./technical.js";
+
+const table = (head: string[], rows: (string | number | null | undefined)[][]) =>
+  rows.length
+    ? [`| ${head.join(" | ")} |`, `|${head.map(() => "---").join("|")}|`, ...rows.map((r) => `| ${r.map((c) => (c ?? "-").toString().replace(/\|/g, "\\|")).join(" | ")} |`)].join("\n")
+    : "_none_";
+
+const pct = (v: number | null) => (v === null ? "-" : `${Math.round(v * 10000) / 100}%`);
+
+export function observationSentence(d: ReportData): string {
+  const o = d.observations;
+  const skipped = o.skipped.length ? `, ${o.skipped.length} skipped because the target load was not reached` : "";
+  return `Based on **${o.total} browser observation${o.total === 1 ? "" : "s"}** (${o.complete} complete, ${o.incomplete} incomplete${skipped}) of one real user in Chrome, alongside ${d.load.journeys_started} k6 journeys.`;
+}
+
+export function renderMarkdown(d: ReportData): string {
+  const tplFile = paths.reportTemplate;
+  const tpl = readFileSync(tplFile, "utf8");
+  const analysisFile = paths.runFile(d.run_id, "analysis.md");
+  const analysis = existsSync(analysisFile)
+    ? readFileSync(analysisFile, "utf8").trim()
+    : "_Investigation notes not written yet. Run the investigation-report skill._";
+
+  const target = (p: { target_from: number; target_to: number }) => (p.target_from === p.target_to ? p.target_to : `${p.target_from}→${p.target_to}`);
+  const users = d.unit === "users";
+  const loadTable = users
+    ? table(
+        ["Phase", "Target users", "Active users (avg)", "Journeys started", "Achieved", "Reached?", "p95 ms", "Business fails"],
+        d.load.phases.map((p) => [
+          p.name,
+          target(p),
+          p.active_users,
+          p.planned_iterations ? `${p.started} of ${p.planned_iterations} planned` : p.started,
+          `${p.achieved_percent}%`,
+          p.reached ? "yes" : "**NO**",
+          p.p95_ms,
+          `${p.business_failed}/${p.business_total}`,
+        ]),
+      )
+    : table(
+        ["Phase", "Target /min", "Expected", "Started", "Achieved", "Dropped", "Reached?", "p95 ms", "Business fails"],
+        d.load.phases.map((p) => [
+          p.name,
+          target(p),
+          p.expected,
+          p.started,
+          `${p.achieved_percent}%`,
+          `${p.dropped_percent}%`,
+          p.reached ? "yes" : "**NO**",
+          p.p95_ms,
+          `${p.business_failed}/${p.business_total}`,
+        ]),
+      );
+  const journeyTable = d.per_journey.length
+    ? "### Per journey (mixed test, after warmup)\n\n" +
+      table(
+        ["Journey", users ? "Target users" : "Expected", "Started", "Achieved", "Dropped", "Reached?", "p95 ms", "p99 ms", "Business fails", "HTTP fails"],
+        d.per_journey.map((j) => [
+          j.journey + (j.journey === d.observed_journey ? " (Chrome)" : ""),
+          users ? j.target_users : j.expected,
+          j.started,
+          users ? "not checked per journey" : `${j.achieved_percent}%`,
+          users ? "-" : `${j.dropped_percent}%`,
+          j.reached ? "yes" : "**NO**",
+          j.p95_ms,
+          j.p99_ms,
+          `${j.business_failed}/${j.business_total}`,
+          `${j.http_failed}/${j.http_total}`,
+        ]),
+      )
+    : "";
+  const thresholdTable = table(
+    ["Metric", "Rule", "Actual", "Result"],
+    d.thresholds.map((t) => [t.metric, `\`${t.rule}\``, t.actual, t.ok ? "pass" : "**FAIL**"]),
+  );
+  const overall = table(
+    ["Measure", "Value"],
+    [
+      ["Journeys completed (k6 iterations)", d.overall.iterations],
+      ["Response time avg / p95 / p99 (ms)", `${d.overall.avg_ms ?? "-"} / ${d.overall.p95_ms ?? "-"} / ${d.overall.p99_ms ?? "-"}`],
+      ["Business success rate", pct(d.overall.business_success_rate)],
+      ["HTTP error rate", pct(d.overall.http_error_rate)],
+      ["Dropped iterations (load generator could not start)", d.load.dropped_total],
+    ],
+  );
+  const obsTable = table(
+    ["Observation", "Requested phase", "Phases spanned", "Status", "Measured time", "Success condition", "Business result", "Error"],
+    d.observations.list.map((o) => [
+      o.obs_id,
+      o.phase_requested,
+      (o.phases_spanned ?? []).join(" → "),
+      o.status === "complete" ? "complete" : "**incomplete**",
+      o.measured_ms ? `${(o.measured_ms / 1000).toFixed(2)}s` : "-",
+      o.success_condition_met ? "met" : "**not met**",
+      typeof o.business_result === "string" ? o.business_result : JSON.stringify(o.business_result ?? null),
+      o.failure_cause ? `${o.failure_cause}: ${o.error ?? ""}` : "",
+    ]),
+  );
+  const obsSteps = d.observations.list
+    .map(
+      (o) =>
+        `**${o.obs_id} steps**\n\n` +
+        table(
+          ["#", "Step", "Kind", "Started in", "Ended in", "Duration", "Result", "Evidence"],
+          o.steps.map((s, i) => [i + 1, s.id, s.kind, s.start_phase, s.end_phase, `${s.duration_ms}ms`, s.result === "ok" ? "ok" : `**${s.result}**`, (s.error ?? s.evidence ?? "").slice(0, 160)]),
+        ) +
+        (o.screenshot ? `\n\nFailure screenshot: \`${o.screenshot}\`` : ""),
+    )
+    .join("\n\n");
+  const skipped = d.observations.skipped.length
+    ? d.observations.skipped.map((s) => `- ${s.phase}: ${s.reason} (achieved ${s.achieved_percent}% of target). Chrome was not opened.`).join("\n")
+    : "_none_";
+  const failed = d.failed_samples.length
+    ? table(["Check", "Count (sampled)", "Example evidence"], d.failed_samples.map((f) => [f.check, f.count, JSON.stringify(f.example).slice(0, 200)]))
+    : "_none_";
+
+  const vars: Record<string, string> = {
+    journey: d.journey,
+    test_type: d.test_type,
+    run_id: d.run_id,
+    environment: d.environment,
+    base_url: d.base_url,
+    t0: d.t0 ?? "-",
+    duration: formatDuration(d.duration_s),
+    state: d.state,
+    k6_exit_code: String(d.k6_exit_code),
+    generated_at: new Date().toISOString(),
+    verdict: d.verdict_proposal.verdict,
+    observation_sentence: observationSentence(d),
+    load_table: loadTable,
+    load_model: d.load_model,
+    journey_table: journeyTable,
+    observed_journey: d.observed_journey ?? "none (Chrome disabled)",
+    charts: "_Charts: see technical.html in this folder._",
+    threshold_table: thresholdTable,
+    overall_table: overall,
+    failed_samples: failed,
+    k6_errors: d.k6_errors.length ? d.k6_errors.map((e) => `- \`${e}\``).join("\n") : "_none_",
+    observation_table: obsTable,
+    observation_steps: obsSteps,
+    skipped_list: skipped,
+    verdict_reasons: d.verdict_proposal.reasons.length ? "\n\n" + d.verdict_proposal.reasons.map((r) => `- ${r}`).join("\n") : "none",
+    analysis,
+    profile_json: JSON.stringify(d.profile, null, 2),
+  };
+  return tpl.replace(/\{\{(\w+)\}\}/g, (_, k) => vars[k] ?? `{{${k}}}`);
+}
+
+export function writeReport(d: ReportData): { summary: string; md: string; html: string } {
+  ensureDir(paths.reportDir(d.journey, d.run_id));
+  const summary = paths.reportFile(d.journey, d.run_id, "report.html");
+  const md = paths.reportFile(d.journey, d.run_id, "technical.md");
+  const html = paths.reportFile(d.journey, d.run_id, "technical.html");
+  writeFileSync(summary, renderSummaryHtml(d), "utf8");
+  writeFileSync(md, renderMarkdown(d), "utf8");
+  writeFileSync(html, renderTechnicalHtml(d), "utf8");
+  return { summary, md, html };
+}
