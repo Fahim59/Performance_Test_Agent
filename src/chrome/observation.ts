@@ -2,6 +2,7 @@ import { copyFileSync, existsSync, readdirSync } from "node:fs";
 import { extname } from "node:path";
 import { paths, readJson } from "../util/paths.js";
 import type { ChromePlan } from "./plan.js";
+import { parseSplits } from "./split.js";
 
 /**
  * The chrome-observer writes `observations/<obs_id>.json` with the raw tool outputs of the plan, in order, under
@@ -54,16 +55,18 @@ function parse(o: unknown): any {
 export function assembleObservation(raw: RawObservation, plan: Pick<ChromePlan, "mode" | "steps" | "stopped_before"> | undefined): AssembledObservation {
   if (Array.isArray(raw.steps) && !raw.outputs) return raw as unknown as AssembledObservation;
   const byId = new Map<string, any>();
+  const splits = new Map<string, object>();
   for (const out of raw.outputs ?? []) {
     const v = parse(out);
     if (!v || typeof v !== "object") continue;
+    for (const [id, s] of parseSplits(v)) splits.set(id, s);
     // step records; a recovery `collect` call returns { records: [...] }
     for (const r of Array.isArray(v.records) ? v.records : [v]) if (r && typeof r.id === "string" && typeof r.result === "string") byId.set(r.id, r);
   }
   const meta = plan?.steps ?? [...byId.values()].map((r) => ({ n: r.n, id: r.id, kind: r.kind }));
   const steps = meta.map((m) => {
     const r = byId.get(m.id);
-    return r ? { ...r, n: m.n, kind: m.kind, ...("max_wait_ms" in m ? { max_wait_ms: m.max_wait_ms } : {}) } : { n: m.n, id: m.id, kind: m.kind, result: "not_run" };
+    return r ? { ...r, ...splits.get(m.id), n: m.n, kind: m.kind, ...("max_wait_ms" in m ? { max_wait_ms: m.max_wait_ms } : {}) } : { n: m.n, id: m.id, kind: m.kind, result: "not_run" };
   });
   const ran = steps.filter((s) => s.result !== "not_run" && typeof s.started_at_ms === "number");
   const bad = steps.find((s) => s.result !== "ok");

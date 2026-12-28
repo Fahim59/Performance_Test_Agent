@@ -1,4 +1,5 @@
 import { readObservations } from "../chrome/observation.js";
+import type { StepSplit } from "../chrome/split.js";
 import { existsSync, readFileSync } from "node:fs";
 import { paths, readJson, writeJson } from "../util/paths.js";
 import { phaseAt, type Timeline } from "../phases.js";
@@ -10,7 +11,7 @@ export const TOOLING = /^\s*tooling:|Detached while handling command|extension i
 
 export type Verdict = "PASS" | "FAIL" | "INCONCLUSIVE";
 
-export interface ObservationStep {
+export interface ObservationStep extends StepSplit {
   max_wait_ms?: number;
   id: string;
   kind: "setup" | "measured";

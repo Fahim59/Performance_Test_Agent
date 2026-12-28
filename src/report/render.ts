@@ -2,7 +2,7 @@ import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { paths, ensureDir } from "../util/paths.js";
 import { formatDuration } from "../util/duration.js";
 import { ranOutsideLoad, type ReportData } from "./summarize.js";
-import { renderSummaryHtml } from "./summary.js";
+import { renderSummaryHtml, splitCells, callCells, hasSplit, SPLIT_HEAD, SPLIT_NOTE } from "./summary.js";
 import { renderTechnicalHtml } from "./technical.js";
 
 const table = (head: string[], rows: (string | number | null | undefined)[][]) =>
@@ -110,9 +110,10 @@ export function renderMarkdown(d: ReportData): string {
       (o) =>
         `**${o.obs_id} steps**\n\n` +
         table(
-          ["#", "Step", "Kind", "Started in", "Ended in", "Duration", "Result", "Evidence"],
-          o.steps.map((s, i) => [i + 1, s.id, s.kind, s.start_phase, s.end_phase, `${s.duration_ms}ms`, s.result === "ok" ? "ok" : `**${s.result}**`, (s.error ?? s.evidence ?? "").slice(0, 160)]),
+          ["#", "Step", "Kind", "Started in", "Ended in", "Duration", ...(hasSplit(o.steps) ? [...SPLIT_HEAD, "Calls (app + third party)", "Slowest call"] : []), "Result", "Evidence"],
+          o.steps.map((s, i) => [i + 1, s.id, s.kind, s.start_phase, s.end_phase, `${s.duration_ms}ms`, ...(hasSplit(o.steps) ? [...splitCells(s), ...callCells(s)] : []), s.result === "ok" ? "ok" : `**${s.result}**`, (s.error ?? s.evidence ?? "").slice(0, 160)]),
         ) +
+        (hasSplit(o.steps) ? `\n\n_${SPLIT_NOTE}_` : "") +
         (o.screenshot ? `\n\nFailure screenshot: \`${o.screenshot}\`` : ""),
     )
     .join("\n\n");

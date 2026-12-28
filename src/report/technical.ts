@@ -4,7 +4,7 @@ import { paths, readJson } from "../util/paths.js";
 import { formatDuration } from "../util/duration.js";
 import { BUCKET_S } from "../run/stats.js";
 import { finalVerdict, cutOffNote, ranOutsideLoad, verdictWhy, isBelowSuccessLimit, type ReportData } from "./summarize.js";
-import { esc, human, pct, thresholdRow } from "./summary.js";
+import { esc, human, pct, thresholdRow, splitCells, callCells, hasSplit, SPLIT_HEAD, SPLIT_NOTE } from "./summary.js";
 import { observationSentence } from "./render.js";
 
 /**
@@ -120,7 +120,7 @@ export function renderTechnicalHtml(d: ReportData): string {
   const k6err = d.k6_errors.length ? `<ul>${d.k6_errors.map((e) => `<li><code>${esc(e)}</code></li>`).join("")}</ul>` : "<p><em>none</em></p>";
 
   const obsTable = tbl(["Observation", "Requested phase", "Phases spanned", "Status", "Measured time", "Success condition", "Business result", "Error"], o.list.map((x) => [esc(x.obs_id), esc(x.phase_requested), esc((x.phases_spanned ?? []).join(" → ")), x.status === "complete" ? "complete" : "<b>incomplete</b>", x.measured_ms ? `${(x.measured_ms / 1000).toFixed(2)} s` : "-", x.success_condition_met ? "met" : "<b>not met</b>", esc(typeof x.business_result === "string" ? x.business_result : JSON.stringify(x.business_result ?? null)), esc(x.failure_cause ? `${x.failure_cause}: ${x.error ?? ""}` : "")]));
-  const obsSteps = o.list.map((x) => `<h3>${esc(x.obs_id)} steps</h3>` + tbl(["#", "Step", "What it does", "Kind", "Duration", "Result", "Started in → ended in"], x.steps.map((s, i) => [String(i + 1), `<code>${esc(s.id)}</code>`, esc(steps.get(s.id) ?? human(s.id)), s.kind, `${s.duration_ms} ms`, `<span class="${s.result === "ok" ? "ok" : "no"}">${esc(s.result)}</span>${s.error ? "<br><span class=\"note\">" + esc(s.error.slice(0, 160)) + "</span>" : ""}`, esc(s.start_phase === s.end_phase ? s.start_phase ?? "-" : `${s.start_phase} → ${s.end_phase}`)]), "4") + (x.screenshot ? `<p class="note">Failure screenshot: <code>${esc(x.screenshot)}</code></p>` : "")).join("");
+  const obsSteps = o.list.map((x) => `<h3>${esc(x.obs_id)} steps</h3>` + tbl(["#", "Step", "What it does", "Kind", "Duration", ...(hasSplit(x.steps) ? [...SPLIT_HEAD, "Calls (app + third party)", "Slowest call"] : []), "Result", "Started in → ended in"], x.steps.map((s, i) => [String(i + 1), `<code>${esc(s.id)}</code>`, esc(steps.get(s.id) ?? human(s.id)), s.kind, `${s.duration_ms} ms`, ...(hasSplit(x.steps) ? [...splitCells(s), ...callCells(s)].map(esc) : []), `<span class="${s.result === "ok" ? "ok" : "no"}">${esc(s.result)}</span>${s.error ? "<br><span class=\"note\">" + esc(s.error.slice(0, 160)) + "</span>" : ""}`, esc(s.start_phase === s.end_phase ? s.start_phase ?? "-" : `${s.start_phase} → ${s.end_phase}`)]), "4") + (hasSplit(x.steps) ? `<p class="note">${SPLIT_NOTE} The slowest call shows its whole time, also when only part of it was inside the step.</p>` : "") + (x.screenshot ? `<p class="note">Failure screenshot: <code>${esc(x.screenshot)}</code></p>` : "")).join("");
   const skipped = o.skipped.length ? `<ul>${o.skipped.map((s) => `<li>${esc(s.phase)}: ${esc(s.reason)} (achieved ${s.achieved_percent}% of target). Chrome was not opened.</li>`).join("")}</ul>` : "<p><em>none</em></p>";
 
   const toc: [string, string][] = [["s1", "1. Was the target load achieved?"], ["s2", "2. Thresholds"], ["s3", "3. API results (k6)"], ["s4", "4. Real-user observations (Chrome)"], ["s5", "5. Verdict reasoning and evidence"], ["s6", "6. Human decision"], ["s7", "Appendix: profile used"]];

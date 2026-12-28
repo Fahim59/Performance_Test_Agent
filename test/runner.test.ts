@@ -18,11 +18,12 @@ import { proposeVerdict, TOOLING, finalVerdict, type ReportData } from "../src/r
 import { compareRuns } from "../src/report/compare.js";
 import { loadReached } from "../src/run/runner.js";
 import { silenceMs } from "../src/run/watch.js";
-import { thresholdRow, renderSummaryHtml } from "../src/report/summary.js";
+import { thresholdRow, renderSummaryHtml, splitCells, hasSplit } from "../src/report/summary.js";
 import { renderTechnicalHtml } from "../src/report/technical.js";
 import { observationSentence } from "../src/report/render.js";
 import { parseLogLine, stopK6, freePort } from "../src/run/k6.js";
 import { buildChromePlan } from "../src/chrome/plan.js";
+import { appHosts } from "../src/chrome/split.js";
 import { lintChromeSteps, lintK6Script, lintK6Warnings, type Bundle } from "../src/validate.js";
 import { assembleObservation, keepScreenshot } from "../src/chrome/observation.js";
 import { ChromeSteps } from "../src/schema/journey.js";
@@ -548,7 +549,7 @@ describe("chrome plan", () => {
     expect(plan.chunks[0].slice(0, 3).map((b) => b.name)).toEqual(["navigate", "computer", "javascript_tool"]);
     expect(plan.chunks[0][0].input.url).toBe("https://x.test/create");
     expect(String(plan.chunks[2].at(-1)!.input.text)).toContain("summary: true");
-    expect(plan.chunks.flat().filter((b) => b.name === "javascript_tool")).toHaveLength(1 + 20 + 1);
+    expect(plan.chunks.flat().filter((b) => b.name === "javascript_tool")).toHaveLength(1 + 20 + 4 + 1); // begin, steps, time splits (5 steps each), summary
     expect(plan.steps.map((s) => s.n)).toEqual(steps.map((_, i) => i + 1));
   });
 
@@ -670,6 +671,125 @@ describe("chrome plan", () => {
     expect(warnings.join("\n")).toMatch(/may be gone by then/);
     expect(warnings.join("\n")).toMatch(/step save has navigates: true/);
     expect(warnings.join("\n")).toMatch(/no Chrome step has commits: true.*POST \/api\/v1\/Orders/);
+  });
+});
+
+describe("API and browser time per step", () => {
+  const APP = "https://api.test", THIRD = "https://geo.other";
+  /** A page whose buttons run `actions`; `call` is a fetch that takes ms (null = never finishes) and is listed like Chrome does. */
+  function page(actions: Record<string, (call: (url: string, ms: number | null) => Promise<void>, show: (t: string) => void) => void>, preloaded = 0) {
+    const g = globalThis as any;
+    delete g.__perfSplit;
+    let text = "";
+    const entries: any[] = Array.from({ length: preloaded }, (_, i) => ({ initiatorType: "img", name: `https://x.test/${i}.png`, startTime: performance.now() - 1, duration: 1 }));
+    const real = performance;
+    const perf = { now: () => real.now(), timeOrigin: real.timeOrigin, getEntriesByType: (t: string) => (t === "resource" ? entries : []) };
+    const oldFetch = g.fetch;
+    Object.defineProperty(g, "performance", { value: perf, configurable: true, writable: true });
+    g.fetch = (url: string, ms: number | null) => {
+      if ((ms as unknown) === "raw") return g.__raw; // an answer Chrome does not list
+      const startTime = real.now();
+      return ms === null ? new Promise(() => {}) : new Promise<void>((r) => setTimeout(() => { entries.push({ initiatorType: "fetch", name: url, startTime, duration: real.now() - startTime }); r(); }, ms));
+    };
+    const call = (url: string, ms: number | null) => (globalThis as any).fetch(url, ms);
+    fakePage(Object.fromEntries(Object.entries(actions).map(([k, f]) => [`#${k}`, { text: k, onClick: () => f(call, (t) => (text += t)) }])), () => text);
+    return () => { Object.defineProperty(g, "performance", { value: real, configurable: true, writable: true }); g.fetch = oldFetch; delete g.__perfSplit; };
+  }
+  const run = async (actions: Parameters<typeof page>[0], preloaded = 0) => {
+    const restore = page(actions, preloaded);
+    try {
+      const steps = Object.keys(actions).map((k) => ({ id: k, kind: "measured", do: k, action: "click", selector: `#${k}`, expect_text: `${k}-done`, max_wait: "1s" }));
+      const cs = ChromeSteps.parse({ journey: "demo", start_url: "{{base_url}}/create", stop_rule: "stop", success: { text: "done" }, steps });
+      const obs = await runChunks(buildChromePlan(cs, "https://x.test", 1, 50, { appHosts: ["x.test", "api.test"] }));
+      for (const s of obs.steps) if (s.other_ms !== undefined) expect(s.app_api_ms + s.third_party_ms + s.other_ms).toBe(s.duration_ms);
+      return obs.steps;
+    } finally { restore(); }
+  };
+  const near = (v: number, want: number) => { expect(v).toBeGreaterThanOrEqual(want - 15); expect(v).toBeLessThan(want + 90); };
+
+  it("slow API: app time, with path masked and without its query", async () => {
+    const [s] = await run({ a: (call, show) => void call(`${APP}/api/v1/orders/123/items?token=secret`, 300).then(() => show("a-done")) });
+    near(s.app_api_ms, 300);
+    expect(s).toMatchObject({ third_party_ms: 0, app_calls: 1, third_party_calls: 0, slowest_call: { path: "/api/v1/orders/:id/items", party: "app" } });
+  });
+  it("slow third party: not counted as app time", async () => {
+    const [s] = await run({ a: (call, show) => void call(`${THIRD}/v1/geocode`, 300).then(() => show("a-done")) });
+    near(s.third_party_ms, 300);
+    expect(s).toMatchObject({ app_api_ms: 0, slowest_call: { path: "/v1/geocode", party: "third party" } });
+  });
+  it("heavy JavaScript: browser and other", async () => {
+    const [s] = await run({ a: (_, show) => { const end = Date.now() + 300; while (Date.now() < end); show("a-done"); } });
+    near(s.other_ms, 300);
+    expect(s).toMatchObject({ app_api_ms: 0, third_party_ms: 0, app_calls: 0, slowest_call: null });
+  });
+  it("parallel calls: overlapping time counts once, and as app time when both parties overlap", async () => {
+    const [s] = await run({ a: (call, show) => void Promise.all([call(`${APP}/one`, 300), call(`${APP}/two`, 280), call(`${THIRD}/geo`, 500)]).then(() => show("a-done")) });
+    near(s.app_api_ms, 300);
+    near(s.third_party_ms, 200);
+    expect(s).toMatchObject({ app_calls: 2, third_party_calls: 1, slowest_call: { path: "/geo", party: "third party" } });
+  });
+  it("late call: its part inside each step is counted once it has finished", async () => {
+    const [a, b] = await run({
+      a: (call, show) => { void call(`${APP}/late`, 400).then(() => show("b-done")); setTimeout(() => show("a-done"), 150); },
+      b: () => {},
+    });
+    near(a.app_api_ms, a.duration_ms);
+    expect(a.app_calls).toBe(1);
+    near(a.app_api_ms + b.app_api_ms, 400);
+  });
+  it("a call that ends after a timed-out step is still counted, not unknown", async () => {
+    const [s] = await run({ a: (call) => void call(`${APP}/slow`, 1500) });
+    expect(s.result).toBe("timeout");
+    near(s.app_api_ms, s.duration_ms);
+  });
+  it("pending call: unknown for the step it was running in, not for steps before it", async () => {
+    const [a, b] = await run({ a: (_, show) => show("a-done"), b: (call, show) => { void call(`${APP}/hang`, null); setTimeout(() => show("b-done"), 100); } });
+    expect(a.split_unknown).toBeUndefined();
+    expect(b.split_unknown).toBe("a call never finished");
+    expect(b.other_ms).toBeUndefined();
+  }, 10_000);
+  it("a finished fetch whose body the app never read is not listed by Chrome: counted until its answer, not pending", async () => {
+    const answer = (ms: number, bodyUsed: boolean) => new Promise((r) => setTimeout(() => r({ bodyUsed }), ms));
+    const [a, b] = await run({
+      a: (_, show) => { const g = globalThis as any; g.__raw = answer(300, false); void g.fetch(`${APP}/unread`, "raw").then(() => show("a-done")); },
+      b: (_, show) => { const g = globalThis as any; g.__raw = answer(50, true); void g.fetch(`${APP}/downloading`, "raw").then(() => show("b-done")); },
+    });
+    near(a.app_api_ms, 300);
+    expect(a).toMatchObject({ app_calls: 1, slowest_call: { path: "/unread", party: "app" } });
+    expect(b.split_unknown).toBe("a call never finished"); // its body is still being read
+  }, 10_000);
+  it("full buffer: unknown for a step during the gap, known again after it", async () => {
+    const restore = page({ a: () => {} }, 250);
+    try {
+      const plan = buildChromePlan(ChromeSteps.parse({ journey: "demo", start_url: "{{base_url}}/create", stop_rule: "stop", success: { text: "x" }, steps: [{ id: "a", kind: "measured", do: "a", action: "none", expect_text: "x" }] }), "https://x.test", 1, 50);
+      const js = plan.chunks.flat().filter((i) => i.name === "javascript_tool").map((i) => String(i.input.text));
+      const exec = (t: string) => new Function(`return (async () => ${t})()`)();
+      await new Promise((r) => setTimeout(r, 30));
+      await exec(js[0]);
+      const now = Date.now();
+      sessionStorage.setItem("perf_obs", JSON.stringify([{ id: "a", result: "ok", started_at_ms: now - 20, ended_at_ms: now + 5, duration_ms: 25 }]));
+      expect(JSON.parse(await exec(js.at(-2)!))).toEqual({ splits: [["a", "buffer"]] });
+      sessionStorage.setItem("perf_obs", JSON.stringify([{ id: "a", result: "ok", started_at_ms: now + 10, ended_at_ms: now + 20, duration_ms: 10 }]));
+      expect(JSON.parse(await exec(js.at(-2)!))).toEqual({ splits: [["a", 0, 0, 10, 0, 0]] });
+    } finally { restore(); }
+  });
+  it("long paths and ids keep every output under 1000 characters", async () => {
+    const id = (i: number) => `step_with_a_very_long_name_number_${"x".repeat(60)}_${i}`;
+    const steps = await run(Object.fromEntries(Array.from({ length: 5 }, (_, i) => [id(i), (call: any, show: any) => void call(`${APP}/${"segment/".repeat(20)}`, 20).then(() => show(`${id(i)}-done`))])));
+    expect(steps.every((s: any) => s.app_calls === 1 && s.slowest_call.ms >= 0)).toBe(true); // runChunks checks the length
+  });
+  it("app hosts are base_url and the URLs in variables", () =>
+    expect(appHosts({ base_url: "https://web.test/", variables: { API_BASE_URL: "https://api.test:8443/x", REGION: "us" } })).toEqual(["web.test", "api.test:8443"]));
+  it("old observation files load, and reports leave the split out", () => {
+    const step = { id: "save", kind: "measured", result: "ok", started_at_ms: 1, ended_at_ms: 901, duration_ms: 900 };
+    const old = assembleObservation({ obs_id: "o", outputs: [JSON.stringify(step)] }, undefined);
+    expect(old.steps[0]).toMatchObject({ id: "save", duration_ms: 900 });
+    expect(old.steps[0].other_ms).toBeUndefined();
+    expect(assembleObservation({ obs_id: "o", steps: [step] }, undefined).steps[0]).toEqual(step);
+    expect(hasSplit(old.steps)).toBe(false);
+    expect(splitCells(old.steps[0])).toEqual(["-", "-", "-"]);
+    expect(splitCells({ ...step, app_api_ms: 700, third_party_ms: 0, other_ms: 200 } as any)).toEqual(["700 ms", "0 ms", "200 ms"]);
+    expect(splitCells({ ...step, split_unknown: "a call never finished" } as any)[2]).toBe("unknown (a call never finished)");
   });
 });
 

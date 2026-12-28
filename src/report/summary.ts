@@ -4,7 +4,7 @@ import { formatDuration } from "../util/duration.js";
 import { loadYamlLoose } from "../validate.js";
 import { BUCKET_S } from "../run/stats.js";
 import { isEvaluated } from "../run/runner.js";
-import { finalVerdict, cutOffNote, ranOutsideLoad, verdictWhy, phaseLimitFailures, isBelowSuccessLimit, type ReportData } from "./summarize.js";
+import { finalVerdict, cutOffNote, ranOutsideLoad, verdictWhy, phaseLimitFailures, isBelowSuccessLimit, type ObservationStep, type ReportData } from "./summarize.js";
 
 /**
  * Plain-language one-page summary for people who do not read k6 output:
@@ -63,6 +63,23 @@ export function thresholdRow(t: ReportData["thresholds"][number]): [string, stri
   const p = r.match(/p\((\d+)\)<=?([\d.]+)/);
   if (/http_req_duration/.test(m) && p) return [`Speed for ${p[1]}% of requests`, `Under ${secs(Number(p[2]))}`];
   return [m, t.rule];
+}
+
+export const SPLIT_HEAD = ["App API", "Third party", "Browser and other"];
+export const SPLIT_NOTE = "Browser and other is the rest of the step: page loading, scripts, drawing and waiting. When an app call and a third-party call ran at the same moment, that time counts as app API only.";
+export const hasSplit = (steps: ObservationStep[]) => steps.some((s) => s.split_unknown || s.other_ms !== undefined);
+
+/** Where a step's time went, for SPLIT_HEAD. Runs recorded before the split existed show "-". */
+export function splitCells(s: ObservationStep, fmt: (ms: number) => string = (ms) => `${ms} ms`): string[] {
+  if (s.split_unknown) return ["unknown", "unknown", `unknown (${s.split_unknown})`];
+  return s.other_ms === undefined ? ["-", "-", "-"] : [fmt(s.app_api_ms!), fmt(s.third_party_ms!), fmt(s.other_ms)];
+}
+
+/** Calls (app + third party) and the slowest one. */
+export function callCells(s: ObservationStep): string[] {
+  if (s.other_ms === undefined) return ["-", "-"];
+  const c = s.slowest_call;
+  return [`${s.app_calls} + ${s.third_party_calls}`, c ? `${c.path} ${c.ms} ms (${c.party})` : "-"];
 }
 
 export function renderSummaryHtml(d: ReportData): string {
@@ -131,11 +148,12 @@ export function renderSummaryHtml(d: ReportData): string {
     const meas = ob.steps.filter((s) => s.kind === "measured" && s.result === "ok");
     const big = meas.filter((s) => s.duration_ms >= 300).sort((a, b) => b.duration_ms - a.duration_ms);
     const small = meas.filter((s) => s.duration_ms < 300);
-    const stepRows = [...big.map((s) => `<tr><td>${esc(human(s.id))}</td><td class="n">${secs(s.duration_ms)}</td></tr>`), small.length ? `<tr><td>${small.length} other steps</td><td class="n">${secs(small.reduce((a, s) => a + s.duration_ms, 0))} in total, each under ${secs(Math.max(...small.map((s) => s.duration_ms)) + 1)}</td></tr>` : ""].join("");
+    const split = hasSplit(big);
+    const stepRows = [...big.map((s) => `<tr><td>${esc(human(s.id))}</td><td class="n">${secs(s.duration_ms)}</td>${split ? splitCells(s, secs).map((c) => `<td>${esc(c)}</td>`).join("") : ""}</tr>`), small.length ? `<tr><td>${small.length} other steps</td><td class="n">${secs(small.reduce((a, s) => a + s.duration_ms, 0))} in total, each under ${secs(Math.max(...small.map((s) => s.duration_ms)) + 1)}</td>${split ? `<td colspan="3"></td>` : ""}</tr>` : ""].join("");
     const okSteps = ob.steps.filter((s) => s.result === "ok").length;
     real = `<p>${o.total} real-user session${o.total === 1 ? "" : "s"} in Chrome: ${o.complete} finished, ${o.incomplete} did not. In the first session ${okSteps} of ${ob.steps.length} steps worked and the measured system time was about <b>${secs(ob.measured_ms)}</b> (without the time a person spends typing).${ob.success_condition_met ? " The expected result appeared." : " <b>The expected result did not appear.</b>"}</p>` +
       (ob.status !== "complete" ? `<p class="no">${esc(ob.failure_cause === "tooling" ? "The browser tool failed (not the system): " : "The system did not show the expected result: ")}${esc(ob.error ?? "")}</p>` : "") +
-      (stepRows ? `<table><thead><tr><th>Slowest steps</th><th>Time</th></tr></thead><tbody>${stepRows}</tbody></table>` : "") +
+      (stepRows ? `<table><thead><tr><th>Slowest steps</th><th>Time</th>${split ? SPLIT_HEAD.map((h) => `<th>${h}</th>`).join("") : ""}</tr></thead><tbody>${stepRows}</tbody></table>${split ? `<p class="note">${SPLIT_NOTE}</p>` : ""}` : "") +
       (big.length ? `<p class="note">${esc(human(big[0].id))} was the slowest step (${secs(big[0].duration_ms)})${big[1] ? `, then ${esc(human(big[1].id))} (${secs(big[1].duration_ms)})` : ""}. They are the first places to look if we want to speed things up.</p>` : "");
   }
 

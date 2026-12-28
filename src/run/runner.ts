@@ -70,7 +70,7 @@ export async function runTest(b: Bundle, runId: string): Promise<number> {
   const script = b.profile.test_type === "mixed" ? paths.runFile(runId, "mixed.k6.js") : paths.journeyK6(b.profile.journey);
   if (b.profile.test_type === "mixed") writeFileSync(script, mixedScript(b.profile), "utf8");
   if (b.profile.browser_observation.enabled) {
-    writeChromePlan(observedJourney(b.profile), b.env.base_url, runId, b.profile.browser_observation.max_wait_for_result, b.profile.browser_observation.max_steps);
+    writeChromePlan(observedJourney(b.profile), b.env, runId, b.profile.browser_observation.max_wait_for_result, b.profile.browser_observation.max_steps);
   }
 
   // Taken before k6 starts: `compare` uses it to refuse runs of different scripts.

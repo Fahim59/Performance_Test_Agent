@@ -225,7 +225,7 @@ async function main() {
       const runId = `dryrun-${j}-${timestampId()}`;
       let plan: ChromePlan;
       try {
-        plan = writeChromePlan(j, env.base_url, runId, 10, 50, "dry-run");
+        plan = writeChromePlan(j, env, runId, 10, 50, "dry-run");
       } catch (e) {
         fail(String((e as Error).message ?? e), 2);
       }
@@ -266,7 +266,7 @@ async function main() {
       const runId = `validate-${j}-${timestampId()}`;
       ensureDir(paths.runFile(runId, "observations"));
       try {
-        writeChromePlan(j, env.base_url, runId, 30, 50);
+        writeChromePlan(j, env, runId, 30, 50);
       } catch (e) {
         fail(`Chrome steps cannot be planned: ${String((e as Error).message ?? e)}`, 2);
       }
