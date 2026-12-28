@@ -3,7 +3,7 @@ import { marked } from "marked";
 import { paths, readJson } from "../util/paths.js";
 import { formatDuration } from "../util/duration.js";
 import { BUCKET_S } from "../run/stats.js";
-import { finalVerdict, verdictWhy, isBelowSuccessLimit, type ReportData } from "./summarize.js";
+import { finalVerdict, cutOffNote, ranOutsideLoad, verdictWhy, isBelowSuccessLimit, type ReportData } from "./summarize.js";
 import { esc, human, pct, thresholdRow } from "./summary.js";
 import { observationSentence } from "./render.js";
 
@@ -86,8 +86,8 @@ export function renderTechnicalHtml(d: ReportData): string {
 
   const target = (p: { target_from: number; target_to: number }) => (p.target_from === p.target_to ? String(p.target_to) : `${p.target_from}→${p.target_to}`);
   const loadTable = users
-    ? tbl(["Phase", "Target users", "Active users (avg)", "Journeys started", "Achieved", "Reached?", "p95 ms", "Business fails"], phases.map((p) => [esc(p.name), target(p), String(p.active_users ?? "-"), p.planned_iterations ? `${p.started} of ${p.planned_iterations} planned` : String(p.started), `${p.achieved_percent}%`, p.reached ? "yes" : "<b>NO</b>", String(p.p95_ms ?? "-"), `${p.business_failed}/${p.business_total}`]))
-    : tbl(["Phase", "Target /min", "Expected", "Started", "Achieved", "Dropped", "Reached?", "p95 ms", "Business fails"], phases.map((p) => [esc(p.name), target(p), String(p.expected), String(p.started), `${p.achieved_percent}%`, `${p.dropped_percent}%`, p.reached ? "yes" : "<b>NO</b>", String(p.p95_ms ?? "-"), `${p.business_failed}/${p.business_total}`]));
+    ? tbl(["Phase", "Target users", "Active users (avg)", "Journeys started", "Achieved", "Reached?", "p95 ms", "Business fails"], phases.map((p) => [esc(p.name), target(p), String(p.active_users ?? "-"), p.planned_iterations ? `${p.started} of ${p.planned_iterations} planned` : String(p.started), `${p.achieved_percent}%`, p.interrupted ? "interrupted, not evaluated" : p.reached ? "yes" : "<b>NO</b>", String(p.p95_ms ?? "-"), `${p.business_failed}/${p.business_total}`]))
+    : tbl(["Phase", "Target /min", "Expected", "Started", "Achieved", "Dropped", "Reached?", "p95 ms", "Business fails"], phases.map((p) => [esc(p.name), target(p), String(p.expected), String(p.started), `${p.achieved_percent}%`, `${p.dropped_percent}%`, p.interrupted ? "interrupted, not evaluated" : p.reached ? "yes" : "<b>NO</b>", String(p.p95_ms ?? "-"), `${p.business_failed}/${p.business_total}`]));
   const perJourney = d.per_journey.length
     ? `<h3>Per journey (mixed test, after warmup)</h3>` + tbl(["Journey", users ? "Target users" : "Expected", "Started", "Achieved", "Dropped", "Reached?", "p95 ms", "p99 ms", "Business fails", "HTTP fails"], d.per_journey.map((j) => [esc(j.journey) + (j.journey === d.observed_journey ? " (Chrome)" : ""), String(users ? j.target_users : j.expected), String(j.started), users ? "not checked per journey" : `${j.achieved_percent}%`, users ? "-" : `${j.dropped_percent}%`, j.reached ? "yes" : "<b>NO</b>", String(j.p95_ms ?? "-"), String(j.p99_ms ?? "-"), `${j.business_failed}/${j.business_total}`, `${j.http_failed}/${j.http_total}`]))
     : "";
@@ -99,9 +99,12 @@ export function renderTechnicalHtml(d: ReportData): string {
   const latChart = ts.length ? chart(d, "p95 response time of measured actions (ms, 10 s buckets)", { label: "p95", pts: ts.map((b) => ({ x: b.t, y: b.p95_ms })) }, undefined, p95Limit ? { label: `Limit ${p95Limit} ms`, v: p95Limit } : undefined) : "";
   const firstEmpty = ts.length && ts[0].p95_ms === null ? `<p class="note">The first bucket has no p95 (no measured requests yet).</p>` : "";
 
-  const notReached = phases.filter((p) => !p.reached);
+  const notReached = phases.filter((p) => !p.interrupted && !p.reached);
+  const cut = cutOffNote(d);
   const s1 = d.load.reached_all
     ? "It did: every phase reached the planned traffic."
+    : cut
+    ? `Not fully tested: ${esc(cut)}.${notReached.length ? ` Planned traffic not reached in: ${esc(notReached.map((p) => p.name).join(", "))}.` : ""}`
     : `It did <b>not</b> in: ${esc(notReached.map((p) => `${p.name} (${p.achieved_percent}%)`).join(", "))}. The speed results below do not describe the system at the requested load.`;
   const thr = tbl(["Metric", "Rule", "Actual", "Result"], d.thresholds.map((t) => { const [label, goal] = thresholdRow(t); return [esc(t.metric), `<code>${esc(t.rule)}</code> (${esc(label.toLowerCase())}: ${esc(goal.toLowerCase())})`, esc(t.actual), `<span class="${t.ok ? "ok" : "no"}">${t.ok ? "✔ Pass" : "✘ Fail"}</span>`]; }));
   const nFail = d.thresholds.filter((t) => !t.ok).length;
@@ -132,7 +135,7 @@ export function renderTechnicalHtml(d: ReportData): string {
 <h2 id="s1">1. Was the target load achieved?</h2>${plain(`We first confirm the test really sent the planned traffic. If it had not, the speed results would not describe the system at the requested load. ${s1}`)}${loadTable}${perJourney}${loadChart}
 <h2 id="s2">2. Thresholds (set by the human in the profile)</h2>${plain(`These are the pass/fail limits agreed before the test. ${nFail ? `<b>${nFail}</b> of ${d.thresholds.length} were not met.` : `All ${d.thresholds.length} were met.`}`)}${thr}${latChart}${firstEmpty}
 <h2 id="s3">3. API results (k6, measured actions only)</h2>${plain(`These numbers come from the simulated customers. “p95” means 95 out of 100 requests were faster than this value.`)}${overall}<h3>Business-check failures (sample)</h3>${failed}<h3>k6 errors</h3>${k6err}
-<h2 id="s4">4. Real-user observations (Claude in Chrome)</h2>${plain(`While the simulated traffic ran, a real browser session went through the journey step by step, to show what a user would experience.`)}<p>${observationSentence(d).replace(/\*\*(.+?)\*\*/g, "<b>$1</b>")}</p>${obsTable}${obsSteps}${o.list.length ? `<p class="note">“measured” steps count toward the measured time. “setup” steps are not timed.</p>` : ""}<h3>Skipped observations</h3>${skipped}
+<h2 id="s4">4. Real-user observations (Claude in Chrome)</h2>${plain(o.list.some((x) => !ranOutsideLoad(x)) ? `While the simulated traffic ran, a real browser session went through the journey step by step, to show what a user would experience.` : o.list.length ? `A real browser session went through the journey step by step, but not during the simulated traffic. It does not show what a user experiences under load.` : `No real browser session was recorded in this run.`)}<p>${observationSentence(d).replace(/\*\*(.+?)\*\*/g, "<b>$1</b>")}</p>${obsTable}${obsSteps}${o.list.length ? `<p class="note">“measured” steps count toward the measured time. “setup” steps are not timed.</p>` : ""}<h3>Skipped observations</h3>${skipped}
 <h2 id="s5">5. Verdict reasoning and evidence</h2><p><b>Mechanical rules (runner):</b> ${d.verdict_proposal.reasons.length ? esc(d.verdict_proposal.reasons.join("; ")) : "none"}.</p>${analysis}
 <h2 id="s6">6. Human decision</h2><p>The tool does not make release decisions. Fill in after review.</p>${tbl(["Decision", "Owner", "Notes"], [["Release: go / no-go", "", ""], ["Accepted risks", "", ""], ["Rerun needed? (what changes)", "", ""]])}
 <h2 id="s7">Appendix: profile used</h2><pre><code>${esc(JSON.stringify(d.profile, null, 2))}</code></pre>

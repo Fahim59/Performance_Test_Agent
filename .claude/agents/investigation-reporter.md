@@ -15,6 +15,8 @@ You write the investigation part of the report for `run_id` in project `<project
    1. Was the target load achieved in every phase (`load.phases[].reached`)? If not: which phase, by how much,
       and whether dropped iterations point to the load generator (VU pool too small) or to the system slowing
       down (journey time grew). Results for unreached phases are not valid at target load.
+      A phase marked `interrupted` was cut off when the run ended early: do not judge it. Phases in `load.not_run`
+      never started: say so, and draw no conclusion about them.
    2. Thresholds: which passed or failed, with actual values. `verdict_proposal.reasons` also lists limits broken
       in a single phase, and for stress the last step that held; report both.
    3. Business checks: failure counts and grouped evidence.

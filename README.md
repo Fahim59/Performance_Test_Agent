@@ -662,6 +662,8 @@ PASS  test data                data/order_creation.csv: 20 rows
 PASS  api smoke (1 journey)    ok in 4271ms
 PRECHECK PASSED run-id: order_creation-load-20261205-230421
 ```
+If the profile, environment, journey files, test data or `lib/perf.js` change after this, the run does not start. The
+message names the changed file; run the precheck again.
 
 ### 11.2 Live lines
 Claude shows short lines in chat while the test runs:
@@ -680,7 +682,7 @@ Claude shows short lines in chat while the test runs:
 | `OBSERVE_NOW` | the load is reached; Chrome now does the journey once as a real user |
 | `OBSERVATION_SKIPPED` | the load was not reached, so Chrome was not opened for this phase |
 | `LIVE` | last 30 seconds: target vs actual load, p95, failures, Chrome step |
-| `PHASE_END` | phase result: `LOAD_REACHED` or `LOAD_NOT_REACHED` |
+| `PHASE_END` | phase result: `LOAD_REACHED`, `LOAD_NOT_REACHED`, or `INTERRUPTED` when the run ended inside the phase |
 | `K6_ERROR` | an error from k6 (it is reported, never retried) |
 | `RUNNER_LOST` | the test runner stopped working; check that no k6 process is still running |
 | `RUN_END` | the test is over |
@@ -688,7 +690,8 @@ Claude shows short lines in chat while the test runs:
 Users tests show users instead, for example `users target 2 active 2 | journeys 24/min`.
 
 ### 11.3 Stopping early
-Type **stop** in chat. Claude ends k6 within about a second. The report is still written and says the run
+Type **stop** in chat. New journeys stop within about a second, and k6 ends within about 10 seconds. Phases that never started are left out, and the
+phase that was cut off is marked interrupted and not judged. The report is still written and says the run
 was stopped.
 
 ### 11.4 No automatic retries

@@ -1,24 +1,29 @@
 import { Environment, healthCheckUrl } from "../src/schema/environment.js";
-import { validationStatus } from "../src/precheck.js";
+import { validationStatus, precheckInputs, staleInputs } from "../src/precheck.js";
 import type { ValidationVerdict } from "../src/run/smoke.js";
 import { describe, it, expect } from "vitest";
 import { readFileSync, mkdirSync, mkdtempSync, writeFileSync, existsSync, readdirSync, utimesSync } from "node:fs";
 import { tmpdir } from "node:os";
+import { createServer } from "node:http";
+import { EventEmitter } from "node:events";
 import { join } from "node:path";
 import { paths, useProject, initProject, projectContents, removeProject, projectFile, projectRoot } from "../src/util/paths.js";
 import { Profile, profileName, observedJourney } from "../src/schema/profile.js";
 import { validateYamlText } from "../src/schema/load.js";
 import { toK6Options, vuSizing, mixedScript } from "../src/mapping/k6.js";
-import { buildTimeline, expectedJourneys, resolveObservePhases, phaseAt, defaultObservePhases } from "../src/phases.js";
+import { buildTimeline, expectedJourneys, resolveObservePhases, phaseAt, phasesRun, defaultObservePhases } from "../src/phases.js";
 import { parseDuration } from "../src/util/duration.js";
 import { Stats } from "../src/run/stats.js";
 import { proposeVerdict, TOOLING, finalVerdict, type ReportData } from "../src/report/summarize.js";
 import { compareRuns } from "../src/report/compare.js";
+import { loadReached } from "../src/run/runner.js";
 import { silenceMs } from "../src/run/watch.js";
-import { thresholdRow } from "../src/report/summary.js";
-import { parseLogLine } from "../src/run/k6.js";
+import { thresholdRow, renderSummaryHtml } from "../src/report/summary.js";
+import { renderTechnicalHtml } from "../src/report/technical.js";
+import { observationSentence } from "../src/report/render.js";
+import { parseLogLine, stopK6, freePort } from "../src/run/k6.js";
 import { buildChromePlan } from "../src/chrome/plan.js";
-import { lintChromeSteps } from "../src/validate.js";
+import { lintChromeSteps, lintK6Script, lintK6Warnings, type Bundle } from "../src/validate.js";
 import { assembleObservation, keepScreenshot } from "../src/chrome/observation.js";
 import { ChromeSteps } from "../src/schema/journey.js";
 
@@ -766,6 +771,226 @@ describe("validation status", () => {
   it("is stale when k6.js changed", () => expect(validationStatus(v, { k6: "x", chrome: "b" }, true).detail).toMatch(/changed since validation/));
   it("ignores chrome.md when not checked", () => expect(validationStatus(v, { k6: "a", chrome: "x" }, false).ok).toBe(true));
   it("fails when never validated", () => expect(validationStatus(undefined, { k6: "a", chrome: "b" }, true).ok).toBe(false));
+});
+
+describe("runs that end early", () => {
+  const tl = buildTimeline(parse(tpl("stress"))); // step_1 0-120s, ramp_to_step_2 120-130s, step_2 130-250s, ...
+  const tol = { min_achieved_percent: 90, max_dropped_percent: 5 };
+  const names = (endedAt: number | null, t = tl) => phasesRun(t, endedAt).map((p) => p.phase.name + (p.interrupted ? "!" : ""));
+  it("a stop at 12s reports only the first phase, as interrupted", () => expect(names(12)).toEqual(["step_1!"]));
+  it("keeps finished phases, and a stop exactly between phases interrupts nothing", () => {
+    expect(names(200)).toEqual(["step_1", "ramp_to_step_2", "step_2!"]);
+    expect(names(120)).toEqual(["step_1"]);
+    expect(names(0)).toEqual([]);
+  });
+  it("a normal end, or a failure after the last phase, reports every phase whole", () => {
+    for (const end of [null, tl.total_s + 5]) expect(names(end)).toEqual(tl.phases.map((p) => p.name));
+  });
+  it("an iteration run that ends before max_duration is whole and reached", () => {
+    const p = parse(loadWith("  users: 1\n  iterations: 2\n  max_duration: 5m"));
+    const it = buildTimeline(p);
+    expect(names(null, it)).toEqual(["steady"]);
+    const s = new Stats(it, p.load_tolerance);
+    for (const t of [1, 2]) s.add({ metric: "journey_started", t, value: 1, tags: {} });
+    expect(loadReached([s.phaseStats("steady")], 1)).toBe(true);
+  });
+  it("an interrupted phase counts only up to the end of the run and is never judged", () => {
+    const s = new Stats(tl, tol);
+    for (const t of [1, 7, 50]) s.add({ metric: "journey_started", t, value: 1, tags: {} });
+    const cut = s.phaseStats("step_1", 12);
+    expect(cut).toMatchObject({ interrupted: true, started: 2, expected: 2, end_s: 12 });
+    expect(s.phaseStats("step_1").interrupted).toBeUndefined();
+    expect(loadReached([cut], 1)).toBe(false);
+  });
+  it("the load is not reached when phases are missing, even if the ones that ran reached it", () => {
+    const ok = { name: "step_1", reached: true } as any;
+    expect(loadReached([ok], 2)).toBe(false);
+    expect(loadReached([ok], 1)).toBe(true);
+    expect(loadReached([], 1)).toBe(false);
+  });
+  it("per-journey numbers of a mix stop where the run stopped", () => {
+    const p = parse(mixedTpl());
+    const s = new Stats(buildTimeline(p), p.load_tolerance); // steady starts at 30s
+    expect(s.journeyStats(20)).toEqual([]);
+    expect(s.journeyStats(90).map((j) => j.expected)).toEqual([42, 18]);
+  });
+  it("the verdict names the cut-off phase and those that never started", () => {
+    const d = { state: "stopped", k6_exit_code: 103, thresholds: [], load: { phases: [{ name: "step_1", interrupted: true }], not_run: ["step_2"] } } as any;
+    expect(proposeVerdict(d)).toMatchObject({ verdict: "INCONCLUSIVE" });
+    expect(proposeVerdict(d).reasons.join("; ")).toContain("cut off during step_1 (not evaluated); never started: step_2");
+  });
+});
+
+describe("Chrome outside the load, and runs cut short, in the verdict and reports", () => {
+  const phase = (o = {}) => ({ name: "steady", start_s: 0, end_s: 300, target_from: 10, target_to: 10, unit: "journeys_per_minute", started: 50, expected: 50, dropped: 0, reached: true, achieved_percent: 100, dropped_percent: 0, avg_ms: 100, p95_ms: 200, p99_ms: 300, measured_total: 100, business_total: 50, business_failed: 0, http_total: 100, http_failed: 0, ...o });
+  const obs = (spanned: string[], o = {}) => ({ obs_id: "steady-1", status: "complete", phase_requested: "steady", phases_spanned: spanned, steps: [], measured_ms: 2000, success_condition_met: true, ...o });
+  const data = (list: any[], o = {}): ReportData => {
+    const d = {
+      run_id: "none", journey: "shop", test_type: "load", unit: "journeys_per_minute", load_model: "m", per_journey: [], observed_journey: "shop", environment: "env", base_url: "http://x",
+      k6_exit_code: 0, state: "finished", t0: null, duration_s: 300, profile: {},
+      load: { reached_all: true, phases: [phase()], not_run: [], journeys_started: 50, journeys_expected: 50, dropped_total: 0 },
+      thresholds: [{ metric: "business_success", rule: "rate>=0.99", ok: true, actual: "100%" }],
+      overall: { p95_ms: 200, p99_ms: 300, avg_ms: 100, business_success_rate: 1, http_error_rate: 0, iterations: 50 },
+      observations: { planned_phases: ["steady"], total: list.length, complete: list.filter((x) => x.status === "complete").length, incomplete: list.filter((x) => x.status !== "complete").length, skipped: [], browser_limit_s: null, worst_measured_s: 2, list },
+      failed_samples: [], k6_errors: [], timeseries: [], ...o,
+    } as any;
+    d.verdict_proposal = proposeVerdict(d);
+    return d;
+  };
+  const cut = (o = {}) => data([obs(["after_test"])], { state: "stopped", k6_exit_code: 103, load: { ...data([]).load, reached_all: false, phases: [phase({ interrupted: true })] }, ...o });
+
+  it("a finished run whose only observation ran after the load is INCONCLUSIVE, not PASS", () => {
+    const v = data([obs(["after_test"])]).verdict_proposal;
+    expect(v.verdict).toBe("INCONCLUSIVE");
+    expect(v.reasons.join("; ")).toContain("Chrome did not run during the load");
+  });
+  it("an observation partly inside the load still counts, with the note", () => {
+    const v = data([obs(["steady", "after_test"])]).verdict_proposal;
+    expect(v.verdict).toBe("PASS");
+    expect(v.reasons.join("; ")).toContain("ran in steady and after_test");
+  });
+  it("one observation inside the load is enough, and a failure outside it is still a FAIL", () => {
+    expect(data([obs(["steady"]), obs(["after_test"])]).verdict_proposal.verdict).toBe("PASS");
+    expect(data([obs(["after_test"], { status: "incomplete", failure_cause: "app", success_condition_met: false })]).verdict_proposal.verdict).toBe("FAIL");
+  });
+  it("reports say Chrome ran with the load only when it did", () => {
+    const claims = /in parallel|alongside|while the simulated traffic ran/i;
+    const texts = (d: ReportData) => [renderSummaryHtml(d), renderTechnicalHtml(d), observationSentence(d)];
+    for (const t of texts(data([obs(["steady"])]))) expect(t).toMatch(claims);
+    for (const d of [data([obs(["after_test"])]), data([])]) for (const t of texts(d)) expect(t).not.toMatch(claims);
+  });
+  it("an interrupted phase is 'Not fully tested'; a phase that missed its load is still 'Not reached'", () => {
+    expect(renderSummaryHtml(cut())).toContain("Not fully tested");
+    expect(renderSummaryHtml(cut())).not.toContain("Not reached");
+    const slow = data([obs(["steady"])], { load: { ...data([]).load, reached_all: false, phases: [phase({ reached: false, achieved_percent: 60 })] } });
+    expect(renderSummaryHtml(slow)).toContain("Not reached");
+  });
+  it("a stopped run says it was stopped early; a missing summary is named only when it is missing", () => {
+    const withSummary = cut().verdict_proposal.reasons.join("; ");
+    expect(withSummary).toContain("stopped early");
+    expect(withSummary).not.toContain("no trustworthy summary");
+    const without = cut({ thresholds: [] }).verdict_proposal.reasons.join("; ");
+    expect(without).toContain("stopped early");
+    expect(without).toContain("no trustworthy summary");
+  });
+  it("a journey that starts just after the planned end counts in the last phase of a finished run only", () => {
+    const p = parse(tpl("load"));
+    const tl = buildTimeline(p);
+    const s = new Stats(tl, p.load_tolerance);
+    for (const t of [tl.total_s - 1, tl.total_s + 0.029]) s.add({ metric: "journey_started", t, value: 1, tags: {} });
+    expect(s.phaseStats("steady", undefined, true).started).toBe(2);
+    expect(s.phaseStats("steady").started).toBe(1);
+    expect(s.phaseStats("steady", tl.total_s - 0.5).started).toBe(1);
+    expect(s.phaseStats("warmup", undefined, true).started).toBe(0);
+  });
+  it("the same holds per journey of a mix", () => {
+    const p = parse(mixedTpl());
+    const tl = buildTimeline(p);
+    const s = new Stats(tl, p.load_tolerance);
+    s.add({ metric: "journey_started", t: tl.total_s + 0.029, value: 1, tags: { pj: "browse" } });
+    expect(s.journeyStats().find((j) => j.journey === "browse")!.started).toBe(1);
+    expect(s.journeyStats(tl.total_s + 1).find((j) => j.journey === "browse")!.started).toBe(0);
+  });
+});
+
+describe("stopping k6", () => {
+  const fake = () => Object.assign(new EventEmitter(), { exitCode: null as number | null, kills: 0, kill() { this.kills++; return true; } });
+  const api = async (onStop: () => void) => {
+    const port = await freePort();
+    const seen: string[] = [];
+    const s = createServer((q, r) => {
+      let body = "";
+      q.on("data", (d) => (body += d)).on("end", () => { seen.push(`${q.method} ${q.url} ${body}`); r.end("{}"); onStop(); });
+    });
+    await new Promise<void>((r) => s.listen(port, "127.0.0.1", r));
+    return { port, seen, close: () => s.close() };
+  };
+  it("asks the REST API and does not kill a k6 that ends by itself", async () => {
+    const c = fake();
+    const a = await api(() => c.emit("close", 103));
+    expect(await stopK6(c as any, a.port, 2000)).toBe(false);
+    expect(a.seen).toEqual(['PATCH /v1/status {"data":{"type":"status","id":"default","attributes":{"stopped":true}}}']);
+    expect(c.kills).toBe(0);
+    a.close();
+  });
+  it("kills k6 when it does not end in time, or when the API does not answer", async () => {
+    const c = fake();
+    const a = await api(() => {});
+    expect(await stopK6(c as any, a.port, 100)).toBe(true);
+    a.close();
+    expect(await stopK6(c as any, await freePort(), 5000)).toBe(true);
+    expect(c.kills).toBe(2);
+  });
+});
+
+describe("precheck fingerprint", () => {
+  const record = (j: string) =>
+    `name: ${j}\ntitle: t\nuser_story: s\ndefault_environment: env\nstart: { path: /, description: d }\nend: { description: d }\nsuccess_condition: { business: b, ui: u, api: a }\nactions: [{ id: a, name: a, kind: measured }]\ntest_data: { file: data/${j}.csv }\n`;
+  const put = (f: string, text: string) => { mkdirSync(join(f, ".."), { recursive: true }); writeFileSync(f, text); };
+  const setup = (yaml: string, journeys: string[]) => {
+    const b = { profile: parse(yaml) } as Bundle;
+    const profileFile = paths.profile("fp", b.profile.test_type);
+    put(profileFile, yaml);
+    put(paths.environment("env"), "name: env");
+    for (const j of journeys) {
+      put(paths.journeyK6(j), "// k6");
+      put(paths.journeyChrome(j), "chrome");
+      put(paths.journeyRecord(j), record(j));
+      put(join(projectRoot(), "data", `${j}.csv`), "a\n1\n");
+    }
+    return { b, now: () => precheckInputs(profileFile, b), profileFile };
+  };
+  const cases: [string, (p: string) => string][] = [
+    ["profile", (p) => p],
+    ["environment", () => paths.environment("env")],
+    ["k6.js", () => paths.journeyK6("demo")],
+    ["chrome.md", () => paths.journeyChrome("demo")],
+    ["journey.yaml", () => paths.journeyRecord("demo")],
+    ["test data", () => join(projectRoot(), "data", "demo.csv")],
+  ];
+  for (const [what, file] of cases)
+    it(`names a changed ${what}`, () => {
+      const { now, profileFile } = setup(tpl("load"), ["demo"]);
+      const saved = now();
+      expect(staleInputs(saved, now())).toBeNull();
+      const f = file(profileFile);
+      writeFileSync(f, readFileSync(f, "utf8") + "\n# changed\n");
+      expect(staleInputs(saved, now())).toMatch(new RegExp(`changed since: [\\w/.-]*${f.split(/[\\\\/]/).pop()}$`));
+    });
+  it("names a changed lib/perf.js", () => {
+    const now = setup(tpl("load"), ["demo"]).now();
+    expect(staleInputs({ ...now, "lib/perf.js": "old" }, now)).toMatch(/changed since: lib\/perf\.js$/);
+  });
+  it("covers every journey of a mix, and chrome.md only of the observed one", () => {
+    const keys = Object.keys(setup(mixedTpl(), ["browse", "checkout"]).now());
+    for (const j of ["browse", "checkout"]) expect(keys).toEqual(expect.arrayContaining([`journeys/${j}/k6.js`, `journeys/${j}/journey.yaml`, `data/${j}.csv`]));
+    expect(keys.filter((k) => k.endsWith("chrome.md"))).toEqual(["journeys/checkout/chrome.md"]);
+  });
+  it("ignores chrome.md when Chrome is off", () => {
+    expect(Object.keys(setup(tpl("load").replace("enabled: true", "enabled: false"), ["demo"]).now()).some((k) => k.endsWith("chrome.md"))).toBe(false);
+  });
+  it("refuses the old one-string format and a missing one", () => {
+    for (const old of ["abc:def", undefined, null]) expect(staleInputs(old, {})).toContain("older version");
+  });
+});
+
+describe("login without stopRun", () => {
+  const warn = (text: string) => {
+    mkdirSync(join(paths.journeyK6("lint"), ".."), { recursive: true });
+    writeFileSync(paths.journeyK6("lint"), text);
+    return lintK6Warnings("lint");
+  };
+  const example = readFileSync("templates/journey/example.k6.js", "utf8");
+  it("the example script has no errors and no warning", () => {
+    expect(warn(example)).toEqual([]);
+    expect(lintK6Script("lint")).toEqual([]);
+  });
+  it("warns, but is not an error, when stopRun is missing or only in a comment", () => {
+    const without = example.replace(/^.*j\.stopRun.*$/m, "  // j.stopRun('x')");
+    expect(warn(without)[0]).toContain("never calls j.stopRun");
+    expect(lintK6Script("lint")).toEqual([]);
+  });
+  it("does not warn when nothing logs in", () => expect(warn("j.request('GET', '/api/products', null, { step: 'search' });")).toEqual([]));
 });
 
 describe("environment source_repo", () => {

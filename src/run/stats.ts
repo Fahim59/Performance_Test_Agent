@@ -40,6 +40,8 @@ export interface PhaseStats extends WindowStats {
   end_s: number;
   target_from: number;
   target_to: number;
+  /** The run ended inside this phase: end_s is when, and the numbers are not judged. */
+  interrupted?: true;
 }
 
 export interface JourneyStats extends WindowStats {
@@ -84,15 +86,17 @@ export class Stats {
   /**
    * Numbers for [a, b). `journey` filters to one journey of a mixed test (k6 tag `pj`).
    * `toEnd` also counts requests and journeys that finish after b. k6 records them when they finish, so without it
-   * the slowest work of the last phase (timeouts) would belong to no phase.
+   * the slowest work of the last phase (timeouts) would belong to no phase. `lateStarts` also counts journeys that
+   * started (or were dropped) after b: k6 can start the last planned one a few ms after the planned end.
    * For mixed journeys_per_minute tests, the whole window is reached only if every journey reached its own rate.
    */
-  window(a: number, b: number, journey?: string, toEnd = false): WindowStats {
+  window(a: number, b: number, journey?: string, toEnd = false, lateStarts = false): WindowStats {
     const tl = journey ? (this.tl.parts?.find((x) => x.journey === journey)?.timeline ?? this.tl) : this.tl;
     const mine = (p: Point) => p.t >= a && p.t < b && (!journey || p.tags.pj === journey);
     const finished = (p: Point) => p.t >= a && (toEnd || p.t < b) && (!journey || p.tags.pj === journey);
-    const started = this.count("journey_started", mine);
-    const dropped = this.count("dropped_iterations", mine);
+    const start = (p: Point) => p.t >= a && (lateStarts || p.t < b) && (!journey || p.tags.pj === journey);
+    const started = this.count("journey_started", start);
+    const dropped = this.count("dropped_iterations", start);
     const lat = this.points.filter((p) => p.metric === "http_req_duration" && p.tags.kind === "measured" && finished(p)).map((p) => p.value);
     const biz = this.points.filter((p) => p.metric === "business_success" && finished(p));
     const http = this.points.filter((p) => p.metric === "http_req_failed" && finished(p));
@@ -134,14 +138,16 @@ export class Stats {
     // Small samples: allow one journey of slack so a 2-journey window is not "not reached" by rounding.
     let reached =
       (achieved_percent >= this.tol.min_achieved_percent || started >= expected - 1) && (dropped_percent <= this.tol.max_dropped_percent || dropped <= 1);
-    if (!journey && this.tl.parts) reached = reached && this.tl.parts.every((x) => this.window(a, b, x.journey).reached);
+    if (!journey && this.tl.parts) reached = reached && this.tl.parts.every((x) => this.window(a, b, x.journey, toEnd, lateStarts).reached);
     return { ...common, expected: r1(expected), target_users: null, active_users: null, achieved_percent, dropped_percent, reached };
   }
 
-  phaseStats(name: string, untilS?: number): PhaseStats {
+  /** `untilS`: the run ended inside this phase, at this second. `finished`: the run came to its normal end. */
+  phaseStats(name: string, untilS?: number, finished = false): PhaseStats {
     const ph = this.tl.phases.find((p) => p.name === name)!;
     const end = untilS === undefined ? ph.end_s : Math.min(ph.end_s, untilS);
-    const w = this.window(ph.start_s, end, undefined, untilS === undefined && ph === this.tl.phases[this.tl.phases.length - 1]);
+    const last = untilS === undefined && ph === this.tl.phases[this.tl.phases.length - 1];
+    const w = this.window(ph.start_s, end, undefined, last, last && finished);
     if (this.tl.iterations && untilS === undefined) {
       // Iteration modes: the load is "reached" when the planned journeys were all started before max_duration.
       // Short runs can finish before k6 samples the `vus` gauge (about once per second): then only the
@@ -152,21 +158,24 @@ export class Stats {
       w.achieved_percent = w.active_users === null ? pct : Math.min(w.achieved_percent, pct);
       w.reached = usersOk && w.started >= this.tl.iterations;
     }
-    return { name, start_s: ph.start_s, end_s: ph.end_s, target_from: ph.rate_from, target_to: ph.rate_to, ...w };
+    const cut = untilS === undefined ? {} : { end_s: r1(end), interrupted: true as const };
+    return { name, start_s: ph.start_s, end_s: ph.end_s, target_from: ph.rate_from, target_to: ph.rate_to, ...w, ...cut };
   }
 
-  /** Whole-run numbers per journey of a mixed test, from the end of warmup. */
-  journeyStats(): JourneyStats[] {
+  /** Whole-run numbers per journey of a mixed test, from the end of warmup. `endedAt`: see phasesRun. */
+  journeyStats(endedAt: number | null = null): JourneyStats[] {
     if (!this.tl.parts) return [];
     const from = this.tl.phases.find((p) => p.name === "steady")?.start_s ?? 0;
-    return this.tl.parts.map((x) => ({ journey: x.journey, ...this.window(from, this.tl.total_s, x.journey, true) }));
+    const to = Math.min(this.tl.total_s, endedAt ?? Infinity);
+    if (to <= from) return [];
+    return this.tl.parts.map((x) => ({ journey: x.journey, ...this.window(from, to, x.journey, to === this.tl.total_s, endedAt === null) }));
   }
 
-  buckets(): Bucket[] {
+  buckets(endedAt: number | null = null): Bucket[] {
     const out: Bucket[] = [];
     const lastPoint = this.points.reduce((m, p) => (p.t > m ? p.t : m), 0); // no spread: runs can have millions of points
     // Iteration modes end when the journeys are done, usually well before max_duration.
-    const last = this.tl.open_ended ? lastPoint + 1 : Math.max(this.tl.total_s, lastPoint);
+    const last = endedAt !== null && endedAt < this.tl.total_s ? endedAt : this.tl.open_ended ? lastPoint + 1 : Math.max(this.tl.total_s, lastPoint);
     for (let t = 0; t < last; t += BUCKET_S) {
       const w = this.window(t, t + BUCKET_S);
       out.push({

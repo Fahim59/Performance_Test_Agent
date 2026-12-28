@@ -1,13 +1,13 @@
 import { healthCheckUrl } from "./schema/environment.js";
 import { existsSync, readFileSync } from "node:fs";
-import { resolve } from "node:path";
+import { join, relative, resolve } from "node:path";
 import type { Bundle } from "./validate.js";
 import { journeysOf, observedJourney } from "./schema/profile.js";
 import { loadJourneyRecord, loadChromeSteps, lintK6Script } from "./validate.js";
 import { k6Available } from "./run/k6.js";
 import { runSmoke } from "./run/smoke.js";
 import { expectedJourneys } from "./phases.js";
-import { paths, readJson, sha256File, projectRoot } from "./util/paths.js";
+import { paths, readJson, sha256File, projectRoot, TOOL_ROOT } from "./util/paths.js";
 import type { ValidationVerdict } from "./run/smoke.js";
 
 export interface CheckLine {
@@ -36,6 +36,28 @@ export function journeyValidationStatus(j: string, checkChrome = true): { ok: bo
     { k6: sha256File(paths.journeyK6(j)), chrome: sha256File(paths.journeyChrome(j)) },
     checkChrome,
   );
+}
+
+/** Hash per file a precheck approved, so `run` cannot start with different load, scripts or data. */
+export function precheckInputs(profileFile: string, b: Bundle): Record<string, string> {
+  const files = [profileFile, paths.environment(b.profile.environment)];
+  for (const j of journeysOf(b.profile)) {
+    files.push(paths.journeyK6(j), paths.journeyRecord(j));
+    const rec = loadJourneyRecord(j);
+    if (rec.ok && rec.value.test_data.file) files.push(resolve(projectRoot(), rec.value.test_data.file));
+  }
+  if (b.profile.browser_observation.enabled) files.push(paths.journeyChrome(observedJourney(b.profile)));
+  const hash = (f: string) => sha256File(f) ?? "missing";
+  const out = Object.fromEntries(files.map((f) => [relative(projectRoot(), f).replace(/\\/g, "/"), hash(f)]));
+  return { ...out, "lib/perf.js": hash(join(TOOL_ROOT, "lib", "perf.js")) };
+}
+
+/** Why `run` may not use this precheck, or null when every file is still the same. */
+export function staleInputs(saved: unknown, now: Record<string, string>): string | null {
+  if (!saved || typeof saved !== "object") return "was made by an older version of this tool and does not cover all files";
+  const old = saved as Record<string, string>;
+  const changed = [...new Set([...Object.keys(old), ...Object.keys(now)])].filter((f) => old[f] !== now[f]);
+  return changed.length ? `no longer matches, changed since: ${changed.join(", ")}` : null;
 }
 
 /** Pre-test checks. Any failure means: do not start k6, do not open Chrome. */

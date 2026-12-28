@@ -2,9 +2,9 @@ import { existsSync, openSync, readSync, closeSync, statSync, readFileSync, writ
 import type { Bundle } from "../validate.js";
 import { toK6Options, mixedScript } from "../mapping/k6.js";
 import { profileName, observedJourney, journeysOf } from "../schema/profile.js";
-import { startK6, type LogEvent } from "./k6.js";
+import { startK6, stopK6, freePort, type LogEvent } from "./k6.js";
 import { Stats, type Point, type PhaseStats } from "./stats.js";
-import { phaseAt } from "../phases.js";
+import { phaseAt, phasesRun } from "../phases.js";
 import { paths, ensureDir, writeJson, appendJsonl, readJson, sha256File } from "../util/paths.js";
 import { formatDuration } from "../util/duration.js";
 import { writeChromePlan } from "../chrome/write.js";
@@ -86,11 +86,12 @@ export async function runTest(b: Bundle, runId: string): Promise<number> {
   let firstPointMs: number | null = null;
   const failedSamples: unknown[] = [];
   let k6Errors = 0;
+  let stopRequested = false;
 
   const onLog = (e: LogEvent) => {
     if (e.t0) t0 = e.t0;
     if (e.result && !e.result.ok && failedSamples.length < 20) failedSamples.push(e.result);
-    if (e.error && k6Errors++ < 20) emit("k6_error", { message: e.error.slice(0, 300) });
+    if (e.error && !(stopRequested && /stopped from REST API/.test(e.error)) && k6Errors++ < 20) emit("k6_error", { message: e.error.slice(0, 300) });
   };
 
   emit("run_start", {
@@ -105,9 +106,16 @@ export async function runTest(b: Bundle, runId: string): Promise<number> {
     observe_phases: b.observePhases,
   });
 
-  const child = startK6({ script, options, env: b.env, runDir: dir, mode: "load", runId }, onLog);
+  const apiPort = await freePort();
+  const child = startK6({ script, options, env: b.env, runDir: dir, mode: "load", runId, apiPort }, onLog);
   let exitCode: number | null = null;
-  child.on("close", (c) => (exitCode = c ?? 1));
+  /** When load ended early: the stop request, or k6 exiting on a failure. Null while running and after a normal end. */
+  let endedMs: number | null = null;
+  const endedAt = () => (endedMs === null ? null : Math.max(0, (endedMs - (t0 ?? firstPointMs ?? endedMs)) / 1000));
+  child.on("close", (c) => {
+    exitCode = c ?? 1;
+    if (exitCode !== 0 && exitCode !== 99) endedMs ??= Date.now();
+  });
 
   const tail = new Tail(paths.runFile(runId, "k6.json"));
   const ingest = () => {
@@ -164,16 +172,16 @@ export async function runTest(b: Bundle, runId: string): Promise<number> {
     ingest();
     if (t0 === null && firstPointMs === null) return;
     const zero = (t0 ?? firstPointMs)!;
-    const elapsed = final ? b.timeline.total_s + LAG_S + 1 : (Date.now() - zero) / 1000;
+    const elapsed = endedAt() ?? (final ? b.timeline.total_s + LAG_S + 1 : (Date.now() - zero) / 1000);
 
-    for (const ph of b.timeline.phases) {
+    for (const { phase: ph, interrupted } of phasesRun(b.timeline, final ? endedAt() : null)) {
       if (!started.has(ph.name) && elapsed >= ph.start_s) {
         started.add(ph.name);
         emit("phase_start", { phase: ph.name, unit: b.timeline.unit, target_from: ph.rate_from, target_to: ph.rate_to, duration_s: ph.end_s - ph.start_s });
       }
       const observed = b.observePhases.includes(ph.name);
       const settle = Math.min(bo.settle, (ph.end_s - ph.start_s) * 0.2);
-      if (observed && !readied.has(ph.name) && elapsed >= ph.start_s + settle + LAG_S && !final) {
+      if (observed && !readied.has(ph.name) && elapsed >= ph.start_s + settle + LAG_S && !final && endedMs === null) {
         readied.add(ph.name);
         // Reachability so far: from the start of this phase (or the settle point for long phases).
         const w = stats.window(ph.start_s, ph.start_s + Math.max(settle, 5));
@@ -199,9 +207,9 @@ export async function runTest(b: Bundle, runId: string): Promise<number> {
       }
       // The last phase closes when k6 exits: journeys it started may still be running (gracefulStop).
       const last = ph === b.timeline.phases[b.timeline.phases.length - 1];
-      if (!ended.has(ph.name) && elapsed >= ph.end_s + LAG_S && (final || !last)) {
+      if (!ended.has(ph.name) && (final || (elapsed >= ph.end_s + LAG_S && !last))) {
         ended.add(ph.name);
-        const s = stats.phaseStats(ph.name);
+        const s = stats.phaseStats(ph.name, interrupted ? elapsed : undefined, final && endedAt() === null);
         done.push(s);
         emit("phase_end", { ...s });
       }
@@ -229,12 +237,14 @@ export async function runTest(b: Bundle, runId: string): Promise<number> {
   };
 
   const stopFile = paths.runFile(runId, "STOP");
-  let stopRequested = false;
   const timer = setInterval(() => {
     if (!stopRequested && existsSync(stopFile)) {
       stopRequested = true;
+      endedMs = Date.now();
       emit("stop_requested", { by: readFileSync(stopFile, "utf8").trim() || "human" });
-      child.kill();
+      void stopK6(child, apiPort).then((killed) => {
+        if (killed) emit("k6_error", { message: "k6 did not stop in time and was killed: there is no k6 summary" });
+      });
     }
     step(false);
   }, 1000);
@@ -246,8 +256,8 @@ export async function runTest(b: Bundle, runId: string): Promise<number> {
   const summary = readJson(paths.runFile(runId, "summary.json"));
   const thresholds = summary ? thresholdResults(summary) : null;
   writeJson(paths.runFile(runId, "phases.json"), done);
-  if (b.timeline.parts) writeJson(paths.runFile(runId, "journeys.json"), stats.journeyStats());
-  writeJson(paths.runFile(runId, "timeseries.json"), stats.buckets());
+  if (b.timeline.parts) writeJson(paths.runFile(runId, "journeys.json"), stats.journeyStats(endedAt()));
+  writeJson(paths.runFile(runId, "timeseries.json"), stats.buckets(endedAt()));
   writeJson(paths.runFile(runId, "failed-samples.json"), failedSamples);
   const finalState = stopRequested ? "stopped" : exitCode === 0 || exitCode === 99 ? "finished" : "failed";
   const zero = t0 ?? firstPointMs;
@@ -259,14 +269,15 @@ export async function runTest(b: Bundle, runId: string): Promise<number> {
     k6_scripts: k6Scripts,
     k6_exit_code: exitCode,
     state: finalState,
+    ended_early_s: (endedAt() ?? Infinity) < b.timeline.total_s ? endedAt() : null,
     finished_at: new Date().toISOString(),
   });
-  writeStatus(finalState, b.timeline.total_s);
+  writeStatus(finalState, Math.min(endedAt() ?? Infinity, b.timeline.total_s));
   emit("run_end", {
     state: finalState,
     k6_exit_code: exitCode,
     thresholds_passed: thresholds ? thresholds.every((t) => t.ok) : null,
-    load_reached_all_phases: done.length > 0 && done.filter(isEvaluated).every((p) => p.reached),
+    load_reached_all_phases: loadReached(done, b.timeline.phases.length),
     phases_not_reached: done.filter((p) => isEvaluated(p) && !p.reached).map((p) => p.name),
   });
   return exitCode ?? 1;
@@ -287,7 +298,12 @@ export function thresholdResults(summary: any): { metric: string; rule: string; 
 }
 
 
-/** Warmup is a ramp-in and only informational; it never decides whether the target load was reached. */
-export function isEvaluated(p: { name: string }): boolean {
-  return p.name !== "warmup";
+/** Warmup is a ramp-in and only informational; an interrupted phase has no full result. Neither decides anything. */
+export function isEvaluated(p: { name: string; interrupted?: boolean }): boolean {
+  return p.name !== "warmup" && !p.interrupted;
+}
+
+/** Every planned phase ran to its end and reached its target. */
+export function loadReached(phases: PhaseStats[], planned: number): boolean {
+  return phases.length > 0 && phases.length === planned && phases.every((p) => !p.interrupted) && phases.filter(isEvaluated).every((p) => p.reached);
 }
