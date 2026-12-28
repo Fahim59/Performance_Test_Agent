@@ -31,6 +31,11 @@ You write the investigation part of the report for `run_id` in project `<project
       verdict. Say "slower during load", never that the load caused it. With one journey, say "single sample". It runs
       first, so a cold cache can make it look slower. Give no ratio for a range or a change under 100 ms. When a step also
       failed in the baseline, say it failed without load too. `baseline: null` or a `problem` means no comparison.
+   6. `customer_statement` in report-data.json is printed under the verdict in every report. It is written by fixed rules.
+      Do not contradict it, and do not rewrite it: name no other slowest or slower step as the customer's slowdown, no
+      cause where it says "cause not established", "not known" or "no single part explains it", and no slowdown where it
+      says there is no clear one (smaller changes are only "within the limits of the statement"). If you see evidence
+      against it, write that under `### Extra data needed`.
 3. Verdict: start from `verdict_proposal`. You may downgrade (PASS to FAIL or INCONCLUSIVE) with evidence.
    Do not downgrade only because a browser observation ran outside its phase: state it as a coverage limit.
    You may NOT upgrade FAIL or INCONCLUSIVE to PASS.

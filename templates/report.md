@@ -12,6 +12,9 @@
 | Report generated | {{generated_at}} |
 
 > **Proposed verdict: {{verdict}}**
+>
+> {{customer_statement}}
+>
 > {{observation_sentence}}
 > Release, risk and rerun decisions stay with the human reviewer (see the last section).
 

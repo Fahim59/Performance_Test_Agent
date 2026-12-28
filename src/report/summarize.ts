@@ -2,6 +2,7 @@ import { readObservations } from "../chrome/observation.js";
 import { readBaseline } from "../baseline.js";
 import type { StepSplit } from "../chrome/split.js";
 import { BACKGROUND, inBackground, leastMs, measuredTime, timeText, type MeasuredTime, type StepTime } from "../chrome/duration.js";
+import { customerStatement } from "./statement.js";
 import { existsSync, readFileSync } from "node:fs";
 import { paths, readJson, writeJson } from "../util/paths.js";
 import { phaseAt, type Timeline } from "../phases.js";
@@ -95,6 +96,8 @@ export interface ReportData {
   failed_samples: { check: string; count: number; example: unknown }[];
   k6_errors: string[];
   verdict_proposal: { verdict: Verdict; reasons: string[] };
+  /** For the investigation, which must agree with it. The reports write it again, with the final verdict. */
+  customer_statement?: string;
   timeseries: Bucket[];
 }
 
@@ -198,6 +201,7 @@ export function summarize(runId: string): ReportData {
     timeseries: readJson<Bucket[]>(paths.runFile(runId, "timeseries.json")) ?? [],
   };
   data.verdict_proposal = proposeVerdict(data);
+  data.customer_statement = customerStatement(data);
   writeJson(paths.runFile(runId, "report-data.json"), data);
   return data;
 }

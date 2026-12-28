@@ -727,6 +727,7 @@ reports/order_creation/order_creation-load-<date>-<time>/technical.html
 | Section | What it tells you |
 |---|---|
 | Header | load model, which journey Chrome followed, run time, **proposed verdict** |
+| What did the customer feel? | under the verdict, at most two sentences by fixed rules: did the customer get stuck, which step was slower during load, and where the extra time went. A step counts as slower from +300 ms and +20%. It never changes the verdict |
 | 1. Was the target load achieved? | per phase: target vs actual. Mixed tests add one row per journey. Charts. |
 | 2. Thresholds | every rule you set, marked pass or **FAIL** |
 | 3. API results | response times, business success, HTTP errors, failed checks with examples |

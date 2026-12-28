@@ -5,6 +5,7 @@ import { loadYamlLoose } from "../validate.js";
 import { BUCKET_S } from "../run/stats.js";
 import { isEvaluated } from "../run/runner.js";
 import { BACKGROUND, inBackground, leastMs, measuredText, stepRange, stepTime } from "../chrome/duration.js";
+import { STATEMENT_TITLE, customerStatement } from "./statement.js";
 import { BASELINE_HEAD, baselineCells, baselineGroups, baselineNotes, notableRows } from "./baseline.js";
 import { finalVerdict, browserLimitUnsure, cutOffNote, ranOutsideLoad, verdictWhy, phaseLimitFailures, isBelowSuccessLimit, type ObservationStep, type ReportData } from "./summarize.js";
 
@@ -21,6 +22,7 @@ export const pct = (v: number | null) => (v === null ? "-" : `${Math.round(v * 1
 const TEST_NAME: Record<string, string> = { load: "Load", stress: "Stress", spike: "Spike", custom: "Custom stages", mixed: "Mixed" };
 
 const CSS = `
+.answer{background:#eff6ff;border-left:6px solid #2563eb;border-radius:10px;padding:14px 20px;margin:14px 0}
 body{margin:0;background:#f8fafc;color:#111827;font:16px/1.6 system-ui,-apple-system,Segoe UI,sans-serif}
 main{max-width:900px;margin:0 auto;padding:32px 20px 60px}
 h1{font-size:28px;margin:0 0 4px}h2{font-size:20px;margin:36px 0 8px}.sub{color:#6b7280;margin:0 0 20px}
@@ -215,6 +217,7 @@ export function renderSummaryHtml(d: ReportData): string {
 <h1>${esc(title)} – Performance Test Summary</h1>
 <p class="sub">Tested on ${esc(date)} · Environment: ${esc(human(d.environment))} · ${esc(testName)}</p>
 <div class="banner" style="--c:${pal.c};--bg:${pal.bg};--bd:${pal.bd}"><b>${pal.i} Result: ${pal.t}</b><br>${bannerText}<br><span class="note">${fv.downgraded ? `The automatic checks gave ${fv.mechanical}; the investigation lowered it to ${v}. ` : ""}Proposed by the test tool. The decision is at the end of this page.</span>${why ? `<br><b>${v === "PASS" ? "Note" : "Why"}:</b> ${esc(why)}` : ""}</span></div>
+<p class="answer"><b>${STATEMENT_TITLE}</b><br>${esc(customerStatement(d))}</p>
 <div class="cards">${cards.map(([big, lbl, bad]) => `<div class="card"><div class="big${bad ? " bad" : ""}">${esc(big)}</div><div class="lbl">${lbl}</div></div>`).join("")}</div>
 <h2>What did we test?</h2>${what}
 <h2>Did the system pass?</h2>

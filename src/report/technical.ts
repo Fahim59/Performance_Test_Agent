@@ -7,6 +7,7 @@ import { finalVerdict, cutOffNote, ranOutsideLoad, verdictWhy, isBelowSuccessLim
 import { esc, human, pct, thresholdRow, splitCells, callCells, hasBackground, hasSplit, hasRange, BACKGROUND_NOTE, SPLIT_HEAD, SPLIT_NOTE, CALLS_NOTE, RANGE_NOTE } from "./summary.js";
 import { measuredText, stepTime } from "../chrome/duration.js";
 import { BASELINE_HEAD, baselineCells, baselineGroups, baselineNotes } from "./baseline.js";
+import { STATEMENT_LIMITS, STATEMENT_TITLE, customerStatement } from "./statement.js";
 import { observationSentence } from "./render.js";
 
 /**
@@ -135,6 +136,7 @@ export function renderTechnicalHtml(d: ReportData): string {
 <h1>${esc(human(d.journey))} ${esc(human(d.test_type))} Test – Full Report</h1>
 <p class="sub">Complete version with all technical details. Each section starts with a short plain-language explanation. The shorter summary is report.html in this folder.</p>
 <div class="banner" style="--c:${pal.c};--bg:${pal.bg};--bd:${pal.bd}"><b class="t">${pal.i} Proposed verdict: ${pal.t}</b><br>${observationSentence(d).replace(/\*\*(.+?)\*\*/g, "<b>$1</b>")} ${fv.downgraded ? ` The automatic checks gave <b>${fv.mechanical}</b>; the investigation (section 5) lowered it.` : ""} Release, risk and rerun decisions stay with the human reviewer (see section 6).${why ? `<br><b>${v === "PASS" ? "Note" : "Why"}:</b> ${esc(why)}` : ""}</div>
+<div class="plain"><b>${STATEMENT_TITLE}</b><br>${esc(customerStatement(d))}<br><span class="note">${esc(STATEMENT_LIMITS)}</span></div>
 <div class="cards">${cards.map(([b, l, bad]) => `<div class="card"><div class="big${bad ? " bad" : ""}">${esc(b)}</div><div class="lbl">${esc(l)}</div></div>`).join("")}</div>
 <h2>Test details</h2>${details}
 <ul class="toc">${toc.map(([id, t]) => `<li><a href="#${id}">${esc(t)}</a></li>`).join("")}</ul>

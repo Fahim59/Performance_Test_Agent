@@ -5,6 +5,7 @@ import { ranOutsideLoad, type ReportData } from "./summarize.js";
 import { renderSummaryHtml, splitCells, callCells, hasBackground, hasSplit, hasRange, BACKGROUND_NOTE, SPLIT_HEAD, SPLIT_NOTE, CALLS_NOTE, RANGE_NOTE } from "./summary.js";
 import { measuredText, stepTime } from "../chrome/duration.js";
 import { BASELINE_HEAD, baselineCells, baselineGroups, baselineNotes } from "./baseline.js";
+import { STATEMENT_TITLE, customerStatement } from "./statement.js";
 import { renderTechnicalHtml } from "./technical.js";
 
 const table = (head: string[], rows: (string | number | null | undefined)[][]) =>
@@ -144,6 +145,7 @@ export function renderMarkdown(d: ReportData): string {
     k6_exit_code: String(d.k6_exit_code),
     generated_at: new Date().toISOString(),
     verdict: d.verdict_proposal.verdict,
+    customer_statement: `**${STATEMENT_TITLE}** ${customerStatement(d)}`,
     observation_sentence: observationSentence(d),
     load_table: loadTable,
     load_model: d.load_model,

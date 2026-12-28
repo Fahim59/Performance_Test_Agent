@@ -1,5 +1,6 @@
 import { BACKGROUND, inBackground, leastMs, stepRange, stepTime, timeText } from "../chrome/duration.js";
 import { MIN_SPLIT_MS, hasSplit, human } from "./summary.js";
+import { SLOWER_MIN_MS, SLOWER_MIN_PERCENT } from "./statement.js";
 import type { Observation, ObservationStep, ReportData } from "./summarize.js";
 
 /**
@@ -10,13 +11,25 @@ import type { Observation, ObservationStep, ReportData } from "./summarize.js";
 /** Smaller changes are normal variation: no ratio and no "slower". */
 const MIN_CHANGE_MS = 100;
 
-interface Side {
+export interface Parts {
+  app: number;
+  third: number;
+  other: number;
+}
+
+export interface Side {
   /** Median; null when there is no exact time. */
   ms: number | null;
   text: string;
   app: string;
   /** Set (and ms null) when the tab was in the background in at least one journey: longest time seen. */
   background_ms?: number;
+  /** Journeys that did the step. */
+  samples: number;
+  /** Where the time went, of the same journeys the median comes from, so the parts add up to it. Null when not known. */
+  parts: Parts | null;
+  /** Why ms is null. */
+  why?: "range" | "background" | "failed" | "not run";
 }
 
 export interface BaselineRow {
@@ -36,32 +49,34 @@ export interface BaselineGroup {
 
 type Fmt = (ms: number) => string;
 
-function median(v: number[]): number {
-  const s = [...v].sort((a, b) => a - b);
-  const m = s.length >> 1;
-  return Math.round(s.length % 2 ? s[m] : (s[m - 1] + s[m]) / 2);
-}
+/** The middle one of a sorted list, or the middle two. */
+const middle = <T>(s: T[]): T[] => s.slice((s.length - 1) >> 1, (s.length >> 1) + 1);
+const mean = (v: number[]) => Math.round(v.reduce((a, b) => a + b, 0) / v.length);
+const median = (v: number[]) => mean(middle([...v].sort((a, b) => a - b)));
 
 function side(steps: ObservationStep[], fmt: Fmt): Side {
   const ran = steps.filter((s) => s.result !== "not_run");
-  if (!ran.length) return { ms: null, text: "-", app: "-" };
+  const none = { ms: null, app: "-", samples: ran.length, parts: null };
+  if (!ran.length) return { ...none, text: "-", why: "not run" };
   const failed = ran.filter((s) => s.result !== "ok").length;
-  if (failed) return { ms: null, text: ran.length > 1 ? `failed (${failed} of ${ran.length})` : "failed", app: "-" };
+  if (failed) return { ...none, text: ran.length > 1 ? `failed (${failed} of ${ran.length})` : "failed", why: "failed" };
   const hidden = ran.filter(inBackground).length;
   if (hidden) {
     const text = ran.length === 1 ? stepTime(ran[0], fmt) : `${fmt(median(ran.map(leastMs)))} (${BACKGROUND}, ${hidden} of ${ran.length})`;
-    return { ms: null, text, app: "-", background_ms: Math.max(...ran.map(leastMs)) };
+    return { ...none, text, why: "background", background_ms: Math.max(...ran.map(leastMs)) };
   }
   const ranges = ran.map(stepRange);
   if (ranges.some((r) => r)) {
     // One sample without an exact time makes the whole set a range: leaving it out would favour the others.
     const ends = ran.map((s, i) => ranges[i] ?? [s.duration_ms!, s.duration_ms!]);
     const highs = ends.map((e) => e[1]);
-    return { ms: null, text: timeText(Math.min(...ends.map((e) => e[0]!)), highs.some((h) => h === null) ? null : Math.max(...(highs as number[])), fmt), app: "unknown" };
+    return { ...none, why: "range", text: timeText(Math.min(...ends.map((e) => e[0]!)), highs.some((h) => h === null) ? null : Math.max(...(highs as number[])), fmt), app: "unknown" };
   }
-  const ms = median(ran.map((s) => s.duration_ms!));
-  const app = !hasSplit(ran) ? "-" : ran.some((s) => s.app_api_ms === undefined) ? "unknown" : ms < MIN_SPLIT_MS ? "too short" : fmt(median(ran.map((s) => s.app_api_ms!)));
-  return { ms, text: fmt(ms), app };
+  const mid = middle([...ran].sort((a, b) => a.duration_ms! - b.duration_ms!));
+  const ms = mean(mid.map((s) => s.duration_ms!));
+  const parts = ran.some((s) => s.app_api_ms === undefined) ? null : { app: mean(mid.map((s) => s.app_api_ms!)), third: mean(mid.map((s) => s.third_party_ms!)), other: mean(mid.map((s) => s.other_ms!)) };
+  const app = !hasSplit(ran) ? "-" : !parts ? "unknown" : ms < MIN_SPLIT_MS ? "too short" : fmt(parts.app);
+  return { ms, text: fmt(ms), app, samples: ran.length, parts };
 }
 
 const duringLoad = (s: ObservationStep) => !!s.start_phase && !!s.end_phase && s.start_phase !== "after_test" && s.end_phase !== "after_test";
@@ -116,6 +131,7 @@ export function baselineNotes(d: ReportData): string[] {
     out.push(
       "The baseline always runs first, so a cold cache can make it look slower. The table shows what was slower or faster during load, not why.",
       `A ratio is shown only when both times are exact and differ by at least ${MIN_CHANGE_MS} ms.`,
+      `The answer at the top names a slowdown only from ${SLOWER_MIN_MS} ms and ${SLOWER_MIN_PERCENT}%; this table also shows smaller changes.`,
     );
   if (groups.some((g) => g.rows.some((r) => r.base.background_ms !== undefined || r.load.background_ms !== undefined)))
     out.push("Some times were taken while the tab was in the background. Chrome slows such a page, so they are not reliable and get no difference and no ratio.");

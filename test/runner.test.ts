@@ -21,6 +21,7 @@ import { summarize, proposeVerdict, TOOLING, finalVerdict, type ReportData } fro
 import { compareRuns } from "../src/report/compare.js";
 import { loadReached, summarizeObservation } from "../src/run/runner.js";
 import { silenceMs, statusLine } from "../src/run/watch.js";
+import { customerStatement, PART_MIN_PERCENT, SLOWER_MIN_MS, SLOWER_MIN_PERCENT, STATEMENT_TITLE } from "../src/report/statement.js";
 import { thresholdRow, renderSummaryHtml, splitCells, callCells, hasSplit } from "../src/report/summary.js";
 import { renderTechnicalHtml } from "../src/report/technical.js";
 import { observationSentence, renderMarkdown } from "../src/report/render.js";
@@ -1213,6 +1214,110 @@ describe("Chrome outside the load, and runs cut short, in the verdict and report
   });
 });
 
+describe("customer statement at the top of the report", () => {
+  type S = Record<string, any>;
+  /** A step with its split: app API, third party, browser and other. */
+  const st = (id: string, app: number, third = 0, other = 0, x: S = {}): S => ({ id, kind: "measured", result: "ok", duration_ms: app + third + other, app_api_ms: app, third_party_ms: third, other_ms: other, tab_visible: true, ...x });
+  const obs = (steps: S[], phase = "steady", x: S = {}) => {
+    const s: S[] = steps.map((v) => ({ start_phase: phase, end_phase: phase, ...v }));
+    const bad = s.some((v) => v.result !== "ok");
+    return { obs_id: `${phase}-1`, phase_requested: phase, status: bad ? "incomplete" : "complete", success_condition_met: !bad, phases_spanned: [...new Set(s.flatMap((v: S) => [v.start_phase, v.end_phase]))], steps: s, ...x };
+  };
+  const data = (base: S[][] | null, load: S[], verdict = "PASS", x: S = {}): ReportData =>
+    ({ run_id: "none", observed_journey: "j", observations: { list: load, skipped: [], planned_phases: ["steady"] }, baseline: base && { taken_at: null, problem: null, incomplete: null, list: base.map((s) => obs(s, "baseline")) }, verdict_proposal: { verdict, reasons: [] }, ...x }) as any;
+  const say = (...a: Parameters<typeof data>) => {
+    const t = customerStatement(data(...a));
+    expect(t.replace(/\d\.\d/g, "").match(/\./g)!.length).toBeLessThanOrEqual(2); // at most two sentences
+    expect(t).not.toMatch(/load caused|caused by|because of the load|fault/i);
+    return t;
+  };
+  const range = { duration_ms: null, duration_range_ms: [400, 3000], app_api_ms: undefined, split_unknown: "x" };
+
+  it("1. a failed or timed-out step: which one, and that the customer could not finish", () => {
+    const stuck = st("save_order", 0, 0, 0, { result: "timeout", max_wait_ms: 30000, error: "expected result not visible", end_phase: "ramp_down" });
+    expect(say(null, [obs([st("a", 900), stuck], "peak")], "FAIL")).toBe("The customer could not finish: Save Order did not show its result within 30 s during load (Peak). Cause not established.");
+    expect(say([[st("a", 9), st("save_order", 5)]], [obs([{ ...stuck, result: "failed" }], "peak")], "FAIL")).toBe("The customer could not finish: Save Order failed during load (Peak). Cause not established.");
+    expect(say([[st("a", 9), stuck]], [obs([stuck])], "FAIL")).toContain("Cause not established, and this step fails without load too.");
+    expect(say(null, [obs([stuck], "peak"), obs([st("a", 9)], "recovery")], "FAIL")).toMatch(/Cause not established\.$/);
+    expect(say(null, [obs([stuck], "peak"), obs([stuck], "recovery")], "FAIL")).toContain("2 of 2 Chrome journeys got stuck.");
+    expect(say(null, [obs([st("save", 9)], "steady", { success_condition_met: false })], "PASS")).toContain("the expected result did not appear after Save during load");
+  });
+  it("1. a stuck step after the load, or a browser tool error, is not a stuck customer", () => {
+    const after = { start_phase: "after_test", end_phase: "after_test" };
+    expect(say(null, [obs([st("a", 0, 0, 0, { result: "timeout", ...after })])], "FAIL")).toMatch(/was not measured: Chrome ran only outside the load/);
+    expect(say(null, [obs([st("a", 0, 0, 0, { result: "failed", error: "tooling: Detached while handling command" })])], "INCONCLUSIVE")).toMatch(/was not measured: the browser tool failed/);
+  });
+  it("2. not measured: Chrome off, no journey, outside the load, tab not reliable", () => {
+    const end = ". The other results come from simulated customers only.";
+    const not = "The customer's experience during load was not measured: ";
+    expect(say(null, [], "PASS", { observed_journey: null })).toBe(`${not}Chrome was switched off${end}`);
+    expect(say(null, [])).toBe(`${not}no Chrome journey was recorded${end}`);
+    expect(say(null, [], "INCONCLUSIVE", { observations: { list: [], skipped: [{ phase: "peak" }] } })).toBe(`${not}Chrome was skipped because the planned load was not reached${end}`);
+    expect(say(null, [obs([st("a", 900)], "after_test")], "INCONCLUSIVE")).toBe(`${not}Chrome ran only outside the load${end}`);
+    expect(say([[st("a", 9)]], [obs([st("a", 900, 0, 0, { tab_visible: false })])])).toBe(`${not}Chrome's tab was in the background, so its times are not reliable${end}`);
+  });
+  it("3. no baseline: the slowest measured step, where its time went, and that nothing was compared", () => {
+    const end = ". This was not compared with a run without load";
+    expect(say(null, [obs([st("list", 5000, 0, 0, { kind: "setup" }), st("form", 800, 0, 91), st("save", 700)])])).toBe(`The slowest measured step during load was Form with 0.89 s (Steady), mostly in the app API (0.8 s)${end}.`);
+    expect(say(null, [obs([st("save", 400, 100, 400)])])).toContain("and no single part explains it. This");
+    expect(say(null, [obs([st("save", 90)])])).toContain(`with 0.09 s (Steady)${end}.`); // too short to name a part
+    // Older runs have no split, and page opens without an exact time.
+    const old = { duration_ms: 800, app_api_ms: undefined, third_party_ms: undefined, other_ms: undefined, tab_visible: undefined };
+    expect(say(null, [obs([st("open", 0, 0, 0, { ...old, duration_ms: 850, t_end_source: "navigation_timing" }), st("save", 0, 0, 0, old)])])).toBe(`The slowest measured step during load was Save with 0.8 s (Steady); where its time went is not known${end}; Open may have been slower, because its time is a range.`);
+    expect(say(null, [obs([st("open", 0, 0, 0, range)])])).toMatch(/^The customer could finish during load, but no step has an exact time\./);
+  });
+  it("4. slower: only from the limits up, both of them, and the largest increase among those that reach both", () => {
+    const one = (b: number, l: number) => say([[st("save", b)]], [obs([st("save", l)])]);
+    expect(one(500, 2000)).toBe("Save was slower during load: 2 s in Steady, 0.5 s without load (single sample, could be chance). The extra time went mainly to the app API (+1.5 s); the agreed limits were still met.");
+    expect(one(1000, 1000 + SLOWER_MIN_MS)).toContain("was slower");
+    expect(one(1000, 999 + SLOWER_MIN_MS)).toContain("No clear slowdown");
+    expect(one(5000, 5000 * (1 + SLOWER_MIN_PERCENT / 100))).toContain("was slower");
+    expect(one(5000, 5000 * (1 + SLOWER_MIN_PERCENT / 100) - 1)).toContain("No clear slowdown");
+    // open grew more ms, but only 8%; the setup step never counts
+    expect(say([[st("open", 5000), st("save", 500), st("list", 100, 0, 0, { kind: "setup" })]], [obs([st("open", 5400), st("save", 850), st("list", 9000, 0, 0, { kind: "setup" })])])).toMatch(/^Save was slower/);
+  });
+  it("5. names a part only when its growth is at least the limit, never from one run's time alone", () => {
+    const part = (b: S, l: S) => say([[b]], [obs([l])], "FAIL").split(". ").slice(1).join(". ");
+    // Almost all of the time is app API in both, but what grew is the browser part.
+    expect(part(st("s", 3000, 0, 100), st("s", 3000, 0, 900))).toBe("The extra time went mainly to the browser and other work (+0.8 s).");
+    expect(part(st("s", 0, 100, 100), st("s", 0, 900, 100))).toContain("third-party services (+0.8 s)");
+    expect(part(st("s", 0), st("s", PART_MIN_PERCENT * 10, 0, 1000 - PART_MIN_PERCENT * 10))).toContain("mainly to the app API");
+    expect(part(st("s", 0), st("s", PART_MIN_PERCENT * 10 - 1, 0, 1001 - PART_MIN_PERCENT * 10))).toBe("No single part explains it.");
+    // One part grows while another shrinks (the real local sample).
+    expect(part(st("s", 306, 0, 701), st("s", 1509, 0, 484))).toBe("The extra time went mainly to the app API (+1.2 s, while the rest got shorter).");
+    // Two parts each cover the increase, a third shrank: neither explains it alone.
+    expect(part(st("s", 0, 0, 1000), st("s", 900, 800, 300))).toBe("No single part explains it.");
+    expect(part(st("s", 500), st("s", 0, 0, 0, { duration_ms: 1500, app_api_ms: undefined, split_unknown: "x" }))).toBe("Where the extra time went is not known.");
+  });
+  it("6. no clear slowdown, worded so that it does not contradict the verdict", () => {
+    const calm = (v: string) => say([[st("save", 500)]], [obs([st("save", 600)])], v);
+    expect(calm("PASS")).toBe("No clear slowdown for the customer at this load (single sample, could be chance).");
+    expect(calm("FAIL")).toContain("The test still failed, for the reasons given in this report.");
+    expect(calm("INCONCLUSIVE")).toContain("The test as a whole is still inconclusive");
+    const slow = (v: string) => say([[st("save", 500)]], [obs([st("save", 2000)])], v);
+    expect(slow("PASS")).toContain("the agreed limits were still met");
+    expect(slow("FAIL")).not.toContain("limits were still met");
+  });
+  it("says which step could not be compared, and why", () => {
+    const with2 = (b: S, l: S) => say([[st("save", 500), { ...st("open", 1), ...b }]], [obs([st("save", 550), { ...st("open", 1), ...l }])]);
+    expect(with2(range, {})).toContain("Open could not be compared, because its time is a range.");
+    expect(with2({}, range)).toContain("Open could not be compared, because its time is a range.");
+    expect(with2({ tab_visible: false }, {})).toContain("because the tab was in the background");
+    expect(with2({ result: "timeout" }, {})).toContain("because it failed without load");
+    expect(with2({}, { start_phase: "after_test", end_phase: "after_test" })).toContain("it did not run both with and without load");
+    expect(say([[st("open", 0, 0, 0, range)]], [obs([st("open", 500)])])).toBe("It is not known whether the customer waited longer during load than without load. Open could not be compared, because its time is a range.");
+  });
+  it("several observed phases: the worst one is named, a phase without a journey is mentioned", () => {
+    const base = [[st("save", 500)]];
+    expect(say(base, [obs([st("save", 3000)], "peak"), obs([st("save", 900)], "recovery")])).toContain("3 s in Peak, 0.5 s without load");
+    expect(say(base, [obs([st("save", 500)], "peak"), obs([st("save", 1, 0, 0, { result: "not_run" })], "recovery", { status: "incomplete", error: "tooling: x" })], "INCONCLUSIVE")).toContain("Recovery was not measured");
+  });
+  it("several journeys: median with the parts of the same journeys, and no 'single sample'", () => {
+    const t = say([[st("s", 100, 0, 300)], [st("s", 200, 0, 300)], [st("s", 9000)]], [obs([st("s", 1200, 0, 300)], "steady"), obs([st("s", 1400, 0, 300)], "steady", { obs_id: "steady-2" })]);
+    expect(t).toBe("S was slower during load: 1.6 s in Steady, 0.5 s without load. The extra time went mainly to the app API (+1.1 s); the agreed limits were still met.");
+  });
+});
+
 describe("stopping k6", () => {
   const fake = () => Object.assign(new EventEmitter(), { exitCode: null as number | null, kills: 0, kill() { this.kills++; return true; } });
   const api = async (onStop: () => void) => {
@@ -1485,6 +1590,28 @@ describe("baseline without load", () => {
     }
     expect(renderSummaryHtml(d)).toContain("1 other step took under 0.3 s");
   });
+  it("the customer statement is under the verdict in all three files, with its limits in technical.html, and never changes the verdict", () => {
+    const s = setup();
+    s.prepare();
+    observe(`${s.id}-baseline`, "baseline-1", { fill: 10, save: 500 });
+    const d = finished(s, { fill: 60, save: 2000 });
+    const text = "Save was slower during load: 2 s in Steady, 0.5 s without load (single sample, could be chance).";
+    expect(d.customer_statement).toContain(text);
+    expect(d.verdict_proposal).toEqual(proposeVerdict(d));
+    expect(d.verdict_proposal.verdict).toBe("PASS");
+    const [md, html, tech] = [renderMarkdown(d), renderSummaryHtml(d), renderTechnicalHtml(d)];
+    for (const t of [md, html, tech]) {
+      expect(t).toContain(text);
+      expect(t.indexOf(STATEMENT_TITLE)).toBeGreaterThan(t.search(/Proposed verdict|Result: PASSED/));
+    }
+    expect(html.indexOf(STATEMENT_TITLE)).toBeLessThan(html.indexOf('class="cards"'));
+    expect(tech.indexOf(STATEMENT_TITLE)).toBeLessThan(tech.indexOf('class="cards"'));
+    expect(md.indexOf(STATEMENT_TITLE)).toBeLessThan(md.indexOf("## 1."));
+    expect(tech).toContain(`+${SLOWER_MIN_MS} ms and +${SLOWER_MIN_PERCENT}%`);
+    // The investigation may lower the verdict: the statement follows it.
+    put(paths.runFile(s.id, "analysis.md"), "### Verdict\nFAIL, x\n");
+    expect(renderMarkdown(d)).not.toContain("the agreed limits were still met");
+  });
   it("a background tab on either side: marked, no difference, no ratio, no cause, same verdict", () => {
     const hide = (folder: string, name: string) => {
       const f = paths.runFile(folder, `observations/${name}.json`), o = readJson<any>(f);
@@ -1532,7 +1659,7 @@ describe("baseline without load", () => {
     const off = finished(setup(), { fill: 10, save: 200 }, { ...s.b.profile, browser_observation: { ...bo, baseline_journeys: 0 } });
     for (const d of [old, off]) {
       expect(d.baseline).toBeNull();
-      for (const t of [renderSummaryHtml(d), renderTechnicalHtml(d), renderMarkdown(d)]) expect(t).not.toMatch(/without load|baseline_section/);
+      for (const t of [renderSummaryHtml(d), renderTechnicalHtml(d), renderMarkdown(d)]) expect(t).not.toMatch(/With and without load|Without load:|baseline_section/);
     }
   });
   it("a step that also failed in the baseline is reported as failing without load too", () => {
