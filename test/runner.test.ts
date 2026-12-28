@@ -19,8 +19,8 @@ import { baselineCells, baselineGroups } from "../src/report/baseline.js";
 import { writeChromePlan } from "../src/chrome/write.js";
 import { summarize, proposeVerdict, TOOLING, finalVerdict, type ReportData } from "../src/report/summarize.js";
 import { compareRuns } from "../src/report/compare.js";
-import { loadReached } from "../src/run/runner.js";
-import { silenceMs } from "../src/run/watch.js";
+import { loadReached, summarizeObservation } from "../src/run/runner.js";
+import { silenceMs, statusLine } from "../src/run/watch.js";
 import { thresholdRow, renderSummaryHtml, splitCells, callCells, hasSplit } from "../src/report/summary.js";
 import { renderTechnicalHtml } from "../src/report/technical.js";
 import { observationSentence, renderMarkdown } from "../src/report/render.js";
@@ -513,6 +513,8 @@ function fakePage(els: Record<string, FakeEl>, bodyText: () => string) {
     querySelector: (sel: string) => all().find((e) => e.sel === sel) ?? null,
     querySelectorAll: (sel: string) => (sel === "body *" ? all() : all().filter((e) => sel.split(",").map((x) => x.trim()).includes(e.sel) || e.sel.startsWith(sel + "#"))),
   };
+  g.requestAnimationFrame = (f: () => void) => setTimeout(f, 5);
+  g.MutationObserver = class { constructor(public cb: () => void) {} observe() { g.__changed = this.cb; } disconnect() { g.__changed = undefined; } };
   return store;
 }
 /** Run the plan like the observer (every javascript item, in order), keep the outputs verbatim, assemble like the runner. */
@@ -739,7 +741,7 @@ describe("API and browser time per step", () => {
     });
     near(a.app_api_ms, a.duration_ms);
     expect(a.app_calls).toBe(1);
-    near(a.app_api_ms + b.app_api_ms, 400);
+    near(a.app_api_ms + (b.started_at_ms - a.ended_at_ms) + b.app_api_ms, 400); // the time between two steps belongs to neither
   });
   it("a call that ends after a timed-out step is still counted, not unknown", async () => {
     const [s] = await run({ a: (call) => void call(`${APP}/slow`, 1500) });
@@ -843,6 +845,84 @@ describe("API and browser time per step", () => {
     expect(splitCells(old.steps[0])).toEqual(["-", "-", "-"]);
     expect(splitCells({ ...step, app_api_ms: 700, third_party_ms: 0, other_ms: 200 } as any)).toEqual(["700 ms", "0 ms", "200 ms"]);
     expect(splitCells({ ...step, split_unknown: "a call never finished" } as any)[2]).toBe("unknown (a call never finished)");
+  });
+});
+
+describe("end of a step and tab state", () => {
+  const g = globalThis as any;
+  const plan = (max = "1s") => buildChromePlan(ChromeSteps.parse({ journey: "demo", start_url: "{{base_url}}/create", stop_rule: "stop", success: { text: "Done" }, steps: [{ id: "a", kind: "measured", do: "a", action: "click", selector: "#a", expect_text: "Done", max_wait: max }] }), "https://x.test", 2, 50);
+  const step = async (act: (show: () => void) => void, prepare = () => {}, max?: string) => {
+    let text = "";
+    fakePage({ "#a": { text: "a", onClick: () => act(() => { text = "Done"; }) } }, () => text);
+    prepare();
+    return (await runChunks(plan(max))).steps[0];
+  };
+  /** performance with a visibility history, relative to now. */
+  const history = async (es: [string, number][], f: () => Promise<any>) => {
+    const real = performance, t = real.now();
+    Object.defineProperty(g, "performance", { configurable: true, writable: true, value: { now: () => real.now(), timeOrigin: real.timeOrigin, getEntriesByType: (k: string) => (k === "visibility-state" ? es.map(([name, ms]) => ({ name, startTime: t + ms })) : []) } });
+    try { return await f(); } finally { Object.defineProperty(g, "performance", { value: real, configurable: true, writable: true }); }
+  };
+
+  it("ends when the page changes, not at the next timer tick", async () => {
+    const s = await step((show) => setTimeout(() => { show(); g.__changed(); }, 30));
+    expect(s).toMatchObject({ result: "ok", t_end_source: "change" });
+    expect(s.duration_ms).toBeLessThan(80);
+  });
+  it("a result that is no page change is still found, by the timer", async () => {
+    const s = await step((show) => setTimeout(show, 30));
+    expect(s).toMatchObject({ result: "ok", t_end_source: "poll" });
+    expect(s.duration_ms).toBeLessThan(250);
+  });
+  it("no result: times out at max wait even when the page keeps changing", async () => {
+    let t: any;
+    const s = await step(() => { t = setInterval(() => g.__changed?.(), 5); }, undefined, "300ms");
+    clearInterval(t);
+    expect(s.result).toBe("timeout");
+    expect(s.duration_ms).toBeGreaterThanOrEqual(290);
+    expect(s.duration_ms).toBeLessThan(600);
+  });
+  it("a page with many changes is not looked at on each of them", async () => {
+    let looks = 0, changes = 0, on = false, t: any;
+    fakePage({ "#a": { text: "a", onClick: () => { on = true; t = setInterval(() => { for (let i = 0; i < 50; i++) { changes++; g.__changed?.(); } }, 1); } } }, () => { if (on) { looks++; const e = performance.now() + 3; while (performance.now() < e); } return ""; });
+    await runChunks(plan("500ms"));
+    clearInterval(t);
+    expect(changes).toBeGreaterThan(500);
+    expect(looks).toBeLessThan(30); // 3 ms per look, then at least 30 ms rest
+  });
+  it("records that the tab was visible", async () => expect((await step((show) => show())).tab_visible).toBe(true));
+  it("not drawn although the page says visible (minimised, or another tab in front): not visible", async () => {
+    const s = await step((show) => show(), () => { g.document.visibilityState = "visible"; g.requestAnimationFrame = (f: () => void) => setTimeout(f, 1000); });
+    expect(s).toMatchObject({ result: "ok", tab_visible: false });
+  });
+  it("hidden for a moment during the step counts, hidden before it does not", async () => {
+    const slow = (show: () => void) => void setTimeout(show, 150);
+    expect((await history([["visible", -900], ["hidden", 60], ["visible", 70]], () => step(slow))).tab_visible).toBe(false);
+    expect((await history([["hidden", -900], ["visible", -500]], () => step(slow))).tab_visible).toBe(true);
+  });
+  it("page too busy to draw: not known, not called background", async () => {
+    const s = await step((show) => show(), () => { g.requestAnimationFrame = () => { const e = performance.now() + 320; while (performance.now() < e); }; });
+    expect(s.result).toBe("ok");
+    expect(s.tab_visible).toBeUndefined();
+  }, 10_000);
+  it("reports mark a background time, name no cause and no slowest step; old runs without the field stay as they were", () => {
+    const s: any = { id: "save", kind: "measured", result: "ok", duration_ms: 1000, app_api_ms: 900, third_party_ms: 0, other_ms: 100, app_calls: 1, third_party_calls: 0, slowest_call: { path: "/x", ms: 900, party: "app" } };
+    const ms = (n: number) => `${n} ms`;
+    expect(stepTime({ ...s, tab_visible: false }, ms)).toBe("1000 ms (tab was in the background, not reliable)");
+    expect(splitCells({ ...s, tab_visible: false })).toEqual(["-", "-", "not reliable"]);
+    expect(callCells({ ...s, tab_visible: false })).toEqual(["1 + 0", "-"]);
+    expect(stepTime(s, ms)).toBe("1000 ms");
+    expect(splitCells(s)[0]).toBe("900 ms");
+    expect(measuredTime([{ ...s, tab_visible: false }])).toEqual({ measured_ms: 1000, measured_in_background: true });
+    expect(measuredTime([s, { ...s, kind: "setup", tab_visible: false }])).toEqual({ measured_ms: 2000 - 1000 });
+  });
+  it("the live line says running, never a step number that is not known", () => {
+    const old = { obs_id: "steady-1", state: "running", step_index: 0, step_total: 24, step_id: "journey 1" };
+    expect(summarizeObservation(old)).toBe("steady-1: running");
+    expect(summarizeObservation({ obs_id: "steady-1", state: "done", status: "complete" })).toBe("steady-1: done (complete)");
+    mkdirSync(paths.run("live-1"), { recursive: true });
+    writeFileSync(paths.runFile("live-1", "status.json"), JSON.stringify({ run_id: "live-1", state: "running", observation: old }));
+    expect(statusLine("live-1")).toMatch(/chrome +steady-1: running/);
   });
 });
 
@@ -1404,6 +1484,45 @@ describe("baseline without load", () => {
       expect(t).not.toMatch(/load caused|caused by|because of the load/i);
     }
     expect(renderSummaryHtml(d)).toContain("1 other step took under 0.3 s");
+  });
+  it("a background tab on either side: marked, no difference, no ratio, no cause, same verdict", () => {
+    const hide = (folder: string, name: string) => {
+      const f = paths.runFile(folder, `observations/${name}.json`), o = readJson<any>(f);
+      o.outputs = o.outputs.map((t: string) => JSON.stringify({ ...JSON.parse(t), tab_visible: false }));
+      writeFileSync(f, JSON.stringify(o));
+    };
+    const s = setup();
+    s.prepare();
+    observe(`${s.id}-baseline`, "baseline-1", { fill: 10, save: 500 });
+    const plain = finished(s, { fill: 60, save: 2000 });
+    hide(s.id, "steady-1");
+    const d = summarize(s.id);
+    expect(d.verdict_proposal).toEqual(plain.verdict_proposal);
+    const [fill, save] = baselineGroups(d)[0].rows;
+    expect(baselineCells(save)).toEqual(["500 ms", "2000 ms (tab was in the background, not reliable)", "-", "-", "-", "-"]);
+    expect(fill.ratio).toBeNull();
+    for (const t of [renderMarkdown(d), renderSummaryHtml(d), renderTechnicalHtml(d)]) {
+      expect(t).toContain("tab was in the background, not reliable");
+      expect(t).toContain("not reliable and get no difference and no ratio");
+      expect(t).not.toMatch(/slower during load|was the slowest step/);
+    }
+    hide(`${s.id}-baseline`, "baseline-1");
+    expect(baselineCells(baselineGroups(summarize(s.id))[0].rows[1])[0]).toContain("not reliable");
+  });
+  it("the plan shown before the test asks the human to put Claude's tab in front, only when Chrome is on", () => {
+    expect(setup().b.warnings.join("\n")).toMatch(/Chrome tab: .*click that tab once/);
+    expect(setup((y) => y.replace("enabled: true", "enabled: false")).b.warnings.join("\n")).not.toContain("Chrome tab:");
+  });
+  it("small steps: 'at most' stays true at the edge; a multi-line result stays in one table row", () => {
+    const s = setup();
+    s.prepare();
+    observe(`${s.id}-baseline`, "baseline-1", { fill: 10, save: 500 });
+    const d = finished(s, { fill: 60, save: 2000 });
+    expect(renderSummaryHtml(d)).toContain("each at most 0.06 s");
+    d.observations.list[0].steps[0].duration_ms = 61;
+    expect(renderSummaryHtml(d)).toContain("each at most 0.07 s");
+    d.observations.list[0].business_result = "5673\t-\nReady | for\r\n\tPickup\n";
+    expect(renderMarkdown(d)).toMatch(/^\| steady-1 \|.*\| 5673\t- Ready \\\| for Pickup \|.*\|$/m);
   });
   it("a run without a baseline says so; an old run, or one with the baseline off, says nothing", () => {
     const s = setup();

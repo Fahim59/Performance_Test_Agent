@@ -95,6 +95,21 @@ function condition(textExpr: string | undefined, selector: string | undefined): 
  */
 const REDACT = String.raw`const redact = (t) => String(t).replace(/[\w.%-]+=[^;&\s]*[;&]/g, '[redacted] ').replace(/\?[^\s'"]*=[^\s'"]*/g, '?[redacted]');`;
 const VIS = `const vis = (el) => !!el && !!(el.offsetWidth || el.offsetHeight || el.getClientRects().length);`;
+/**
+ * Is the page really being drawn? A tab in the background, or in a minimised or covered window, draws about one frame
+ * per second. document.visibilityState alone is not enough: while the browser tool is attached to the tab, a hidden
+ * page says "visible". true: two frames came quickly; false: none did although timers ran on time; undefined: the page
+ * was too busy to tell. Runs outside the timed part of a step.
+ */
+const DRAWN = `const drawn = async () => { for (let i = 0; i < 3; i++) { if (document.visibilityState === 'hidden') return false; const t = performance.now();
+const v = await new Promise((r) => { requestAnimationFrame(() => requestAnimationFrame(() => r(true))); setTimeout(() => r(performance.now() - t < 300 ? false : undefined), 200); });
+if (v !== undefined) return v; } };
+// Was the page hidden at any time between a and b? Chrome keeps the history, so a short change is not missed.
+const hiddenIn = (a, b) => { const off = Date.now() - performance.now(), es = performance.getEntriesByType('visibility-state');
+return document.visibilityState === 'hidden' || es.some((e, i) => e.name === 'hidden' && e.startTime + off < b && (es[i + 1] ? es[i + 1].startTime + off : Infinity) > a + 2); };`;
+/** The expected result is looked for again after at least this many times the cost of one look, so looking stays cheap. */
+const CHECK_REST = 10;
+const FALLBACK_MS = 100;
 const CLICKABLE = "button, a, [role=button], [role=option], [role=menuitem], [role=tab], [role=combobox], input[type=submit], input[type=button], label";
 
 /**
@@ -148,24 +163,39 @@ const rec = (r) => { for (const [k, n] of [['error', 200], ['evidence', 200], ['
   const a = JSON.parse(S.getItem(${q(KEY.obs)}) || '[]'); a.push(r); S.setItem(${q(KEY.obs)}, JSON.stringify(a)); return JSON.stringify(r); };
 const meta = ${JSON.stringify(o.meta)};
 if (S.getItem(${q(KEY.abort)})) return rec({ ...meta, result: 'not_run' });
+${DRAWN}
+${o.nav ? "" : "const drawnBefore = await drawn();"}
 const t0 = ${o.tStart};
 let actionError = ${o.readClickError ? `S.getItem(${q(KEY.clickErr)}) || null; S.removeItem(${q(KEY.clickErr)});` : "null;"}
 try { ${o.action} } catch (e) { actionError = String(e && e.message || e); }
 const ok = () => { try { return ${o.cond}; } catch (e) { return false; } };
+let tEnd = Date.now(), byTimer = false, range = null;
 const firstCheck = !actionError && ok();
-while (!actionError && !ok() && Date.now() - t0 < ${o.maxMs}) await new Promise((r) => setTimeout(r, 100));
-const found = !actionError && ok();
-const tEnd = Date.now(); let range = null;
+// Look when the page changes: Chrome slows timers to about 1 s in a hidden tab, but not this. The timer finds what is
+// no page change (a stylesheet, a typed value) and ends the wait.
+const found = firstCheck || !actionError && await new Promise((done) => {
+  let next = 0, later = 0;
+  const end = (v) => { seen.disconnect(); clearInterval(timer); clearTimeout(later); done(v); };
+  const watch = () => seen.observe(document, { subtree: true, childList: true, characterData: true, attributes: true });
+  const check = (t) => { if (later) { clearTimeout(later); later = 0; watch(); } const s = performance.now(); tEnd = Date.now(); if (ok()) { byTimer = t; end(true); return true; }
+    next = performance.now() + Math.min((performance.now() - s) * ${CHECK_REST}, ${FALLBACK_MS}); };
+  // Many changes in a row: stop watching for the rest, because Chrome's note of every change costs the page time too.
+  const seen = new MutationObserver(() => { const wait = next - performance.now(); if (wait <= 0) return check(false); seen.disconnect(); later = setTimeout(() => check(false), wait); });
+  watch();
+  const timer = setInterval(() => { if (!check(true) && Date.now() - t0 >= ${o.maxMs}) end(false); }, ${FALLBACK_MS});
+});
 ${o.nav ? `// This script starts some seconds after the page opened. If the result was already visible, when it appeared is not
 // known: record a range from the page load to now, never one number.
 if (firstCheck) { const n = performance.getEntriesByType('navigation')[0]; if (n) range = [Math.round(n.loadEventEnd || n.domContentLoadedEventEnd || 0), tEnd - Math.round(t0)]; }` : ""}
 const error = actionError || (found ? null : 'expected result not visible within ${Math.round(o.maxMs / 1000)}s');
-const r = { ...meta, started_at_ms: Math.round(t0), ended_at_ms: tEnd, ...(range ? { duration_ms: null, duration_range_ms: range, t_end_source: 'range' } : { duration_ms: tEnd - Math.round(t0), t_end_source: 'poll' }),
+const r = { ...meta, started_at_ms: Math.round(t0), ended_at_ms: tEnd, ...(range ? { duration_ms: null, duration_range_ms: range, t_end_source: 'range' } : { duration_ms: tEnd - Math.round(t0), t_end_source: byTimer ? 'poll' : 'change' }),
   result: found ? 'ok' : (actionError ? 'failed' : 'timeout'), error, path: location.pathname.slice(0, 80) };
 ${o.capture ? `if (found) { try { r.capture = String(${o.capture}); } catch (e) { r.capture = null; } }` : ""}
 ${o.success ? `r.success = found && (() => { try { return ${o.success.cond}; } catch (e) { return false; } })();${o.success.capture ? ` if (r.success) { try { r.business_result = String(${o.success.capture}); } catch (e) { r.business_result = null; } }` : ""}` : ""}
 if (!found) r.evidence = (document.body?.innerText || '').replace(/\\s+/g, ' ').slice(0, 300);
 ${o.nav ? `const n = performance.getEntriesByType('navigation')[0]; if (n) r.nav = { ttfb_ms: Math.round(n.responseStart), dom_ms: Math.round(n.domContentLoadedEventEnd), load_ms: Math.round(n.loadEventEnd) };` : ""}
+const drawnAfter = await drawn(), states = [${o.nav ? "" : "drawnBefore, "}drawnAfter];
+if (hiddenIn(t0, tEnd) || states.includes(false)) r.tab_visible = false; else if (!states.includes(undefined)) r.tab_visible = true;
 ${o.continueOnFailure ? "" : `if (!found) S.setItem(${q(KEY.abort)}, '1');`}
 return rec(r);
 })()`;

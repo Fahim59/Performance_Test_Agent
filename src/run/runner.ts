@@ -283,10 +283,11 @@ export async function runTest(b: Bundle, runId: string): Promise<number> {
   return exitCode ?? 1;
 }
 
+/** The steps run inside one browser call, so how far the journey is cannot be known: only running or done. */
 export function summarizeObservation(o: any): string | null {
   if (!o) return null;
   if (o.state === "done") return `${o.obs_id}: done (${o.status})`;
-  return `${o.obs_id}: step ${o.step_index}/${o.step_total} ${o.step_id ?? ""}`.trim();
+  return `${o.obs_id}: running`;
 }
 
 export function thresholdResults(summary: any): { metric: string; rule: string; ok: boolean }[] {

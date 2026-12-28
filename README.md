@@ -673,13 +673,18 @@ Before the load starts, Chrome does the same journey once without load (`baselin
 step, the time without load next to the time during load. It never changes the verdict. If the baseline fails, Claude shows
 you the failed step and asks; it does not repeat it and does not start the load by itself.
 
+**Click Claude's new tab once when it opens, for the baseline and again during the load.** Claude cannot put its own tab
+in front. Then leave Chrome alone: not minimised, not covered by another window, no other tab in front. Chrome slows a
+page in the background, so the report marks such a step "tab was in the background, not reliable" and gives it no ratio.
+The verdict does not change.
+
 ### 11.3 Live lines
 Claude shows short lines in chat while the test runs:
 ```
 23:04:53 PHASE_START warmup | target 0->30/min | 30s
 23:05:23 PHASE_START steady | target 30/min | 300s
 23:05:53 OBSERVE_NOW phase=steady journeys=1 ... | load 100% of target
-23:06:23 LIVE steady 1m30s/5m30s | target 30/min actual 30/min | p95 375ms | biz fails 0 | http fails 0 | chrome steady-1: step 9/23 open_residence_type
+23:06:23 LIVE steady 1m30s/5m30s | target 30/min actual 30/min | p95 375ms | biz fails 0 | http fails 0 | chrome steady-1: running
 23:10:24 PHASE_END steady | LOAD_REACHED 100% (150/150) dropped 0% | p95 377ms | biz fails 0/150
 23:10:24 RUN_END state=finished k6_exit=0 thresholds_passed=true load_reached_all=true
 ```

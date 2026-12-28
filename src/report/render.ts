@@ -2,14 +2,14 @@ import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { paths, ensureDir } from "../util/paths.js";
 import { formatDuration } from "../util/duration.js";
 import { ranOutsideLoad, type ReportData } from "./summarize.js";
-import { renderSummaryHtml, splitCells, callCells, hasSplit, hasRange, SPLIT_HEAD, SPLIT_NOTE, CALLS_NOTE, RANGE_NOTE } from "./summary.js";
-import { stepTime, timeText } from "../chrome/duration.js";
+import { renderSummaryHtml, splitCells, callCells, hasBackground, hasSplit, hasRange, BACKGROUND_NOTE, SPLIT_HEAD, SPLIT_NOTE, CALLS_NOTE, RANGE_NOTE } from "./summary.js";
+import { measuredText, stepTime } from "../chrome/duration.js";
 import { BASELINE_HEAD, baselineCells, baselineGroups, baselineNotes } from "./baseline.js";
 import { renderTechnicalHtml } from "./technical.js";
 
 const table = (head: string[], rows: (string | number | null | undefined)[][]) =>
   rows.length
-    ? [`| ${head.join(" | ")} |`, `|${head.map(() => "---").join("|")}|`, ...rows.map((r) => `| ${r.map((c) => (c ?? "-").toString().replace(/\|/g, "\\|")).join(" | ")} |`)].join("\n")
+    ? [`| ${head.join(" | ")} |`, `|${head.map(() => "---").join("|")}|`, ...rows.map((r) => `| ${r.map((c) => (c ?? "-").toString().trim().replace(/\s*[\r\n]\s*/g, " ").replace(/\|/g, "\\|")).join(" | ")} |`)].join("\n")
     : "_none_";
 
 const pct = (v: number | null) => (v === null ? "-" : `${Math.round(v * 10000) / 100}%`);
@@ -101,7 +101,7 @@ export function renderMarkdown(d: ReportData): string {
       o.phase_requested,
       (o.phases_spanned ?? []).join(" → "),
       o.status === "complete" ? "complete" : "**incomplete**",
-      o.measured_ms ? timeText(o.measured_ms, o.measured_max_ms, (ms) => `${(ms / 1000).toFixed(2)}s`) : "-",
+      o.measured_ms ? measuredText(o, (ms) => `${(ms / 1000).toFixed(2)}s`) : "-",
       o.success_condition_met ? "met" : "**not met**",
       typeof o.business_result === "string" ? o.business_result : JSON.stringify(o.business_result ?? null),
       o.failure_cause ? `${o.failure_cause}: ${o.error ?? ""}` : "",
@@ -117,6 +117,7 @@ export function renderMarkdown(d: ReportData): string {
         ) +
         (hasSplit(o.steps) ? `\n\n_${SPLIT_NOTE} ${CALLS_NOTE}_` : "") +
         (hasRange(o.steps) ? `\n\n_${RANGE_NOTE}_` : "") +
+        (hasBackground(o.steps) ? `\n\n_${BACKGROUND_NOTE}_` : "") +
         (o.screenshot ? `\n\nFailure screenshot: \`${o.screenshot}\`` : ""),
     )
     .join("\n\n");

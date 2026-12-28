@@ -81,6 +81,9 @@ export function loadBundle(profileFile: string): Checked<Bundle> {
           cs.ok && !cs.value.steps.some((s) => s.commits) ? "No saved step is marked commits: true, so it should create no record" : "Each time creates one more real record"
         } (baseline_journeys: 0 turns it off).`,
       );
+    warnings.push(
+      "Chrome tab: Claude cannot put its own tab in front. When its new tab opens, click that tab once so it is in front, then leave it alone until the journey is done. Keep the window open: not minimised and not covered. A step measured in a background tab is marked not reliable and gets no ratio; the verdict does not change.",
+    );
     for (const name of observePhases) {
       const ph = timeline.phases.find((p) => p.name === name)!;
       const dur = ph.end_s - ph.start_s;

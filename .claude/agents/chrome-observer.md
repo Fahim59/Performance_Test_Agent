@@ -23,10 +23,12 @@ If `project` is missing, stop and say so.
 
 ## Procedure
 1. Read `projects/<project>/runs/<run_id>/chrome-plan.json`. This is the only file you read.
-2. `tabs_context_mcp` with `createIfEmpty: true`, then `tabs_create_mcp` once. Use only that new tab id.
+2. `tabs_context_mcp` with `createIfEmpty: true`, then `tabs_create_mcp` once. Use only that new tab id. The tab opens in the
+   background and no tool can bring it to the front (`selectedTabId` does not show it either): the human does that. Go on
+   without waiting; each step records whether the tab was visible.
 3. For each journey k = 1..journeys:
    a. Only in `load` mode: Write `projects/<project>/runs/<run_id>/observations/current.json` =
-      `{"obs_id":"<obs_id>","state":"running","step_index":0,"step_total":<number of plan steps>,"step_id":"journey <k>"}`.
+      `{"obs_id":"<obs_id>","state":"running"}`.
    b. Call `browser_batch` once per chunk, strictly one after the other (wait for each result; never two
       calls at the same time).
    c. Keep the text output of EVERY `javascript_tool` item, in order, exactly as returned (do not parse,

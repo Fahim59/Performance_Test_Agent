@@ -1,4 +1,4 @@
-import { stepRange, timeText } from "../chrome/duration.js";
+import { BACKGROUND, inBackground, leastMs, stepRange, stepTime, timeText } from "../chrome/duration.js";
 import { MIN_SPLIT_MS, hasSplit, human } from "./summary.js";
 import type { Observation, ObservationStep, ReportData } from "./summarize.js";
 
@@ -15,6 +15,8 @@ interface Side {
   ms: number | null;
   text: string;
   app: string;
+  /** Set (and ms null) when the tab was in the background in at least one journey: longest time seen. */
+  background_ms?: number;
 }
 
 export interface BaselineRow {
@@ -45,6 +47,11 @@ function side(steps: ObservationStep[], fmt: Fmt): Side {
   if (!ran.length) return { ms: null, text: "-", app: "-" };
   const failed = ran.filter((s) => s.result !== "ok").length;
   if (failed) return { ms: null, text: ran.length > 1 ? `failed (${failed} of ${ran.length})` : "failed", app: "-" };
+  const hidden = ran.filter(inBackground).length;
+  if (hidden) {
+    const text = ran.length === 1 ? stepTime(ran[0], fmt) : `${fmt(median(ran.map(leastMs)))} (${BACKGROUND}, ${hidden} of ${ran.length})`;
+    return { ms: null, text, app: "-", background_ms: Math.max(...ran.map(leastMs)) };
+  }
   const ranges = ran.map(stepRange);
   if (ranges.some((r) => r)) {
     // One sample without an exact time makes the whole set a range: leaving it out would favour the others.
@@ -87,7 +94,9 @@ export function baselineCells(r: BaselineRow, fmt: Fmt = (ms) => `${ms} ms`): st
 
 /** Rows worth a line on the one-page summary: measured, and long, changed or without an exact time. */
 export function notableRows(g: BaselineGroup): BaselineRow[] {
-  return g.rows.filter((r) => r.kind === "measured" && r.load.text !== "-" && (r.diff_ms === null || Math.abs(r.diff_ms) >= MIN_CHANGE_MS || Math.max(r.base.ms!, r.load.ms!) >= 300));
+  const slow = (s: Side) => (s.background_ms ?? s.ms ?? 0) >= 300;
+  const hidden = (r: BaselineRow) => r.base.background_ms !== undefined || r.load.background_ms !== undefined;
+  return g.rows.filter((r) => r.kind === "measured" && r.load.text !== "-" && (hidden(r) ? slow(r.base) || slow(r.load) : r.diff_ms === null || Math.abs(r.diff_ms) >= MIN_CHANGE_MS || Math.max(r.base.ms!, r.load.ms!) >= 300));
 }
 
 const samples = (n: number) => (n === 1 ? "single sample" : `median of ${n} journeys`);
@@ -108,6 +117,8 @@ export function baselineNotes(d: ReportData): string[] {
       "The baseline always runs first, so a cold cache can make it look slower. The table shows what was slower or faster during load, not why.",
       `A ratio is shown only when both times are exact and differ by at least ${MIN_CHANGE_MS} ms.`,
     );
+  if (groups.some((g) => g.rows.some((r) => r.base.background_ms !== undefined || r.load.background_ms !== undefined)))
+    out.push("Some times were taken while the tab was in the background. Chrome slows such a page, so they are not reliable and get no difference and no ratio.");
   const failed = (list: Pick<Observation, "steps">[]) => new Set(list.flatMap((o) => (o.steps ?? []).filter((s) => s.result !== "ok" && s.result !== "not_run").map((s) => s.id)));
   const before = failed(b.list);
   for (const id of failed(d.observations.list)) if (before.has(id)) out.push(`Step ${human(id)} failed in this run. It failed without load too.`);

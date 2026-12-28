@@ -1,7 +1,7 @@
 import { readObservations } from "../chrome/observation.js";
 import { readBaseline } from "../baseline.js";
 import type { StepSplit } from "../chrome/split.js";
-import { leastMs, measuredTime, timeText, type StepTime } from "../chrome/duration.js";
+import { BACKGROUND, inBackground, leastMs, measuredTime, timeText, type MeasuredTime, type StepTime } from "../chrome/duration.js";
 import { existsSync, readFileSync } from "node:fs";
 import { paths, readJson, writeJson } from "../util/paths.js";
 import { phaseAt, type Timeline } from "../phases.js";
@@ -27,7 +27,7 @@ export interface ObservationStep extends StepSplit, StepTime {
   end_phase?: string | null;
 }
 
-export interface Observation {
+export interface Observation extends Partial<MeasuredTime> {
   obs_id: string;
   phase_requested: string;
   status: "complete" | "incomplete";
@@ -39,10 +39,6 @@ export interface Observation {
   error?: string | null;
   screenshot?: string | null;
   tool_calls?: number;
-  /** At least this long; exact when measured_max_ms is absent. */
-  measured_ms?: number;
-  /** Set when a page-open step is only known as a range; null when even the upper end is not known. */
-  measured_max_ms?: number | null;
   phases_spanned?: string[];
   /** "app" when the page did not show the expected result; "tooling" when the browser tooling failed. */
   failure_cause?: "app" | "tooling" | null;
@@ -261,7 +257,7 @@ export function browserSlowSteps(d: ReportData): string[] {
   return d.observations.list.flatMap((o) =>
     (o.steps ?? [])
       .filter((s) => s.result === "ok" && s.max_wait_ms && leastMs(s) > s.max_wait_ms)
-      .map((s) => `browser step ${s.id} in ${o.obs_id} took ${Math.round(leastMs(s) / 100) / 10}s, over its ${s.max_wait_ms! / 1000}s max wait (full page load; the content may have been visible earlier)`),
+      .map((s) => `browser step ${s.id} in ${o.obs_id} took ${Math.round(leastMs(s) / 100) / 10}s, over its ${s.max_wait_ms! / 1000}s max wait (full page load; the content may have been visible earlier)${inBackground(s) ? `; ${BACKGROUND}` : ""}`),
   );
 }
 
@@ -379,7 +375,7 @@ export function proposeVerdict(d: ReportData): { verdict: Verdict; reasons: stri
     const over = d.observations.list.filter((o) => o.status === "complete" && (o.measured_ms ?? 0) / 1000 > d.observations.browser_limit_s!).sort((a, b) => b.measured_ms! - a.measured_ms!);
     const worst = over.find((o) => !ranOutsideLoad(o)) ?? over[0];
     const s = worst ? Math.round(worst.measured_ms! / 10) / 100 : d.observations.worst_measured_s;
-    reasons.push(`browser measured journey ${s}s > limit ${d.observations.browser_limit_s}s${worst ? where(worst) : ""}`);
+    reasons.push(`browser measured journey ${s}s > limit ${d.observations.browser_limit_s}s${worst ? where(worst) : ""}${worst?.measured_in_background ? ` (${BACKGROUND})` : ""}`);
   }
   if (d.observations.planned_phases.length && usable.length === 0) reasons.push("no usable browser observation was recorded");
 
