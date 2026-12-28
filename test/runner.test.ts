@@ -18,7 +18,9 @@ import { proposeVerdict, TOOLING, finalVerdict, type ReportData } from "../src/r
 import { compareRuns } from "../src/report/compare.js";
 import { loadReached } from "../src/run/runner.js";
 import { silenceMs } from "../src/run/watch.js";
-import { thresholdRow } from "../src/report/summary.js";
+import { thresholdRow, renderSummaryHtml } from "../src/report/summary.js";
+import { renderTechnicalHtml } from "../src/report/technical.js";
+import { observationSentence } from "../src/report/render.js";
 import { parseLogLine, stopK6, freePort } from "../src/run/k6.js";
 import { buildChromePlan } from "../src/chrome/plan.js";
 import { lintChromeSteps, lintK6Script, lintK6Warnings, type Bundle } from "../src/validate.js";
@@ -816,6 +818,78 @@ describe("runs that end early", () => {
     const d = { state: "stopped", k6_exit_code: 103, thresholds: [], load: { phases: [{ name: "step_1", interrupted: true }], not_run: ["step_2"] } } as any;
     expect(proposeVerdict(d)).toMatchObject({ verdict: "INCONCLUSIVE" });
     expect(proposeVerdict(d).reasons.join("; ")).toContain("cut off during step_1 (not evaluated); never started: step_2");
+  });
+});
+
+describe("Chrome outside the load, and runs cut short, in the verdict and reports", () => {
+  const phase = (o = {}) => ({ name: "steady", start_s: 0, end_s: 300, target_from: 10, target_to: 10, unit: "journeys_per_minute", started: 50, expected: 50, dropped: 0, reached: true, achieved_percent: 100, dropped_percent: 0, avg_ms: 100, p95_ms: 200, p99_ms: 300, measured_total: 100, business_total: 50, business_failed: 0, http_total: 100, http_failed: 0, ...o });
+  const obs = (spanned: string[], o = {}) => ({ obs_id: "steady-1", status: "complete", phase_requested: "steady", phases_spanned: spanned, steps: [], measured_ms: 2000, success_condition_met: true, ...o });
+  const data = (list: any[], o = {}): ReportData => {
+    const d = {
+      run_id: "none", journey: "shop", test_type: "load", unit: "journeys_per_minute", load_model: "m", per_journey: [], observed_journey: "shop", environment: "env", base_url: "http://x",
+      k6_exit_code: 0, state: "finished", t0: null, duration_s: 300, profile: {},
+      load: { reached_all: true, phases: [phase()], not_run: [], journeys_started: 50, journeys_expected: 50, dropped_total: 0 },
+      thresholds: [{ metric: "business_success", rule: "rate>=0.99", ok: true, actual: "100%" }],
+      overall: { p95_ms: 200, p99_ms: 300, avg_ms: 100, business_success_rate: 1, http_error_rate: 0, iterations: 50 },
+      observations: { planned_phases: ["steady"], total: list.length, complete: list.filter((x) => x.status === "complete").length, incomplete: list.filter((x) => x.status !== "complete").length, skipped: [], browser_limit_s: null, worst_measured_s: 2, list },
+      failed_samples: [], k6_errors: [], timeseries: [], ...o,
+    } as any;
+    d.verdict_proposal = proposeVerdict(d);
+    return d;
+  };
+  const cut = (o = {}) => data([obs(["after_test"])], { state: "stopped", k6_exit_code: 103, load: { ...data([]).load, reached_all: false, phases: [phase({ interrupted: true })] }, ...o });
+
+  it("a finished run whose only observation ran after the load is INCONCLUSIVE, not PASS", () => {
+    const v = data([obs(["after_test"])]).verdict_proposal;
+    expect(v.verdict).toBe("INCONCLUSIVE");
+    expect(v.reasons.join("; ")).toContain("Chrome did not run during the load");
+  });
+  it("an observation partly inside the load still counts, with the note", () => {
+    const v = data([obs(["steady", "after_test"])]).verdict_proposal;
+    expect(v.verdict).toBe("PASS");
+    expect(v.reasons.join("; ")).toContain("ran in steady and after_test");
+  });
+  it("one observation inside the load is enough, and a failure outside it is still a FAIL", () => {
+    expect(data([obs(["steady"]), obs(["after_test"])]).verdict_proposal.verdict).toBe("PASS");
+    expect(data([obs(["after_test"], { status: "incomplete", failure_cause: "app", success_condition_met: false })]).verdict_proposal.verdict).toBe("FAIL");
+  });
+  it("reports say Chrome ran with the load only when it did", () => {
+    const claims = /in parallel|alongside|while the simulated traffic ran/i;
+    const texts = (d: ReportData) => [renderSummaryHtml(d), renderTechnicalHtml(d), observationSentence(d)];
+    for (const t of texts(data([obs(["steady"])]))) expect(t).toMatch(claims);
+    for (const d of [data([obs(["after_test"])]), data([])]) for (const t of texts(d)) expect(t).not.toMatch(claims);
+  });
+  it("an interrupted phase is 'Not fully tested'; a phase that missed its load is still 'Not reached'", () => {
+    expect(renderSummaryHtml(cut())).toContain("Not fully tested");
+    expect(renderSummaryHtml(cut())).not.toContain("Not reached");
+    const slow = data([obs(["steady"])], { load: { ...data([]).load, reached_all: false, phases: [phase({ reached: false, achieved_percent: 60 })] } });
+    expect(renderSummaryHtml(slow)).toContain("Not reached");
+  });
+  it("a stopped run says it was stopped early; a missing summary is named only when it is missing", () => {
+    const withSummary = cut().verdict_proposal.reasons.join("; ");
+    expect(withSummary).toContain("stopped early");
+    expect(withSummary).not.toContain("no trustworthy summary");
+    const without = cut({ thresholds: [] }).verdict_proposal.reasons.join("; ");
+    expect(without).toContain("stopped early");
+    expect(without).toContain("no trustworthy summary");
+  });
+  it("a journey that starts just after the planned end counts in the last phase of a finished run only", () => {
+    const p = parse(tpl("load"));
+    const tl = buildTimeline(p);
+    const s = new Stats(tl, p.load_tolerance);
+    for (const t of [tl.total_s - 1, tl.total_s + 0.029]) s.add({ metric: "journey_started", t, value: 1, tags: {} });
+    expect(s.phaseStats("steady", undefined, true).started).toBe(2);
+    expect(s.phaseStats("steady").started).toBe(1);
+    expect(s.phaseStats("steady", tl.total_s - 0.5).started).toBe(1);
+    expect(s.phaseStats("warmup", undefined, true).started).toBe(0);
+  });
+  it("the same holds per journey of a mix", () => {
+    const p = parse(mixedTpl());
+    const tl = buildTimeline(p);
+    const s = new Stats(tl, p.load_tolerance);
+    s.add({ metric: "journey_started", t: tl.total_s + 0.029, value: 1, tags: { pj: "browse" } });
+    expect(s.journeyStats().find((j) => j.journey === "browse")!.started).toBe(1);
+    expect(s.journeyStats(tl.total_s + 1).find((j) => j.journey === "browse")!.started).toBe(0);
   });
 });
 

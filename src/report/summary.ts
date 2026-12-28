@@ -4,7 +4,7 @@ import { formatDuration } from "../util/duration.js";
 import { loadYamlLoose } from "../validate.js";
 import { BUCKET_S } from "../run/stats.js";
 import { isEvaluated } from "../run/runner.js";
-import { finalVerdict, cutOffNote, verdictWhy, phaseLimitFailures, isBelowSuccessLimit, type ReportData } from "./summarize.js";
+import { finalVerdict, cutOffNote, ranOutsideLoad, verdictWhy, phaseLimitFailures, isBelowSuccessLimit, type ReportData } from "./summarize.js";
 
 /**
  * Plain-language one-page summary for people who do not read k6 output:
@@ -99,7 +99,10 @@ export function renderSummaryHtml(d: ReportData): string {
 
   const testName = `${TEST_NAME[d.test_type] ?? human(d.test_type)} test`;
   const what = `<p>${rec?.user_story ? `We checked how the system behaves when this happens: <i>${esc(rec.user_story)}</i> ` : ""}Test type: <b>${esc(testName)}</b>. Load: <b>${esc(d.load_model)}</b>. Total planned time about <b>${esc(formatDuration(d.duration_s))}</b>.</p>` +
-    (d.observed_journey ? `<p>In parallel, <b>one real user session in Chrome</b> went through the same journey, to see how the screen feels from a user's point of view.</p>` : "");
+    (!d.observed_journey ? ""
+      : o.list.some((x) => !ranOutsideLoad(x)) ? `<p>In parallel, <b>one real user session in Chrome</b> went through the same journey, to see how the screen feels from a user's point of view.</p>`
+      : o.list.length ? `<p><b>One real user session in Chrome</b> went through the same journey, but not during the load, so it does not show how the screen feels under load.</p>`
+      : `<p>No real user session in Chrome was recorded in this run.</p>`);
 
   const rows: string[] = d.thresholds.map((t) => {
     const [label, goal] = thresholdRow(t);
@@ -107,7 +110,7 @@ export function renderSummaryHtml(d: ReportData): string {
   });
   for (const f of phaseLimitFailures(d)) rows.push(`<tr><td>Limits during ${esc(human(f.phase))}</td><td>Same limits as above</td><td>${esc(f.problems.join("; "))}</td><td class="no">✘ Fail</td></tr>`);
   const minPct = d.profile?.load_tolerance?.min_achieved_percent;
-  rows.push(`<tr><td>Planned load actually delivered</td><td>${minPct ? `At least ${minPct}%` : "-"}</td><td>${reachPct === null ? "-" : reachPct + "%"}</td><td class="${reached ? "ok" : "no"}">${reached ? "✔ Pass" : judged.length && judged.every((p) => p.reached) ? "✘ Not fully tested" : "✘ Not reached"}</td></tr>`);
+  rows.push(`<tr><td>Planned load actually delivered</td><td>${minPct ? `At least ${minPct}%` : "-"}</td><td>${reachPct === null ? "-" : reachPct + "%"}</td><td class="${reached ? "ok" : "no"}">${reached ? "✔ Pass" : cutOffNote(d) && judged.every((p) => p.reached) ? "✘ Not fully tested" : "✘ Not reached"}</td></tr>`);
   if (o.browser_limit_s !== null) rows.push(`<tr><td>Real-user journey time</td><td>Under ${o.browser_limit_s} s</td><td>${o.worst_measured_s ?? "-"} s</td><td class="${o.worst_measured_s !== null && o.worst_measured_s > o.browser_limit_s ? "no" : "ok"}">${o.worst_measured_s !== null && o.worst_measured_s > o.browser_limit_s ? "✘ Fail" : "✔ Pass"}</td></tr>`);
 
   const ts = d.timeseries;

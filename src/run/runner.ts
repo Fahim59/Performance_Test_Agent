@@ -209,7 +209,7 @@ export async function runTest(b: Bundle, runId: string): Promise<number> {
       const last = ph === b.timeline.phases[b.timeline.phases.length - 1];
       if (!ended.has(ph.name) && (final || (elapsed >= ph.end_s + LAG_S && !last))) {
         ended.add(ph.name);
-        const s = stats.phaseStats(ph.name, interrupted ? elapsed : undefined);
+        const s = stats.phaseStats(ph.name, interrupted ? elapsed : undefined, final && endedAt() === null);
         done.push(s);
         emit("phase_end", { ...s });
       }

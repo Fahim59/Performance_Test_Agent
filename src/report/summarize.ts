@@ -235,6 +235,11 @@ export function browserSlowSteps(d: ReportData): string[] {
   );
 }
 
+/** The whole browser journey ran before or after the load, so it shows nothing about the system under load. */
+export function ranOutsideLoad(o: Pick<Observation, "phases_spanned">): boolean {
+  return !!o.phases_spanned?.length && o.phases_spanned.every((p) => p === "after_test");
+}
+
 /** Where a stopped or failed run was cut off; null when every planned phase ran to its end. */
 export function cutOffNote(d: ReportData): string | null {
   const cut = d.load.phases.find((p) => p.interrupted);
@@ -306,7 +311,8 @@ function stressCapacity(d: ReportData, broken: Set<string>): string | null {
 export function proposeVerdict(d: ReportData): { verdict: Verdict; reasons: string[] } {
   const reasons: string[] = [];
   if (d.state !== "finished" || !d.thresholds.length) {
-    reasons.push(`k6 run did not finish normally (state=${d.state}, exit=${d.k6_exit_code}); no trustworthy summary`);
+    const how = d.state === "stopped" ? `the run was stopped early (k6 exit=${d.k6_exit_code})` : `k6 run did not finish normally (state=${d.state}, exit=${d.k6_exit_code})`;
+    reasons.push(d.thresholds.length ? how : `${how}; no trustworthy summary`);
     if (d.k6_exit_code === 108) reasons.push(`the journey script stopped the run: ${d.k6_errors[0] ?? "no reason logged"}`);
     const cut = cutOffNote(d);
     if (cut) reasons.push(cut);
@@ -339,6 +345,11 @@ export function proposeVerdict(d: ReportData): { verdict: Verdict; reasons: stri
     return { verdict: "INCONCLUSIVE", reasons };
   }
   if (limitBroken || incomplete.length || slow) return { verdict: "FAIL", reasons };
+  // Such a journey can still show a failure (above), but it is no evidence for a PASS under load.
+  if (usable.length && usable.every(ranOutsideLoad)) {
+    reasons.push("Chrome did not run during the load");
+    return { verdict: "INCONCLUSIVE", reasons };
+  }
   if (d.observations.planned_phases.length && usable.length === 0) return { verdict: "INCONCLUSIVE", reasons };
   const notes = browserPhaseNotes(d);
   reasons.push(`load reached in every phase, all thresholds passed, all browser observations complete${notes.length ? ", but not all inside their phase" : ""}`, ...notes);

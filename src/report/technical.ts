@@ -3,7 +3,7 @@ import { marked } from "marked";
 import { paths, readJson } from "../util/paths.js";
 import { formatDuration } from "../util/duration.js";
 import { BUCKET_S } from "../run/stats.js";
-import { finalVerdict, cutOffNote, verdictWhy, isBelowSuccessLimit, type ReportData } from "./summarize.js";
+import { finalVerdict, cutOffNote, ranOutsideLoad, verdictWhy, isBelowSuccessLimit, type ReportData } from "./summarize.js";
 import { esc, human, pct, thresholdRow } from "./summary.js";
 import { observationSentence } from "./render.js";
 
@@ -135,7 +135,7 @@ export function renderTechnicalHtml(d: ReportData): string {
 <h2 id="s1">1. Was the target load achieved?</h2>${plain(`We first confirm the test really sent the planned traffic. If it had not, the speed results would not describe the system at the requested load. ${s1}`)}${loadTable}${perJourney}${loadChart}
 <h2 id="s2">2. Thresholds (set by the human in the profile)</h2>${plain(`These are the pass/fail limits agreed before the test. ${nFail ? `<b>${nFail}</b> of ${d.thresholds.length} were not met.` : `All ${d.thresholds.length} were met.`}`)}${thr}${latChart}${firstEmpty}
 <h2 id="s3">3. API results (k6, measured actions only)</h2>${plain(`These numbers come from the simulated customers. “p95” means 95 out of 100 requests were faster than this value.`)}${overall}<h3>Business-check failures (sample)</h3>${failed}<h3>k6 errors</h3>${k6err}
-<h2 id="s4">4. Real-user observations (Claude in Chrome)</h2>${plain(`While the simulated traffic ran, a real browser session went through the journey step by step, to show what a user would experience.`)}<p>${observationSentence(d).replace(/\*\*(.+?)\*\*/g, "<b>$1</b>")}</p>${obsTable}${obsSteps}${o.list.length ? `<p class="note">“measured” steps count toward the measured time. “setup” steps are not timed.</p>` : ""}<h3>Skipped observations</h3>${skipped}
+<h2 id="s4">4. Real-user observations (Claude in Chrome)</h2>${plain(o.list.some((x) => !ranOutsideLoad(x)) ? `While the simulated traffic ran, a real browser session went through the journey step by step, to show what a user would experience.` : o.list.length ? `A real browser session went through the journey step by step, but not during the simulated traffic. It does not show what a user experiences under load.` : `No real browser session was recorded in this run.`)}<p>${observationSentence(d).replace(/\*\*(.+?)\*\*/g, "<b>$1</b>")}</p>${obsTable}${obsSteps}${o.list.length ? `<p class="note">“measured” steps count toward the measured time. “setup” steps are not timed.</p>` : ""}<h3>Skipped observations</h3>${skipped}
 <h2 id="s5">5. Verdict reasoning and evidence</h2><p><b>Mechanical rules (runner):</b> ${d.verdict_proposal.reasons.length ? esc(d.verdict_proposal.reasons.join("; ")) : "none"}.</p>${analysis}
 <h2 id="s6">6. Human decision</h2><p>The tool does not make release decisions. Fill in after review.</p>${tbl(["Decision", "Owner", "Notes"], [["Release: go / no-go", "", ""], ["Accepted risks", "", ""], ["Rerun needed? (what changes)", "", ""]])}
 <h2 id="s7">Appendix: profile used</h2><pre><code>${esc(JSON.stringify(d.profile, null, 2))}</code></pre>

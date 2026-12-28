@@ -1,7 +1,7 @@
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { paths, ensureDir } from "../util/paths.js";
 import { formatDuration } from "../util/duration.js";
-import type { ReportData } from "./summarize.js";
+import { ranOutsideLoad, type ReportData } from "./summarize.js";
 import { renderSummaryHtml } from "./summary.js";
 import { renderTechnicalHtml } from "./technical.js";
 
@@ -15,7 +15,11 @@ const pct = (v: number | null) => (v === null ? "-" : `${Math.round(v * 10000) /
 export function observationSentence(d: ReportData): string {
   const o = d.observations;
   const skipped = o.skipped.length ? `, ${o.skipped.length} skipped because the target load was not reached` : "";
-  return `Based on **${o.total} browser observation${o.total === 1 ? "" : "s"}** (${o.complete} complete, ${o.incomplete} incomplete${skipped}) of one real user in Chrome, alongside ${d.load.journeys_started} k6 journeys.`;
+  const outside = o.list.filter(ranOutsideLoad).length;
+  const load = o.list.length > outside
+    ? `, alongside ${d.load.journeys_started} k6 journeys${outside ? ` (${outside} browser observation${outside === 1 ? "" : "s"} outside the load)` : ""}`
+    : `${outside ? ", not during the load" : ""}. k6 ran ${d.load.journeys_started} journeys`;
+  return `Based on **${o.total} browser observation${o.total === 1 ? "" : "s"}** (${o.complete} complete, ${o.incomplete} incomplete${skipped}) of one real user in Chrome${load}.`;
 }
 
 export function renderMarkdown(d: ReportData): string {
