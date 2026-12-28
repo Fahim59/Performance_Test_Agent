@@ -1,4 +1,5 @@
 #!/usr/bin/env -S npx tsx
+import { stepTime } from "./chrome/duration.js";
 import { existsSync, copyFileSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 import { loadBundle, loadJourneyRecord, loadChromeSteps, lintK6Script, lintK6Warnings, lintChromeSteps, estimatedPeakRate } from "./validate.js";
@@ -243,7 +244,7 @@ async function main() {
       const failed = steps.filter((s) => s.result !== "ok" && s.result !== "not_run");
       for (const s of steps)
         console.log(
-          `${String(s.result).padEnd(8)} ${String(s.id).padEnd(24)} ${s.result === "ok" ? `${s.duration_ms}ms` : `${s.error ?? ""}${s.evidence ? ` | page: ${String(s.evidence).slice(0, 120)}` : ""}`}`,
+          `${String(s.result).padEnd(8)} ${String(s.id).padEnd(24)} ${s.result === "ok" ? stepTime(s, (ms) => `${ms}ms`) : `${s.error ?? ""}${s.evidence ? ` | page: ${String(s.evidence).slice(0, 120)}` : ""}`}`,
         );
       if (o.error && !steps.some((s) => s.result !== "not_run")) console.log(`observation error: ${o.error}`);
       console.log(

@@ -18,12 +18,13 @@ import { proposeVerdict, TOOLING, finalVerdict, type ReportData } from "../src/r
 import { compareRuns } from "../src/report/compare.js";
 import { loadReached } from "../src/run/runner.js";
 import { silenceMs } from "../src/run/watch.js";
-import { thresholdRow, renderSummaryHtml, splitCells, hasSplit } from "../src/report/summary.js";
+import { thresholdRow, renderSummaryHtml, splitCells, callCells, hasSplit } from "../src/report/summary.js";
 import { renderTechnicalHtml } from "../src/report/technical.js";
 import { observationSentence } from "../src/report/render.js";
 import { parseLogLine, stopK6, freePort } from "../src/run/k6.js";
 import { buildChromePlan } from "../src/chrome/plan.js";
-import { appHosts } from "../src/chrome/split.js";
+import { appHosts, installJs } from "../src/chrome/split.js";
+import { measuredTime, stepRange, stepTime } from "../src/chrome/duration.js";
 import { lintChromeSteps, lintK6Script, lintK6Warnings, type Bundle } from "../src/validate.js";
 import { assembleObservation, keepScreenshot } from "../src/chrome/observation.js";
 import { ChromeSteps } from "../src/schema/journey.js";
@@ -778,6 +779,55 @@ describe("API and browser time per step", () => {
     const steps = await run(Object.fromEntries(Array.from({ length: 5 }, (_, i) => [id(i), (call: any, show: any) => void call(`${APP}/${"segment/".repeat(20)}`, 20).then(() => show(`${id(i)}-done`))])));
     expect(steps.every((s: any) => s.app_calls === 1 && s.slowest_call.ms >= 0)).toBe(true); // runChunks checks the length
   });
+  it("slowest call: the one that ran longest inside the step, not a longer one that only touched it; carried over is marked", async () => {
+    const [a, b] = await run({
+      a: (call, show) => { void call(`${APP}/save`, 250).then(() => { void call(`${APP}/list`, 600); setTimeout(() => show("a-done"), 20); }); },
+      b: (call, show) => void call(`${APP}/quick`, 40).then(() => show("b-done")),
+    });
+    expect(a.slowest_call).toMatchObject({ path: "/save", carried: false });
+    expect(a.carried_calls).toBe(0);
+    expect(b).toMatchObject({ app_calls: 2, carried_calls: 1, slowest_call: { path: "/list", carried: true } });
+    expect(b.slowest_call.in_step_ms).toBeLessThan(b.slowest_call.ms);
+    expect(callCells(b)[0]).toBe("2 + 0, 1 carried over");
+    expect(callCells(b)[1]).toMatch(/^GET \/list \d+ ms in this step, \d+ ms in all \(app, carried over\)$/);
+  });
+  it("shows the HTTP method, and says so when it is not known", async () => {
+    const g = globalThis as any;
+    const [s] = await run({ a: (_, show) => { g.__raw = new Promise((r) => setTimeout(() => r({ bodyUsed: false }), 150)); void g.fetch({ url: `${APP}/orders`, method: "post" }, "raw").then(() => show("a-done")); } });
+    expect(s.slowest_call).toMatchObject({ path: "/orders", method: "POST" });
+    expect(callCells({ ...s, slowest_call: { ...s.slowest_call, method: "" } })[1]).toContain("(method not known) /orders");
+    // A record from before the method was noted.
+    const old = assembleObservation({ obs_id: "o", outputs: [JSON.stringify({ id: "x", result: "ok", duration_ms: 900 }), '{"splits":[["x",800,0,100,2,0,"/orders",773,1]]}'] }, undefined).steps[0];
+    expect(callCells(old)).toEqual(["2 + 0", "/orders 773 ms (app)"]);
+  });
+  it("names no cause for a step under 100 ms", () => {
+    const s: any = { duration_ms: 99, app_api_ms: 99, third_party_ms: 0, other_ms: 0, app_calls: 7, third_party_calls: 0, carried_calls: 7, slowest_call: { path: "/x", ms: 1257, party: "app", method: "GET", in_step_ms: 99, carried: true } };
+    expect(splitCells(s)).toEqual(["-", "-", "too short"]);
+    expect(callCells(s)).toEqual(["7 + 0, 7 carried over", "-"]);
+    expect(splitCells({ ...s, duration_ms: 100 })[0]).toBe("99 ms");
+  });
+  it("a failed fetch the app ignores still raises unhandledrejection; one it handles does not", async () => {
+    const g = globalThis as any, oldFetch = g.fetch, old = process.listeners("unhandledRejection"), seen: [unknown, unknown][] = [];
+    process.removeAllListeners("unhandledRejection");
+    process.on("unhandledRejection", (reason, p) => void seen.push([reason, p]));
+    const boom = new TypeError("Failed to fetch"), answer = { bodyUsed: false };
+    delete g.__perfSplit;
+    try {
+      g.location = { href: "https://x.test/" };
+      g.fetch = (u: string) => (u.endsWith("ok") ? Promise.resolve(answer) : Promise.reject(boom));
+      new Function(installJs(["x.test"]))();
+      expect(await g.fetch("/ok")).toBe(answer);
+      expect(await g.fetch("/handled").catch((e: unknown) => e)).toBe(boom);
+      const ignored = g.fetch("/ignored");
+      await new Promise((r) => setTimeout(r, 20));
+      expect(seen).toEqual([[boom, ignored]]);
+    } finally {
+      process.removeAllListeners("unhandledRejection");
+      for (const l of old) process.on("unhandledRejection", l);
+      g.fetch = oldFetch;
+      delete g.__perfSplit;
+    }
+  });
   it("app hosts are base_url and the URLs in variables", () =>
     expect(appHosts({ base_url: "https://web.test/", variables: { API_BASE_URL: "https://api.test:8443/x", REGION: "us" } })).toEqual(["web.test", "api.test:8443"]));
   it("old observation files load, and reports leave the split out", () => {
@@ -790,6 +840,43 @@ describe("API and browser time per step", () => {
     expect(splitCells(old.steps[0])).toEqual(["-", "-", "-"]);
     expect(splitCells({ ...step, app_api_ms: 700, third_party_ms: 0, other_ms: 200 } as any)).toEqual(["700 ms", "0 ms", "200 ms"]);
     expect(splitCells({ ...step, split_unknown: "a call never finished" } as any)[2]).toBe("unknown (a call never finished)");
+  });
+});
+
+describe("time of steps that open a page", () => {
+  /** One page-open step: the page loaded 400 ms after it opened, the script came in after 1000 ms, the result is visible `afterMs` later. */
+  async function open(afterMs: number) {
+    const g = globalThis as any, real = performance, now = Date.now();
+    fakePage({}, () => (Date.now() - now >= afterMs ? "Ready" : ""));
+    delete g.__perfSplit;
+    const oldFetch = g.fetch;
+    Object.defineProperty(g, "performance", { configurable: true, writable: true, value: { timeOrigin: now - 1000, now: () => Date.now() - now + 1000, getEntriesByType: (t: string) => (t === "navigation" ? [{ responseStart: 5, domContentLoadedEventEnd: 300, loadEventEnd: 400 }] : []) } });
+    try {
+      const cs = ChromeSteps.parse({ journey: "demo", start_url: "{{base_url}}/create", stop_rule: "stop", success: { text: "Ready" }, steps: [{ id: "open", kind: "measured", do: "o", action: "navigate", url: "{{base_url}}/create", expect_text: "Ready" }] });
+      return await runChunks(buildChromePlan(cs, "https://x.test", 5, 50));
+    } finally { Object.defineProperty(g, "performance", { value: real, configurable: true, writable: true }); g.fetch = oldFetch; delete g.__perfSplit; }
+  }
+  it("result already visible at the first check: a range, no single number and no split", async () => {
+    const o = await open(0), s = o.steps[0];
+    expect(o.status).toBe("complete");
+    expect(s).toMatchObject({ duration_ms: null, t_end_source: "range", split_unknown: "the step's end is only known as a range" });
+    expect(s.duration_range_ms[0]).toBe(400);
+    expect(s.duration_range_ms[1]).toBeGreaterThanOrEqual(1000);
+    expect(stepTime(s, (ms) => `${ms} ms`)).toMatch(/^400 ms to 1\d\d\d ms$/);
+  });
+  it("result appears after the first check: the exact time", async () => {
+    const s = (await open(300)).steps[0];
+    expect(s.t_end_source).toBe("poll");
+    expect(stepRange(s)).toBeNull();
+    expect(s.duration_ms).toBeGreaterThanOrEqual(1300);
+    expect(s.duration_ms).toBeLessThan(1600);
+  });
+  it("older runs that used the page load show it as a lower end only", () => {
+    const old = { kind: "measured", duration_ms: 816, t_end_source: "navigation_timing" }, click = { kind: "measured", duration_ms: 100, t_end_source: "poll" };
+    expect(stepTime(old, (ms) => `${ms} ms`)).toBe("at least 816 ms");
+    expect(measuredTime([old, click])).toEqual({ measured_ms: 916, measured_max_ms: null });
+    expect(measuredTime([click, { kind: "setup", duration_ms: 5 }])).toEqual({ measured_ms: 100 });
+    expect(measuredTime([click, { kind: "measured", duration_ms: null, duration_range_ms: [400, 1000] }])).toEqual({ measured_ms: 500, measured_max_ms: 1100 });
   });
 });
 
@@ -990,6 +1077,18 @@ describe("Chrome outside the load, and runs cut short, in the verdict and report
     const both = reasons([obs(["steady"]), obs(["after_test"], { measured_ms: 9000 })], 1, 9);
     expect(both).toContain("browser measured journey 2s > limit 1s");
     expect(both).not.toContain("outside the load");
+  });
+  it("a browser time limit inside the journey's range is not a PASS and not a FAIL", () => {
+    const verdict = (o: object, limit: number) => {
+      const d = data([obs(["steady"], o)]);
+      Object.assign(d.observations, { browser_limit_s: limit, worst_measured_s: 2 });
+      return proposeVerdict(d);
+    };
+    const range = { measured_ms: 2000, measured_max_ms: 4000 };
+    expect(verdict(range, 3)).toMatchObject({ verdict: "INCONCLUSIVE", reasons: [expect.stringContaining("2s to 4s: not known if it kept the 3s limit")] });
+    expect(verdict(range, 5).verdict).toBe("PASS");
+    expect(verdict(range, 1).verdict).toBe("FAIL");
+    expect(verdict({ measured_ms: 2000, measured_max_ms: null }, 3).verdict).toBe("PASS"); // older run, upper end not recorded
   });
   it("reports say Chrome ran with the load only when it did", () => {
     const claims = /in parallel|alongside|while the simulated traffic ran/i;

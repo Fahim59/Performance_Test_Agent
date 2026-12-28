@@ -21,6 +21,10 @@ You write the investigation part of the report for `run_id` in project `<project
       in a single phase, and for stress the last step that held; report both.
    3. Business checks: failure counts and grouped evidence.
    4. Browser observations: how many, which phases each started and ended in, measured time, result or error.
+      In a step, "app API" or "third party" time means such a call was running, not that the user waited for it. Name
+      no cause for a step under 100 ms or with an unknown split. A step or journey time given as a range
+      (`duration_range_ms`, `measured_max_ms`, or `t_end_source: navigation_timing` in older runs) is never one
+      number: do not compare it, and do not put it in a ratio.
 3. Verdict: start from `verdict_proposal`. You may downgrade (PASS to FAIL or INCONCLUSIVE) with evidence.
    Do not downgrade only because a browser observation ran outside its phase: state it as a coverage limit.
    You may NOT upgrade FAIL or INCONCLUSIVE to PASS.

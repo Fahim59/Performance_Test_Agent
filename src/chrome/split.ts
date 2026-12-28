@@ -31,25 +31,29 @@ export function installJs(hosts: string[]): string {
   return `(() => { const G = globalThis, P = performance; if (G.__perfSplit) return;
 const HOSTS = ${JSON.stringify(hosts)}, notes = [], lost = [];
 const clean = (u) => { try { const x = new URL(u && u.url || u, location.href); x.hash = ''; return /^http/.test(x.protocol) ? x.href : null; } catch (e) { return null; } };
-const note = (u) => { const n = { url: clean(u), s: P.now() }; if (n.url) notes.push(n); return n; };
+const note = (u, m) => { const n = { url: clean(u), m: String(m || 'GET').toUpperCase().slice(0, 10), s: P.now() }; if (n.url) notes.push(n); return n; };
 const mask = (p) => p.split('/').map((x) => (/^v\\d+$/i.test(x) || !/[\\d@%=;]/.test(x) && x.length <= 40 ? x : ':id')).join('/').slice(0, 60);
 const off = () => Date.now() - P.now();
 const all = P.getEntriesByType('resource');
 if (all.length >= ${DEFAULT_BUFFER}) lost.push([Math.max(...all.map((e) => e.startTime + e.duration)) + off(), Date.now()]);
 let size = 2000; const grow = () => P.setResourceTimingBufferSize && P.setResourceTimingBufferSize(size); grow();
 P.addEventListener && P.addEventListener('resourcetimingbufferfull', () => { if (size < ${MAX_BUFFER}) { size *= 2; grow(); } else lost.push([Date.now(), null]); });
-if (G.fetch) { const f = G.fetch; G.fetch = function (...a) { const n = note(a[0]), p = f.apply(this, a); p.then((r) => { n.e = P.now(); n.r = r; }, () => { n.e = P.now(); }); return p; }; }
-if (G.XMLHttpRequest) { const X = G.XMLHttpRequest.prototype, open = X.open, send = X.send, urls = new WeakMap();
-  X.open = function (...a) { urls.set(this, a[1]); return open.apply(this, a); };
-  X.send = function (...a) { const n = note(urls.get(this)); this.addEventListener('loadend', () => { n.e = P.now(); }); return send.apply(this, a); }; }
+if (G.fetch) { const f = G.fetch; G.fetch = function (...a) { const n = note(a[0], a[1] && a[1].method || a[0] && a[0].method);
+  // The app gets the promise that follows this note. Handing out the original would hide failures the app ignores:
+  // it would count as handled here, and the browser would not raise unhandledrejection.
+  return f.apply(this, a).then((r) => { n.e = P.now(); n.r = r; return r; }, (e) => { n.e = P.now(); throw e; }); }; }
+if (G.XMLHttpRequest) { const X = G.XMLHttpRequest.prototype, open = X.open, send = X.send, reqs = new WeakMap();
+  X.open = function (...a) { reqs.set(this, a); return open.apply(this, a); };
+  X.send = function (...a) { const [m, u] = reqs.get(this) || [], n = note(u, m); this.addEventListener('loadend', () => { n.e = P.now(); }); return send.apply(this, a); }; }
 const read = () => { const o = off(), listed = new Set();
   const es = P.getEntriesByType('resource').filter((e) => e.initiatorType === 'fetch' || e.initiatorType === 'xmlhttprequest');
-  const call = (url, s, e) => { const u = new URL(url); return [Math.round(s + o), Math.round(e + o), HOSTS.includes(u.host) ? 1 : 0, mask(u.pathname)]; };
-  const calls = es.map((e) => call(e.name, e.startTime, e.startTime + e.duration));
-  for (const e of es) { const n = notes.findLast((n) => !listed.has(n) && n.url === clean(e.name) && n.s <= e.startTime + 5); if (n) listed.add(n); }
+  const call = (url, s, e, m) => { const u = new URL(url); return [Math.round(s + o), Math.round(e + o), HOSTS.includes(u.host) ? 1 : 0, mask(u.pathname), m]; };
+  // Chrome's list has no method: it is known only for calls noted here, so not for calls made before this script.
+  const calls = es.map((e) => { const n = notes.findLast((n) => !listed.has(n) && n.url === clean(e.name) && n.s <= e.startTime + 5); if (n) listed.add(n);
+    return call(e.name, e.startTime, e.startTime + e.duration, n ? n.m : ''); });
   const pending = [];
   // Not listed: ended when the answer came, unless the app is still reading its body.
-  for (const n of notes) if (!listed.has(n)) { if (n.e !== undefined && !(n.r && n.r.bodyUsed)) calls.push(call(n.url, n.s, n.e)); else pending.push([Math.round(n.s + o), null]); }
+  for (const n of notes) if (!listed.has(n)) { if (n.e !== undefined && !(n.r && n.r.bodyUsed)) calls.push(call(n.url, n.s, n.e, n.m)); else pending.push([Math.round(n.s + o), null]); }
   return { calls, pending, lost }; };
 const stored = () => JSON.parse(sessionStorage.getItem('${CALLS_KEY}') || '{"calls":[],"pending":[],"lost":[]}');
 const total = () => { const a = stored(), b = read(); return { calls: [...a.calls, ...b.calls], pending: [...a.pending, ...b.pending], lost: [...a.lost, ...b.lost] }; };
@@ -60,7 +64,9 @@ G.__perfSplit = { total }; })();`;
 
 /**
  * One item per STEPS_PER_ITEM steps. Each returns {"splits":[[id, app_api_ms, third_party_ms, other_ms, app calls,
- * third-party calls, slowest path, slowest ms, slowest is app], ...]}, or [id, reason] when the split is unknown.
+ * third-party calls, then for the call that ran longest inside the step: path, whole ms, is app, method, ms inside the
+ * step, carried over; then the number of calls carried over], ...]}, or [id, reason] when the split is unknown.
+ * Carried over: the call had already started before the step.
  * The three times never overlap and add up to the step's duration: time with an app call running is app API, also
  * when a third-party call runs at the same moment; third party is the time when only third-party calls ran.
  */
@@ -76,13 +82,16 @@ while (Date.now() < D.until && D.total().pending.some((p) => p[1] === null && re
 const t = D.total();
 const union = (cs, r) => { let ms = 0, to = r.started_at_ms; for (const [s, e] of [...cs].sort((a, b) => a[0] - b[0])) { const a = Math.max(s, to), b = Math.min(e, r.ended_at_ms); if (b > a) { ms += b - a; to = b; } } return ms; };
 const splits = recs.map((r) => {
+  if (r.duration_ms === null) return [r.id, 'range'];
   if (t.pending.some(hits(r))) return [r.id, 'pending'];
   if (t.lost.some(hits(r))) return [r.id, 'buffer'];
   if (r.nav && r.result !== 'ok') return [r.id, 'page'];
   const cs = t.calls.filter(hits(r)), app = cs.filter((c) => c[2]), a = union(app, r), any = union(cs, r);
   const x = [r.id, a, any - a, r.duration_ms - any, app.length, cs.length - app.length];
   if (!cs.length) return x;
-  const m = cs.reduce((p, c) => (c[1] - c[0] > p[1] - p[0] ? c : p)); return [...x, m[3], m[1] - m[0], m[2]]; });
+  const inside = (c) => Math.min(c[1], r.ended_at_ms) - Math.max(c[0], r.started_at_ms), carried = (c) => (c[0] < r.started_at_ms - 2 ? 1 : 0);
+  const m = cs.reduce((p, c) => (inside(c) > inside(p) ? c : p));
+  return [...x, m[3], m[1] - m[0], m[2], m[4], inside(m), carried(m), cs.filter(carried).length]; });
 let out = JSON.stringify({ splits });
 for (const s of splits) if (out.length > ${MAX_ITEM_CHARS} && s[6]) { s[6] = ''; out = JSON.stringify({ splits }); }
 return out; })()`,
@@ -96,8 +105,14 @@ export interface StepSplit {
   other_ms?: number;
   app_calls?: number;
   third_party_calls?: number;
-  /** The call's whole time, also when only part of it was inside the step. Path without query string, ids masked. */
-  slowest_call?: { path: string; ms: number; party: "app" | "third party" } | null;
+  /** Calls that had already started before the step. Not in files recorded before this was noted. */
+  carried_calls?: number;
+  /**
+   * The call that ran longest inside the step. `ms` is its whole time. Path without query string, ids masked. `method`
+   * is "" for a call made before the script was in the page. The optional fields are not in older files, where this
+   * was the call with the longest whole time.
+   */
+  slowest_call?: { path: string; ms: number; party: "app" | "third party"; method?: string; in_step_ms?: number; carried?: boolean } | null;
   /** Set instead of the numbers when they cannot be known. */
   split_unknown?: string;
 }
@@ -106,6 +121,7 @@ const UNKNOWN: Record<string, string> = {
   pending: "a call never finished",
   buffer: "the browser's list of calls was full",
   page: "the page did not open as expected",
+  range: "the step's end is only known as a range",
 };
 
 /** Reads one output of splitsJs; anything else gives no entries. */
@@ -115,7 +131,7 @@ export function parseSplits(v: any): [string, StepSplit][] {
     if (!Array.isArray(s) || typeof s[0] !== "string") return [];
     if (typeof s[1] === "string") return [[s[0], { split_unknown: UNKNOWN[s[1]] ?? s[1] }]];
     if (!s.slice(1, 6).every((n) => typeof n === "number") || s.length < 6) return [];
-    const slowest_call = typeof s[7] === "number" ? { path: s[6] || "(path left out)", ms: s[7], party: s[8] ? ("app" as const) : ("third party" as const) } : null;
-    return [[s[0], { app_api_ms: s[1], third_party_ms: s[2], other_ms: s[3], app_calls: s[4], third_party_calls: s[5], slowest_call }]];
+    const slowest_call = typeof s[7] === "number" ? { path: s[6] || "(path left out)", ms: s[7], party: s[8] ? ("app" as const) : ("third party" as const), ...(typeof s[10] === "number" ? { method: String(s[9] ?? ""), in_step_ms: s[10], carried: !!s[11] } : {}) } : null;
+    return [[s[0], { app_api_ms: s[1], third_party_ms: s[2], other_ms: s[3], app_calls: s[4], third_party_calls: s[5], ...(typeof s[12] === "number" ? { carried_calls: s[12] } : {}), slowest_call }]];
   });
 }

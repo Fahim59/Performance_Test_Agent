@@ -155,12 +155,12 @@ const ok = () => { try { return ${o.cond}; } catch (e) { return false; } };
 const firstCheck = !actionError && ok();
 while (!actionError && !ok() && Date.now() - t0 < ${o.maxMs}) await new Promise((r) => setTimeout(r, 100));
 const found = !actionError && ok();
-let tEnd = Date.now(); let tEndSource = 'poll';
-${o.nav ? `// Navigation steps start polling after a short settle pause; if the result was already visible,
-// use the page's own navigation timing so the pause does not inflate the measured time.
-if (firstCheck) { const n = performance.getEntriesByType('navigation')[0]; const rel = n && (n.loadEventEnd || n.domContentLoadedEventEnd); if (rel) { tEnd = Math.round(performance.timeOrigin + rel); tEndSource = 'navigation_timing'; } }` : ""}
+const tEnd = Date.now(); let range = null;
+${o.nav ? `// This script starts some seconds after the page opened. If the result was already visible, when it appeared is not
+// known: record a range from the page load to now, never one number.
+if (firstCheck) { const n = performance.getEntriesByType('navigation')[0]; if (n) range = [Math.round(n.loadEventEnd || n.domContentLoadedEventEnd || 0), tEnd - Math.round(t0)]; }` : ""}
 const error = actionError || (found ? null : 'expected result not visible within ${Math.round(o.maxMs / 1000)}s');
-const r = { ...meta, started_at_ms: Math.round(t0), ended_at_ms: tEnd, duration_ms: tEnd - Math.round(t0), t_end_source: tEndSource,
+const r = { ...meta, started_at_ms: Math.round(t0), ended_at_ms: tEnd, ...(range ? { duration_ms: null, duration_range_ms: range, t_end_source: 'range' } : { duration_ms: tEnd - Math.round(t0), t_end_source: 'poll' }),
   result: found ? 'ok' : (actionError ? 'failed' : 'timeout'), error, path: location.pathname.slice(0, 80) };
 ${o.capture ? `if (found) { try { r.capture = String(${o.capture}); } catch (e) { r.capture = null; } }` : ""}
 ${o.success ? `r.success = found && (() => { try { return ${o.success.cond}; } catch (e) { return false; } })();${o.success.capture ? ` if (r.success) { try { r.business_result = String(${o.success.capture}); } catch (e) { r.business_result = null; } }` : ""}` : ""}
