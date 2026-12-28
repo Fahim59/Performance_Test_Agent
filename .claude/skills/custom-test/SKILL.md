@@ -24,6 +24,8 @@ Phases: one per stage, named by `name` or `stage_1`, `stage_2`, ... Default obse
 stage at the highest target.
 
 When showing the plan, point out to the human:
+- The baseline: before the load, Chrome does the journey `browser_observation.baseline_journeys` times without load (default 1).
+  Each time creates one more real record.
 - Observed stages should be long enough for settle plus one observation (the runner warns).
 - With `unit: users`, "load reached" means the planned virtual users were active; the journeys per minute
   is a result, not a target. The environment cap is checked with users x 60 / `expected_journey_seconds`.

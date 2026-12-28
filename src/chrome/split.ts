@@ -76,7 +76,8 @@ export function splitsJs(ids: string[], obsKey: string): string[] {
   return groups.map(
     (g) => `await (async () => { const D = globalThis.__perfSplit; if (!D) return JSON.stringify({ splits: [] });
 const recs = JSON.parse(sessionStorage.getItem(${JSON.stringify(obsKey)}) || '[]').filter((r) => ${JSON.stringify(g)}.includes(r.id) && r.result !== 'not_run');
-const hits = (r) => ([s, e]) => s < r.ended_at_ms && (e === null || e > r.started_at_ms);
+// The two clocks round differently by up to 1 ms: a call that starts right after a step must not count as inside it.
+const hits = (r) => ([s, e]) => s < r.ended_at_ms - 2 && (e === null || e > r.started_at_ms);
 D.until ??= Date.now() + ${LATE_CALL_WAIT_MS}; // one wait for the whole journey
 while (Date.now() < D.until && D.total().pending.some((p) => p[1] === null && recs.some((r) => hits(r)(p)))) await new Promise((r) => setTimeout(r, 100));
 const t = D.total();

@@ -4,6 +4,7 @@ import { formatDuration } from "../util/duration.js";
 import { ranOutsideLoad, type ReportData } from "./summarize.js";
 import { renderSummaryHtml, splitCells, callCells, hasSplit, hasRange, SPLIT_HEAD, SPLIT_NOTE, CALLS_NOTE, RANGE_NOTE } from "./summary.js";
 import { stepTime, timeText } from "../chrome/duration.js";
+import { BASELINE_HEAD, baselineCells, baselineGroups, baselineNotes } from "./baseline.js";
 import { renderTechnicalHtml } from "./technical.js";
 
 const table = (head: string[], rows: (string | number | null | undefined)[][]) =>
@@ -119,6 +120,10 @@ export function renderMarkdown(d: ReportData): string {
         (o.screenshot ? `\n\nFailure screenshot: \`${o.screenshot}\`` : ""),
     )
     .join("\n\n");
+  const notes = baselineNotes(d);
+  const baseline = notes.length
+    ? ["### With and without load", ...baselineGroups(d).map((g) => `**${g.phase}**\n\n` + table(BASELINE_HEAD, g.rows.map((r) => [r.id, ...baselineCells(r)]))), `_${notes.join(" ")}_`].join("\n\n")
+    : "";
   const skipped = d.observations.skipped.length
     ? d.observations.skipped.map((s) => `- ${s.phase}: ${s.reason} (achieved ${s.achieved_percent}% of target). Chrome was not opened.`).join("\n")
     : "_none_";
@@ -150,6 +155,7 @@ export function renderMarkdown(d: ReportData): string {
     k6_errors: d.k6_errors.length ? d.k6_errors.map((e) => `- \`${e}\``).join("\n") : "_none_",
     observation_table: obsTable,
     observation_steps: obsSteps,
+    baseline_section: baseline,
     skipped_list: skipped,
     verdict_reasons: d.verdict_proposal.reasons.length ? "\n\n" + d.verdict_proposal.reasons.map((r) => `- ${r}`).join("\n") : "none",
     analysis,

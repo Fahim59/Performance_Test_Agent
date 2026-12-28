@@ -1,4 +1,5 @@
 import { readObservations } from "../chrome/observation.js";
+import { readBaseline } from "../baseline.js";
 import type { StepSplit } from "../chrome/split.js";
 import { leastMs, measuredTime, timeText, type StepTime } from "../chrome/duration.js";
 import { existsSync, readFileSync } from "node:fs";
@@ -87,6 +88,14 @@ export interface ReportData {
     worst_measured_s: number | null;
     list: Observation[];
   };
+  /** The same journey without load, taken before the run. Kept apart from `observations`: the verdict never reads it. */
+  baseline?: {
+    taken_at: string | null;
+    /** Why there is nothing to compare with; `list` is empty then. */
+    problem: string | null;
+    incomplete: string | null;
+    list: Observation[];
+  } | null;
   failed_samples: { check: string; count: number; example: unknown }[];
   k6_errors: string[];
   verdict_proposal: { verdict: Verdict; reasons: string[] };
@@ -186,6 +195,7 @@ export function summarize(runId: string): ReportData {
       worst_measured_s: worst === null ? null : Math.round(worst * 100) / 100,
       list,
     },
+    baseline: baselineOf(runId, profile),
     failed_samples: [...groups.values()].sort((a, b) => b.count - a.count).slice(0, 5),
     k6_errors: events.filter((e) => e.event === "k6_error").map((e) => e.message).slice(0, 10),
     verdict_proposal: { verdict: "INCONCLUSIVE", reasons: [] },
@@ -194,6 +204,22 @@ export function summarize(runId: string): ReportData {
   data.verdict_proposal = proposeVerdict(data);
   writeJson(paths.runFile(runId, "report-data.json"), data);
   return data;
+}
+
+/** Null when the run needed no baseline: Chrome or the baseline was off, or the run is older than baselines. */
+function baselineOf(runId: string, profile: any): ReportData["baseline"] {
+  const bo = profile.browser_observation;
+  if (!bo?.enabled || !bo.baseline_journeys) return null;
+  const b = readBaseline(runId);
+  const list = b.list as unknown as Observation[];
+  const start = list.map((o) => o.started_at_ms).filter((t) => typeof t === "number");
+  const usable = !b.invalid && start.length > 0;
+  return {
+    taken_at: usable ? new Date(Math.min(...start)).toISOString() : null,
+    problem: usable ? null : (b.invalid ?? b.incomplete),
+    incomplete: b.incomplete,
+    list: usable ? list : [],
+  };
 }
 
 /**

@@ -74,6 +74,13 @@ export function loadBundle(profileFile: string): Checked<Bundle> {
     observePhases = r.phases;
     const cs = loadChromeSteps(observedJourney(profile));
     const steps = cs.ok ? cs.value.steps.length : 0;
+    const n = bo.baseline_journeys;
+    if (n)
+      warnings.push(
+        `baseline: before the load, Chrome does the whole journey ${n === 1 ? "once" : `${n} times`} without load. ${
+          cs.ok && !cs.value.steps.some((s) => s.commits) ? "No saved step is marked commits: true, so it should create no record" : "Each time creates one more real record"
+        } (baseline_journeys: 0 turns it off).`,
+      );
     for (const name of observePhases) {
       const ph = timeline.phases.find((p) => p.name === name)!;
       const dur = ph.end_s - ph.start_s;

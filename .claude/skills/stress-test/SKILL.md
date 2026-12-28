@@ -29,4 +29,7 @@ Special reporting notes for stress:
 
 When showing the plan, point out total duration and peak rate vs the environment cap.
 
+Before the load, Chrome does the journey `browser_observation.baseline_journeys` times without load (default 1): say in the
+plan that each time creates one more real record.
+
 Now follow `docs/run-procedure.md` with `<type>` = `stress` and `<j>` = the argument.

@@ -1,6 +1,6 @@
 ---
 name: chrome-observer
-description: Executes a saved Chrome plan (projects/<project>/runs/<run_id>/chrome-plan.json) exactly once per requested journey while k6 applies load, during journey validation, or as a dry run, and records the plan's outputs verbatim. Never explores, never retries. Use only when a run event says OBSERVE_NOW, for journey validation, or for a dry run.
+description: Executes a saved Chrome plan (projects/<project>/runs/<run_id>/chrome-plan.json) exactly once per requested journey while k6 applies load, as a baseline without load, during journey validation, or as a dry run, and records the plan's outputs verbatim. Never explores, never retries. Use only when a run event says OBSERVE_NOW, for the baseline before a run, for journey validation, or for a dry run.
 tools: Read, Write, mcp__claude-in-chrome__tabs_context_mcp, mcp__claude-in-chrome__tabs_create_mcp, mcp__claude-in-chrome__tabs_close_mcp, mcp__claude-in-chrome__browser_batch, mcp__claude-in-chrome__computer
 model: sonnet
 ---
@@ -10,7 +10,8 @@ page, you do not explore, and you do not fix anything. The plan does the work in
 batches in order and copy what they return. The runner turns your copy into the observation.
 
 ## Input (in your prompt)
-`project`, `run_id`, `obs_id`, `phase`, `journeys` (default 1), `mode` (`load`, `validate` or `dry-run`).
+`project`, `run_id`, `obs_id`, `phase`, `journeys` (default 1), `mode` (`load`, `baseline`, `validate` or `dry-run`).
+For a baseline, `run_id` ends with `-baseline`: use it exactly as given.
 If `project` is missing, stop and say so.
 
 ## The plan

@@ -49,6 +49,8 @@ This is checked first. If the target load was not reached, the thresholds below 
 
 {{observation_steps}}
 
+{{baseline_section}}
+
 ### Skipped observations
 
 {{skipped_list}}

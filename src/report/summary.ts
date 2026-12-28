@@ -5,6 +5,7 @@ import { loadYamlLoose } from "../validate.js";
 import { BUCKET_S } from "../run/stats.js";
 import { isEvaluated } from "../run/runner.js";
 import { leastMs, stepRange, stepTime, timeText } from "../chrome/duration.js";
+import { BASELINE_HEAD, baselineCells, baselineGroups, baselineNotes, notableRows } from "./baseline.js";
 import { finalVerdict, browserLimitUnsure, cutOffNote, ranOutsideLoad, verdictWhy, phaseLimitFailures, isBelowSuccessLimit, type ObservationStep, type ReportData } from "./summarize.js";
 
 /**
@@ -68,7 +69,7 @@ export function thresholdRow(t: ReportData["thresholds"][number]): [string, stri
 
 export const SPLIT_HEAD = ["App API", "Third party", "Browser and other"];
 /** Below this a step is too short to say what took its time. */
-const MIN_SPLIT_MS = 100;
+export const MIN_SPLIT_MS = 100;
 export const SPLIT_NOTE = `App API and third party mean that such a call was running during that time, not that the user waited for it. When both ran at the same moment, the time counts as app API only. Browser and other is the rest of the step: page loading, scripts, drawing and waiting. Steps under ${MIN_SPLIT_MS} ms are too short to name a cause.`;
 export const CALLS_NOTE = "The slowest call is the one that ran longest inside the step. Carried over: the call had already started in an earlier step. Method not known: the call was made before the measuring script was in the page.";
 export const RANGE_NOTE = "A range (or \"at least\") means the result was already visible at the first check after the page opened, so its exact time is not known: it lies between the page load and that check. Do not compare a range with another time.";
@@ -170,6 +171,18 @@ export function renderSummaryHtml(d: ReportData): string {
       (ob.status !== "complete" ? `<p class="no">${esc(ob.failure_cause === "tooling" ? "The browser tool failed (not the system): " : "The system did not show the expected result: ")}${esc(ob.error ?? "")}</p>` : "") +
       (stepRows ? `<table><thead><tr><th>Slowest steps</th><th>Time</th>${split ? SPLIT_HEAD.map((h) => `<th>${h}</th>`).join("") : ""}</tr></thead><tbody>${stepRows}</tbody></table>${split ? `<p class="note">${SPLIT_NOTE}</p>` : ""}${hasRange(big) ? `<p class="note">${RANGE_NOTE}</p>` : ""}` : "") +
       (exact.length ? `<p class="note">${esc(human(exact[0].id))} was the slowest step${exact.length < big.length ? " with an exact time" : ""} (${secs(exact[0].duration_ms)})${exact[1] ? `, then ${esc(human(exact[1].id))} (${secs(exact[1].duration_ms)})` : ""}. They are the first places to look if we want to speed things up.</p>` : "");
+  }
+
+  const notes = baselineNotes(d);
+  if (notes.length) {
+    const tables = baselineGroups(d, secs).map((g) => {
+      const shown = notableRows(g);
+      const rest = g.rows.filter((r) => r.kind === "measured" && r.load.text !== "-").length - shown.length;
+      const missing = g.rows.filter((r) => r.kind === "measured" && r.load.text === "-").length;
+      const more = [rest ? `${rest} other step${rest === 1 ? "" : "s"} took under 0.3 s and changed by less than 0.1 s` : "", missing ? `${missing} step${missing === 1 ? "" : "s"} did not run during the load` : ""].filter(Boolean).join("; ");
+      return `<p><b>${esc(human(g.phase))}</b></p>` + (shown.length ? `<table><thead><tr>${BASELINE_HEAD.map((h) => `<th>${h}</th>`).join("")}</tr></thead><tbody>${shown.map((r) => `<tr><td>${esc(human(r.id))}</td>${baselineCells(r, secs).map((c) => `<td>${esc(c)}</td>`).join("")}</tr>`).join("")}</tbody></table>` : "") + (more ? `<p class="note">${more}.</p>` : "");
+    });
+    real += `<h3>With and without load</h3>${tables.join("")}<p class="note">${notes.map(esc).join(" ")}</p>`;
   }
 
   const good: string[] = [];

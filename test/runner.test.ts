@@ -7,25 +7,28 @@ import { tmpdir } from "node:os";
 import { createServer } from "node:http";
 import { EventEmitter } from "node:events";
 import { join } from "node:path";
-import { paths, useProject, initProject, projectContents, removeProject, projectFile, projectRoot } from "../src/util/paths.js";
+import { paths, useProject, initProject, projectContents, removeProject, projectFile, projectRoot, readJson } from "../src/util/paths.js";
 import { Profile, profileName, observedJourney } from "../src/schema/profile.js";
 import { validateYamlText } from "../src/schema/load.js";
 import { toK6Options, vuSizing, mixedScript } from "../src/mapping/k6.js";
 import { buildTimeline, expectedJourneys, resolveObservePhases, phaseAt, phasesRun, defaultObservePhases } from "../src/phases.js";
 import { parseDuration } from "../src/util/duration.js";
 import { Stats } from "../src/run/stats.js";
-import { proposeVerdict, TOOLING, finalVerdict, type ReportData } from "../src/report/summarize.js";
+import { baselineJourneys, notARun, prepareBaseline, runBlocked } from "../src/baseline.js";
+import { baselineCells, baselineGroups } from "../src/report/baseline.js";
+import { writeChromePlan } from "../src/chrome/write.js";
+import { summarize, proposeVerdict, TOOLING, finalVerdict, type ReportData } from "../src/report/summarize.js";
 import { compareRuns } from "../src/report/compare.js";
 import { loadReached } from "../src/run/runner.js";
 import { silenceMs } from "../src/run/watch.js";
 import { thresholdRow, renderSummaryHtml, splitCells, callCells, hasSplit } from "../src/report/summary.js";
 import { renderTechnicalHtml } from "../src/report/technical.js";
-import { observationSentence } from "../src/report/render.js";
+import { observationSentence, renderMarkdown } from "../src/report/render.js";
 import { parseLogLine, stopK6, freePort } from "../src/run/k6.js";
 import { buildChromePlan } from "../src/chrome/plan.js";
 import { appHosts, installJs } from "../src/chrome/split.js";
 import { measuredTime, stepRange, stepTime } from "../src/chrome/duration.js";
-import { lintChromeSteps, lintK6Script, lintK6Warnings, type Bundle } from "../src/validate.js";
+import { lintChromeSteps, lintK6Script, lintK6Warnings, loadBundle, type Bundle } from "../src/validate.js";
 import { assembleObservation, keepScreenshot } from "../src/chrome/observation.js";
 import { ChromeSteps } from "../src/schema/journey.js";
 
@@ -116,7 +119,7 @@ describe("defaults", () => {
     const p = parse("test_type: load\njourney: demo\nenvironment: env\nload: { journeys_per_minute: 10, duration: 1m }\nthresholds: { response_time: { p95_ms: 800 }, business_success_rate_percent: 99 }");
     expect(p.load_tolerance).toEqual({ min_achieved_percent: 90, max_dropped_percent: 5 });
     expect(p.virtual_users).toEqual({ expected_journey_seconds: 5 });
-    expect(p.browser_observation).toEqual({ enabled: true, journeys_per_phase: 1, max_wait_for_result: 30, max_steps: 20, settle: 30 });
+    expect(p.browser_observation).toEqual({ enabled: true, journeys_per_phase: 1, baseline_journeys: 1, max_wait_for_result: 30, max_steps: 20, settle: 30 });
     expect(p.live_summary_every).toBe(30);
     const e = Environment.parse({ name: "e", base_url: "https://x.test", max_journeys_per_minute: 1 });
     expect(e.health_check).toEqual([{ path: "/", expect_status: 200, timeout_seconds: 10 }]);
@@ -1237,5 +1240,228 @@ describe("environment source_repo", () => {
     expect(Environment.safeParse({ ...base, source_repo: "C:/code/app" }).success).toBe(true);
     expect(Environment.safeParse({ ...base, source_repo: ["C:/code/api", "C:/code/web"] }).success).toBe(true);
     expect(Environment.safeParse({ ...base, source_repo: [] }).success).toBe(false);
+  });
+});
+
+describe("baseline without load", () => {
+  const put = (f: string, text: string) => { mkdirSync(join(f, ".."), { recursive: true }); writeFileSync(f, text); };
+  const chrome = (commits = true) => `---\njourney: bl\nstart_url: "{{base_url}}/new"\nstop_rule: stop\nsuccess: { text: done }\nsteps:\n  - { id: fill, kind: measured, do: fill, action: type, selector: "#a", value: "{{uid}}", expect_text: a }\n  - { id: save, kind: measured, do: save, action: click, text: Save, ${commits ? "commits: true, " : ""}expect_text: done }\n---\n`;
+  const record = "name: bl\ntitle: t\nuser_story: s\ndefault_environment: blenv\nstart: { path: /, description: d }\nend: { description: d }\nsuccess_condition: { business: b, ui: u, api: a }\nactions: [{ id: a, name: a, kind: measured }]\n";
+  let seq = 0;
+  /** Journey, profile and passed precheck on disk; `bo` replaces lines of browser_observation. */
+  const setup = (bo = (y: string) => y) => {
+    put(paths.environment("blenv"), "name: blenv\nbase_url: https://x.test\nmax_journeys_per_minute: 100\n");
+    put(paths.journeyK6("bl"), "// k6");
+    put(paths.journeyChrome("bl"), chrome());
+    put(paths.journeyRecord("bl"), record);
+    const file = paths.profile("bl", "load");
+    put(file, bo(readFileSync("templates/profiles/load.yaml", "utf8").replace("journey: CHANGE_ME", "journey: bl").replace("environment: CHANGE_ME", "environment: blenv")));
+    const b = bundle(file);
+    const id = `bl-load-${++seq}`;
+    const precheck = (at: string) => put(paths.runFile(id, "precheck.json"), JSON.stringify({ passed: true, checked_at: at, inputs: precheckInputs(file, b) }));
+    precheck("2026-01-01T10:00:00.000Z");
+    const blocked = (without = false) => runBlocked(b, file, id, without);
+    return { b, file, id, precheck, blocked, prepare: () => prepareBaseline(b, file, id) };
+  };
+  const bundle = (file: string) => { const r = loadBundle(file); if (!r.ok) throw new Error(r.report); return r.value; };
+  const T = Date.parse("2026-01-01T10:05:00.000Z");
+  /** What the observer writes: one record per step. `ms` null = the step failed. */
+  const observe = (folder: string, name: string, steps: Record<string, number | null>, at = T, phase = "baseline") => {
+    let t = at;
+    const outputs = Object.entries(steps).map(([sid, ms], i, all) => {
+      const r = { id: sid, started_at_ms: t, ended_at_ms: t + (ms ?? 100), duration_ms: ms ?? 100, t_end_source: "poll", result: ms === null ? "timeout" : "ok", ...(ms === null ? { error: "expected result not visible" } : {}), ...(i === all.length - 1 && ms !== null ? { success: true } : {}) };
+      t += ms ?? 100;
+      return JSON.stringify(r);
+    });
+    put(paths.runFile(folder, `observations/${name}.json`), JSON.stringify({ obs_id: name, phase_requested: phase, outputs }));
+  };
+
+  it("is on with one journey for profiles that do not name it; 0 turns it off; at most 5", () => {
+    const n = (y: string) => validateYamlText(y, Profile);
+    const y = tpl("load").replace(/^ *baseline_journeys:.*\n/m, "");
+    expect(y).not.toContain("baseline_journeys");
+    expect(baselineJourneys(parse(y))).toBe(1);
+    expect(baselineJourneys(parse(y.replace("journeys_per_phase: 1", "journeys_per_phase: 1\n  baseline_journeys: 0")))).toBe(0);
+    expect(baselineJourneys(parse(y.replace("enabled: true", "enabled: false")))).toBe(0);
+    expect(n(y.replace("journeys_per_phase: 1", "journeys_per_phase: 1\n  baseline_journeys: 6")).ok).toBe(false);
+  });
+  it("the plan shown before the test warns about the extra real records", () => {
+    const warn = (n: number, commits = true) => { const s = setup((y) => y.replace(/baseline_journeys: 1/, `baseline_journeys: ${n}`)); put(paths.journeyChrome("bl"), chrome(commits)); return bundle(s.file).warnings.join("\n"); };
+    expect(warn(1)).toContain("once without load. Each time creates one more real record");
+    expect(warn(3)).toContain("3 times without load. Each time creates one more real record");
+    expect(warn(1, false)).toContain("should create no record");
+    expect(warn(0)).not.toContain("baseline");
+  });
+  it("writes the run's own plan to runs/<id>-baseline and nothing into the run", () => {
+    const s = setup();
+    s.prepare();
+    const own = writeChromePlan("bl", s.b.env, `${s.id}`, 30, 20, "observe", "bl-plan-copy");
+    expect(readJson(paths.runFile(`${s.id}-baseline`, "chrome-plan.json"))).toEqual(JSON.parse(JSON.stringify(own)));
+    expect(readdirSync(paths.run(s.id))).toEqual(["precheck.json"]);
+  });
+  it("is prepared only after a passed, still valid precheck, before the load, and once", () => {
+    const s = setup();
+    s.prepare();
+    expect(s.prepare).toThrow("already exists and is not repeated");
+    const started = setup();
+    put(paths.runFile(started.id, "events.jsonl"), "{}\n");
+    expect(started.prepare).toThrow("already started");
+    const failed = setup();
+    put(paths.runFile(failed.id, "precheck.json"), '{"passed":false}');
+    expect(failed.prepare).toThrow("no passed precheck");
+    const edited = setup();
+    put(paths.journeyK6("bl"), "// changed");
+    expect(edited.prepare).toThrow("journeys/bl/k6.js");
+    expect(setup((y) => y.replace("enabled: true", "enabled: false")).prepare).toThrow("needs no baseline");
+  });
+  it("run is refused without a complete baseline, and starts with one", () => {
+    const s = setup();
+    expect(s.blocked()).toMatch(/no baseline was taken.*--without-baseline/);
+    s.prepare();
+    expect(s.blocked()).toContain("0 of 1 baseline journeys complete");
+    observe(`${s.id}-baseline`, "baseline-1", { fill: 10, save: null });
+    expect(s.blocked()).toContain("baseline-1: expected result not visible");
+    observe(`${s.id}-baseline`, "baseline-1", { fill: 10, save: 200 });
+    expect(s.blocked()).toBeNull();
+  });
+  it("run needs every baseline journey", () => {
+    const s = setup((y) => y.replace("baseline_journeys: 1", "baseline_journeys: 2"));
+    s.prepare();
+    observe(`${s.id}-baseline`, "baseline-1-1", { fill: 10, save: 200 });
+    expect(s.blocked()).toContain("1 of 2");
+    observe(`${s.id}-baseline`, "baseline-1-2", { fill: 10, save: 200 });
+    expect(s.blocked()).toBeNull();
+  });
+  it("run refuses a baseline from another run, from before the last precheck, or with another chrome.md", () => {
+    const ready = () => { const s = setup(); s.prepare(); observe(`${s.id}-baseline`, "baseline-1", { fill: 10, save: 200 }); expect(s.blocked()).toBeNull(); return s; };
+    const other = ready();
+    const meta = paths.runFile(`${other.id}-baseline`, "baseline.json");
+    put(meta, readFileSync(meta, "utf8").replace(`"${other.id}"`, '"another-run"'));
+    expect(other.blocked()).toContain("belongs to another-run");
+    const old = ready();
+    old.precheck("2026-01-01T11:00:00.000Z");
+    expect(old.blocked()).toContain("not taken after the last precheck");
+    const steps = ready();
+    put(paths.journeyChrome("bl"), chrome() + "\nchanged\n");
+    expect(steps.blocked()).toContain("journeys/bl/chrome.md"); // the precheck no longer matches either
+    steps.precheck("2026-01-01T10:00:00.000Z");
+    expect(steps.blocked()).toContain("another version of chrome.md");
+  });
+  it("--without-baseline skips only the baseline, not the precheck; nothing is asked when Chrome or the baseline is off", () => {
+    const s = setup();
+    expect(s.blocked(true)).toBeNull();
+    put(paths.journeyK6("bl"), "// changed");
+    expect(s.blocked(true)).toContain("journeys/bl/k6.js");
+    expect(setup((y) => y.replace("enabled: true", "enabled: false")).blocked()).toBeNull();
+    expect(setup((y) => y.replace("baseline_journeys: 1", "baseline_journeys: 0")).blocked()).toBeNull();
+  });
+  it("its folder is not a run; an ordinary run id that ends the same way still is", () => {
+    const s = setup();
+    s.prepare();
+    expect(notARun(`${s.id}-baseline`)).toContain(`use ${s.id}`);
+    expect(notARun(s.id)).toBeNull();
+    put(paths.runFile("old-baseline", "run-meta.json"), "{}");
+    expect(notARun("old-baseline")).toBeNull();
+  });
+
+  /** A finished run on disk with one observation in `steady`, 5 minutes after the baseline. */
+  const finished = (s: ReturnType<typeof setup>, load: Record<string, number | null>, profile: object = s.b.profile) => {
+    const t0 = T + 300_000;
+    put(paths.runFile(s.id, "profile.resolved.json"), JSON.stringify(profile));
+    put(paths.runFile(s.id, "timeline.json"), JSON.stringify({ ...s.b.timeline, observe_phases: ["steady"] }));
+    put(paths.runFile(s.id, "run-meta.json"), JSON.stringify({ t0_ms: t0, state: "finished", k6_exit_code: 0, base_url: "https://x.test" }));
+    put(paths.runFile(s.id, "summary.json"), JSON.stringify({ metrics: { business_success: { values: { rate: 1 }, thresholds: { "rate>=0.99": { ok: true } } } } }));
+    put(paths.runFile(s.id, "phases.json"), JSON.stringify(s.b.timeline.phases.map((p) => ({ name: p.name, start_s: p.start_s, end_s: p.end_s, target_from: p.rate_from, target_to: p.rate_to, started: 10, expected: 10, dropped: 0, reached: true, achieved_percent: 100, dropped_percent: 0, avg_ms: 1, p95_ms: 1, p99_ms: 1, business_total: 10, business_failed: 0, http_total: 10, http_failed: 0 }))));
+    writeChromePlan("bl", s.b.env, s.id, 30, 20);
+    observe(s.id, "steady-1", load, t0 + 60_000, "steady");
+    return summarize(s.id);
+  };
+  it("never changes the verdict, the counts, the worst time or the planned phases", () => {
+    const run = (baseline: Record<string, number | null> | null) => {
+      const s = setup((y) => y.replace("# browser_journey_max_seconds: 10", "browser_journey_max_seconds: 5"));
+      if (baseline) { s.prepare(); observe(`${s.id}-baseline`, "baseline-1", baseline); }
+      const d = finished(s, { fill: 10, save: 2000 });
+      return { verdict: d.verdict_proposal, observations: d.observations, load: d.load };
+    };
+    const without = run(null);
+    expect(without.verdict.verdict).toBe("PASS");
+    expect(without.observations).toMatchObject({ total: 1, worst_measured_s: 2.01, planned_phases: ["steady"] });
+    for (const b of [{ fill: 10, save: 200 }, { fill: 10, save: 60_000 }, { fill: 10, save: null }]) expect(run(b)).toEqual(without);
+  });
+  it("reports time without and during load per step, in all three files, without naming a cause", () => {
+    const s = setup();
+    s.prepare();
+    observe(`${s.id}-baseline`, "baseline-1", { fill: 10, save: 500 });
+    const d = finished(s, { fill: 60, save: 2000 });
+    const md = renderMarkdown(d);
+    expect(md).toContain("| save | 500 ms | 2000 ms | +1500 ms, slower during load | 4.0x | - | - |");
+    expect(md).toContain("| fill | 10 ms | 60 ms | +50 ms | - | - | - |"); // 6x, but only 50 ms
+    for (const t of [md, renderSummaryHtml(d), renderTechnicalHtml(d)]) {
+      expect(t).toContain("slower during load");
+      expect(t).toContain("Without load: single sample, taken 2026-01-01T10:05:00.000Z, about 5 min before the load started.");
+      expect(t).toContain("During load (steady): single sample.");
+      expect(t).toContain("a cold cache can make it look slower");
+      expect(t).not.toMatch(/load caused|caused by|because of the load/i);
+    }
+    expect(renderSummaryHtml(d)).toContain("1 other step took under 0.3 s");
+  });
+  it("a run without a baseline says so; an old run, or one with the baseline off, says nothing", () => {
+    const s = setup();
+    expect(renderSummaryHtml(finished(s, { fill: 10, save: 200 }))).toContain("no baseline was taken");
+    const { baseline_journeys: _, ...bo } = s.b.profile.browser_observation;
+    const old = finished(setup(), { fill: 10, save: 200 }, { ...s.b.profile, browser_observation: bo });
+    const off = finished(setup(), { fill: 10, save: 200 }, { ...s.b.profile, browser_observation: { ...bo, baseline_journeys: 0 } });
+    for (const d of [old, off]) {
+      expect(d.baseline).toBeNull();
+      for (const t of [renderSummaryHtml(d), renderTechnicalHtml(d), renderMarkdown(d)]) expect(t).not.toMatch(/without load|baseline_section/);
+    }
+  });
+  it("a step that also failed in the baseline is reported as failing without load too", () => {
+    const s = setup();
+    s.prepare();
+    observe(`${s.id}-baseline`, "baseline-1", { fill: 10, save: null });
+    const both = finished(s, { fill: 10, save: null });
+    expect(both.verdict_proposal.verdict).toBe("FAIL");
+    expect(both.verdict_proposal.reasons.join()).not.toContain("without load");
+    for (const t of [renderSummaryHtml(both), renderMarkdown(both)]) expect(t).toContain("Step Save failed in this run. It failed without load too.");
+    const s2 = setup();
+    s2.prepare();
+    observe(`${s2.id}-baseline`, "baseline-1", { fill: 10, save: 200 });
+    expect(renderMarkdown(finished(s2, { fill: 10, save: null }))).not.toContain("failed without load too");
+  });
+
+  const step = (id: string, ms: number, o = {}) => ({ id, kind: "measured", result: "ok", duration_ms: ms, start_phase: "steady", end_phase: "steady", ...o });
+  const compare = (base: any[][], load: { phase: string; steps: any[] }[]) =>
+    baselineGroups({ baseline: { taken_at: null, problem: null, incomplete: null, list: base.map((steps) => ({ steps })) }, observations: { list: load.map((l) => ({ phase_requested: l.phase, steps: l.steps })) } } as any);
+  it("several journeys use the median, and phases are not mixed", () => {
+    const g = compare([[step("a", 100)], [step("a", 900)], [step("a", 200)]], [{ phase: "peak", steps: [step("a", 1000)] }, { phase: "peak", steps: [step("a", 2000)] }, { phase: "recovery", steps: [step("a", 210)] }]);
+    expect(g.map((x) => [x.phase, x.samples, x.rows[0].base.ms, x.rows[0].load.ms, x.rows[0].ratio])).toEqual([["peak", 2, 200, 1500, 7.5], ["recovery", 1, 200, 210, null]]);
+  });
+  it("a ratio needs a change of at least 100 ms, faster steps included", () => {
+    const r = (b: number, l: number) => baselineCells(compare([[step("a", b)]], [{ phase: "steady", steps: [step("a", l)] }])[0].rows[0]).slice(2, 4);
+    expect(r(100, 199)).toEqual(["+99 ms", "-"]);
+    expect(r(100, 200)).toEqual(["+100 ms, slower during load", "2.0x"]);
+    expect(r(800, 400)).toEqual(["-400 ms, faster during load", "0.5x"]);
+    expect(r(0, 300)[1]).toBe("-");
+  });
+  it("a range on either side, or in one of several journeys, never gets a difference or ratio", () => {
+    const range = step("a", 0, { duration_ms: null, duration_range_ms: [900, 3400] });
+    for (const [b, l] of [[[[range]], [step("a", 5000)]], [[[step("a", 100)]], [range]], [[[step("a", 100)], [range]], [step("a", 5000)]]] as [any[][], any[]][]) {
+      const row = compare(b, [{ phase: "steady", steps: l }])[0].rows[0];
+      expect(row).toMatchObject({ diff_ms: null, ratio: null });
+      expect(baselineCells(row).join()).toContain("3400 ms");
+    }
+  });
+  it("only steps that ran inside the load count as during load", () => {
+    const after = { start_phase: "steady", end_phase: "after_test" };
+    expect(compare([[step("a", 100), step("b", 100)]], [{ phase: "steady", steps: [step("a", 500), step("b", 500, after)] }])[0].rows.map((r) => r.load.text)).toEqual(["500 ms", "-"]);
+    expect(compare([[step("a", 100)]], [{ phase: "steady", steps: [step("a", 500, after)] }])).toEqual([]);
+  });
+  it("app API: shown on both sides, unknown stays unknown, too short names nothing", () => {
+    const split = (app: number, other: number) => ({ app_api_ms: app, third_party_ms: 0, other_ms: other, app_calls: 1, third_party_calls: 0, slowest_call: null });
+    const app = (b: object, l: object, bms = 500) => baselineCells(compare([[step("a", bms, b)]], [{ phase: "steady", steps: [step("a", 2000, l)] }])[0].rows[0]).slice(4);
+    expect(app(split(400, 100), split(1800, 200))).toEqual(["400 ms", "1800 ms"]);
+    expect(app(split(400, 100), { split_unknown: "a call never finished" })).toEqual(["400 ms", "unknown"]);
+    expect(app(split(50, 10), split(1800, 200), 60)).toEqual(["too short", "1800 ms"]);
   });
 });

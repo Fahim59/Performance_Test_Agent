@@ -19,7 +19,7 @@ real user; a TypeScript runner (`npm run -s perf -- <command>`) owns all YAML va
    (draft profiles and/or critical-flows.md in `recommendations/`, proposals only; the human may skip this step)
 4. `/load_test <j>` | `/stress_test <j>` | `/spike_test <j>` | `/custom_test <j>` | `/mixed_test <mix>`
    -> human edits the YAML profile
-5. execution: precheck, k6 in background, phase events, Chrome observation subagent
+5. execution: precheck, Chrome baseline without load, k6 in background, phase events, Chrome observation subagent
 6. `/perf_report <run-id>` -> investigation-report
 7. optional: `/compare_runs <baseline-id> <new-id>` -> did a new build get slower (runner `compare`)
 
@@ -30,9 +30,12 @@ real user; a TypeScript runner (`npm run -s perf -- <command>`) owns all YAML va
   Only exception: `/recommendation` writes proposals to `recommendations/`, never to `profiles/`.
 - No self-fix or auto-retry during a test run. A failed step ends that observation as `incomplete` with
   evidence. A failed k6 run is reported, not restarted. Reruns are a human decision.
+- Never pass `--without-baseline` to `run` unless the human said yes to it for this run. A failed baseline is shown to the
+  human, never repeated on your own.
 - Do not start k6 or open Chrome when `precheck` fails. Do not open Chrome when the event stream says
   `OBSERVATION_SKIPPED` (target load not reached).
-- Chrome during runs only through the `chrome-observer` subagent, following `runs/<id>/chrome-plan.json`.
+- Chrome during runs only through the `chrome-observer` subagent, following `runs/<id>/chrome-plan.json` (baseline:
+  `runs/<id>-baseline/chrome-plan.json`).
   Discovery only through the `journey-discovery` subagent. Keep the main context small.
 - Prefer page text and in-page JS over screenshots. Screenshot only as failure evidence.
 - Never write secrets into files; environments list variable names, values come from shell or the project's `.env`.

@@ -25,6 +25,11 @@ You write the investigation part of the report for `run_id` in project `<project
       no cause for a step under 100 ms or with an unknown split. A step or journey time given as a range
       (`duration_range_ms`, `measured_max_ms`, or `t_end_source: navigation_timing` in older runs) is never one
       number: do not compare it, and do not put it in a ratio.
+   5. Baseline (`baseline` in report-data.json: the same Chrome journey without load, before the run). The report shows the
+      times side by side; do not repeat the table. It never counts as an observation and never supports or changes the
+      verdict. Say "slower during load", never that the load caused it. With one journey, say "single sample". It runs
+      first, so a cold cache can make it look slower. Give no ratio for a range or a change under 100 ms. When a step also
+      failed in the baseline, say it failed without load too. `baseline: null` or a `problem` means no comparison.
 3. Verdict: start from `verdict_proposal`. You may downgrade (PASS to FAIL or INCONCLUSIVE) with evidence.
    Do not downgrade only because a browser observation ran outside its phase: state it as a coverage limit.
    You may NOT upgrade FAIL or INCONCLUSIVE to PASS.
