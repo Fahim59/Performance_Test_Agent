@@ -334,10 +334,17 @@ export function proposeVerdict(d: ReportData): { verdict: Verdict; reasons: stri
   for (const f of phaseFailures) reasons.push(`limit broken in ${f.phase}: ${f.problems.join(", ")}`);
   const capacity = stressCapacity(d, new Set(phaseFailures.map((f) => f.phase)));
   if (capacity) reasons.push(capacity);
-  for (const o of incomplete) reasons.push(`browser observation ${o.obs_id} incomplete (app did not show the expected result): ${o.error ?? "a step failed"}`);
-  for (const o of toolingFailed) reasons.push(`browser observation ${o.obs_id} incomplete because of a browser tooling error, says nothing about the app: ${o.error ?? ""}`);
+  const where = (o: Pick<Observation, "phases_spanned">) => (ranOutsideLoad(o) ? " (outside the load)" : "");
+  for (const o of incomplete) reasons.push(`browser observation ${o.obs_id} incomplete (app did not show the expected result): ${o.error ?? "a step failed"}${where(o)}`);
+  for (const o of toolingFailed) reasons.push(`browser observation ${o.obs_id} incomplete because of a browser tooling error, says nothing about the app: ${o.error ?? ""}${where(o)}`);
   reasons.push(...browserSlowSteps(d));
-  if (slow) reasons.push(`browser measured journey ${d.observations.worst_measured_s}s > limit ${d.observations.browser_limit_s}s`);
+  if (slow) {
+    // Name the slowest journey under load; one outside the load only when no other broke the limit.
+    const over = d.observations.list.filter((o) => o.status === "complete" && (o.measured_ms ?? 0) / 1000 > d.observations.browser_limit_s!).sort((a, b) => b.measured_ms! - a.measured_ms!);
+    const worst = over.find((o) => !ranOutsideLoad(o)) ?? over[0];
+    const s = worst ? Math.round(worst.measured_ms! / 10) / 100 : d.observations.worst_measured_s;
+    reasons.push(`browser measured journey ${s}s > limit ${d.observations.browser_limit_s}s${worst ? where(worst) : ""}`);
+  }
   if (d.observations.planned_phases.length && usable.length === 0) reasons.push("no usable browser observation was recorded");
 
   if (notReached.length && !limitBroken) {

@@ -853,6 +853,24 @@ describe("Chrome outside the load, and runs cut short, in the verdict and report
     expect(data([obs(["steady"]), obs(["after_test"])]).verdict_proposal.verdict).toBe("PASS");
     expect(data([obs(["after_test"], { status: "incomplete", failure_cause: "app", success_condition_met: false })]).verdict_proposal.verdict).toBe("FAIL");
   });
+  it("a failure or broken time limit outside the load says so in the reason; one inside the load does not", () => {
+    const failed = { status: "incomplete", failure_cause: "app", success_condition_met: false, error: "expected result not visible" };
+    const reasons = (list: any[], limit: number | null = null, worst = 2) => {
+      const d = data(list);
+      Object.assign(d.observations, { browser_limit_s: limit, worst_measured_s: worst });
+      const v = proposeVerdict(d);
+      expect(v.verdict).toBe("FAIL");
+      return v.reasons.join("; ");
+    };
+    expect(reasons([obs(["after_test"], failed)])).toContain("expected result not visible (outside the load)");
+    expect(reasons([obs(["steady"], failed)])).not.toContain("outside the load");
+    expect(reasons([obs(["after_test"])], 1)).toContain("browser measured journey 2s > limit 1s (outside the load)");
+    expect(reasons([obs(["steady"])], 1)).not.toContain("outside the load");
+    // Both broke the limit: the reason names the one under load, not the slower one outside it.
+    const both = reasons([obs(["steady"]), obs(["after_test"], { measured_ms: 9000 })], 1, 9);
+    expect(both).toContain("browser measured journey 2s > limit 1s");
+    expect(both).not.toContain("outside the load");
+  });
   it("reports say Chrome ran with the load only when it did", () => {
     const claims = /in parallel|alongside|while the simulated traffic ran/i;
     const texts = (d: ReportData) => [renderSummaryHtml(d), renderTechnicalHtml(d), observationSentence(d)];
