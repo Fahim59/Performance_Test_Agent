@@ -2,7 +2,7 @@ import { existsSync, openSync, readSync, closeSync, statSync, readFileSync, writ
 import type { Bundle } from "../validate.js";
 import { toK6Options, mixedScript } from "../mapping/k6.js";
 import { profileName, observedJourney, journeysOf } from "../schema/profile.js";
-import { startK6, type LogEvent } from "./k6.js";
+import { startK6, stopK6, freePort, type LogEvent } from "./k6.js";
 import { Stats, type Point, type PhaseStats } from "./stats.js";
 import { phaseAt, phasesRun } from "../phases.js";
 import { paths, ensureDir, writeJson, appendJsonl, readJson, sha256File } from "../util/paths.js";
@@ -86,11 +86,12 @@ export async function runTest(b: Bundle, runId: string): Promise<number> {
   let firstPointMs: number | null = null;
   const failedSamples: unknown[] = [];
   let k6Errors = 0;
+  let stopRequested = false;
 
   const onLog = (e: LogEvent) => {
     if (e.t0) t0 = e.t0;
     if (e.result && !e.result.ok && failedSamples.length < 20) failedSamples.push(e.result);
-    if (e.error && k6Errors++ < 20) emit("k6_error", { message: e.error.slice(0, 300) });
+    if (e.error && !(stopRequested && /stopped from REST API/.test(e.error)) && k6Errors++ < 20) emit("k6_error", { message: e.error.slice(0, 300) });
   };
 
   emit("run_start", {
@@ -105,7 +106,8 @@ export async function runTest(b: Bundle, runId: string): Promise<number> {
     observe_phases: b.observePhases,
   });
 
-  const child = startK6({ script, options, env: b.env, runDir: dir, mode: "load", runId }, onLog);
+  const apiPort = await freePort();
+  const child = startK6({ script, options, env: b.env, runDir: dir, mode: "load", runId, apiPort }, onLog);
   let exitCode: number | null = null;
   /** When load ended early: the stop request, or k6 exiting on a failure. Null while running and after a normal end. */
   let endedMs: number | null = null;
@@ -235,13 +237,14 @@ export async function runTest(b: Bundle, runId: string): Promise<number> {
   };
 
   const stopFile = paths.runFile(runId, "STOP");
-  let stopRequested = false;
   const timer = setInterval(() => {
     if (!stopRequested && existsSync(stopFile)) {
       stopRequested = true;
       endedMs = Date.now();
       emit("stop_requested", { by: readFileSync(stopFile, "utf8").trim() || "human" });
-      child.kill();
+      void stopK6(child, apiPort).then((killed) => {
+        if (killed) emit("k6_error", { message: "k6 did not stop in time and was killed: there is no k6 summary" });
+      });
     }
     step(false);
   }, 1000);

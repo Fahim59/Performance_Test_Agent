@@ -690,7 +690,7 @@ Claude shows short lines in chat while the test runs:
 Users tests show users instead, for example `users target 2 active 2 | journeys 24/min`.
 
 ### 11.3 Stopping early
-Type **stop** in chat. Claude ends k6 within about a second. Phases that never started are left out, and the
+Type **stop** in chat. New journeys stop within about a second, and k6 ends within about 10 seconds. Phases that never started are left out, and the
 phase that was cut off is marked interrupted and not judged. The report is still written and says the run
 was stopped.
 

@@ -4,6 +4,8 @@ import type { ValidationVerdict } from "../src/run/smoke.js";
 import { describe, it, expect } from "vitest";
 import { readFileSync, mkdirSync, mkdtempSync, writeFileSync, existsSync, readdirSync, utimesSync } from "node:fs";
 import { tmpdir } from "node:os";
+import { createServer } from "node:http";
+import { EventEmitter } from "node:events";
 import { join } from "node:path";
 import { paths, useProject, initProject, projectContents, removeProject, projectFile, projectRoot } from "../src/util/paths.js";
 import { Profile, profileName, observedJourney } from "../src/schema/profile.js";
@@ -17,7 +19,7 @@ import { compareRuns } from "../src/report/compare.js";
 import { loadReached } from "../src/run/runner.js";
 import { silenceMs } from "../src/run/watch.js";
 import { thresholdRow } from "../src/report/summary.js";
-import { parseLogLine } from "../src/run/k6.js";
+import { parseLogLine, stopK6, freePort } from "../src/run/k6.js";
 import { buildChromePlan } from "../src/chrome/plan.js";
 import { lintChromeSteps, lintK6Script, lintK6Warnings, type Bundle } from "../src/validate.js";
 import { assembleObservation, keepScreenshot } from "../src/chrome/observation.js";
@@ -814,6 +816,36 @@ describe("runs that end early", () => {
     const d = { state: "stopped", k6_exit_code: 103, thresholds: [], load: { phases: [{ name: "step_1", interrupted: true }], not_run: ["step_2"] } } as any;
     expect(proposeVerdict(d)).toMatchObject({ verdict: "INCONCLUSIVE" });
     expect(proposeVerdict(d).reasons.join("; ")).toContain("cut off during step_1 (not evaluated); never started: step_2");
+  });
+});
+
+describe("stopping k6", () => {
+  const fake = () => Object.assign(new EventEmitter(), { exitCode: null as number | null, kills: 0, kill() { this.kills++; return true; } });
+  const api = async (onStop: () => void) => {
+    const port = await freePort();
+    const seen: string[] = [];
+    const s = createServer((q, r) => {
+      let body = "";
+      q.on("data", (d) => (body += d)).on("end", () => { seen.push(`${q.method} ${q.url} ${body}`); r.end("{}"); onStop(); });
+    });
+    await new Promise<void>((r) => s.listen(port, "127.0.0.1", r));
+    return { port, seen, close: () => s.close() };
+  };
+  it("asks the REST API and does not kill a k6 that ends by itself", async () => {
+    const c = fake();
+    const a = await api(() => c.emit("close", 103));
+    expect(await stopK6(c as any, a.port, 2000)).toBe(false);
+    expect(a.seen).toEqual(['PATCH /v1/status {"data":{"type":"status","id":"default","attributes":{"stopped":true}}}']);
+    expect(c.kills).toBe(0);
+    a.close();
+  });
+  it("kills k6 when it does not end in time, or when the API does not answer", async () => {
+    const c = fake();
+    const a = await api(() => {});
+    expect(await stopK6(c as any, a.port, 100)).toBe(true);
+    a.close();
+    expect(await stopK6(c as any, await freePort(), 5000)).toBe(true);
+    expect(c.kills).toBe(2);
   });
 });
 

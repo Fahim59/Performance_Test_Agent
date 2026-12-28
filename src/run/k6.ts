@@ -1,5 +1,6 @@
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { createWriteStream } from "node:fs";
+import { createServer, type AddressInfo } from "node:net";
 import { join } from "node:path";
 import type { Environment } from "../schema/environment.js";
 import type { K6Options } from "../mapping/k6.js";
@@ -17,6 +18,8 @@ export interface K6Launch {
   runDir: string;
   mode: "load" | "validate" | "smoke";
   runId: string;
+  /** Port of k6's own REST API, used by stopK6. */
+  apiPort?: number;
 }
 
 export interface LogEvent {
@@ -40,7 +43,7 @@ export function startK6(l: K6Launch, onLog: (e: LogEvent) => void): ChildProcess
     PERF_SUMMARY_FILE: join(l.runDir, "summary.json"),
     K6_NO_USAGE_REPORT: "true",
   };
-  const args = ["run", "--quiet", "--log-format=json", "--no-color", "--out", `json=${join(l.runDir, "k6.json")}`, l.script];
+  const args = ["run", "--quiet", "--log-format=json", "--no-color", "--out", `json=${join(l.runDir, "k6.json")}`, ...(l.apiPort ? ["--address", `127.0.0.1:${l.apiPort}`] : []), l.script];
   const child = spawn("k6", args, { env, cwd: join(l.script, "..", ".."), stdio: ["ignore", "pipe", "pipe"] });
   const log = createWriteStream(join(l.runDir, "k6.log"));
   let buf = "";
@@ -58,6 +61,37 @@ export function startK6(l: K6Launch, onLog: (e: LogEvent) => void): ChildProcess
   child.stderr!.on("data", handle);
   child.on("close", () => log.end());
   return child;
+}
+
+/** A free local port, so a stop can never reach another k6 process on the default port 6565. */
+export function freePort(): Promise<number> {
+  return new Promise((res, rej) => {
+    const s = createServer().once("error", rej);
+    s.listen(0, "127.0.0.1", () => {
+      const { port } = s.address() as AddressInfo;
+      s.close(() => res(port));
+    });
+  });
+}
+
+/**
+ * End k6 through its REST API so it still writes summary.json; killing it on Windows loses the summary.
+ * Kills it when the API does not answer or k6 is still running after `waitMs`. Resolves true when it had to kill.
+ */
+export async function stopK6(child: ChildProcess, apiPort: number, waitMs = 10_000): Promise<boolean> {
+  let timer: NodeJS.Timeout | undefined;
+  const closed = new Promise<boolean>((r) => child.once("close", () => r(true)));
+  const timeout = new Promise<boolean>((r) => (timer = setTimeout(() => r(false), waitMs)));
+  const accepted = await fetch(`http://127.0.0.1:${apiPort}/v1/status`, {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ data: { type: "status", id: "default", attributes: { stopped: true } } }),
+    signal: AbortSignal.timeout(Math.min(3000, waitMs)),
+  }).then((r) => r.ok, () => false);
+  const ended = accepted && (await Promise.race([closed, timeout]));
+  clearTimeout(timer);
+  if (ended || child.exitCode !== null) return false;
+  return child.kill();
 }
 
 export function parseLogLine(line: string): LogEvent {

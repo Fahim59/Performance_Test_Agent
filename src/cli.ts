@@ -348,7 +348,7 @@ async function main() {
       const runId = args[0] ?? fail("usage: stop <run-id>");
       if (!existsSync(paths.run(runId))) fail(`no such run ${runId}`);
       writeFileSync(paths.runFile(runId, "STOP"), "human", "utf8");
-      console.log(`stop requested for ${runId}; the runner ends k6 within ~1s`);
+      console.log(`stop requested for ${runId}; the runner ends k6 within about 10s`);
       return;
     }
     case "status": {
