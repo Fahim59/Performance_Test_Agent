@@ -15,7 +15,11 @@ export const journey = defineJourney((j) => {
 
   // setup: login (excluded from response-time thresholds)
   const login = j.request('POST', '/api/login', { username: row.username, password: row.password }, { step: 'login', kind: 'setup' });
-  if (!j.expect('login returns 200', login.status === 200, { status: login.status })) return;
+  if (!j.expect('login returns 200', login.status === 200, { status: login.status })) {
+    // Refused logins can lock the account: end the test. Timeouts and 5xx are load findings, so they do not stop it.
+    if ([401, 403, 423, 429].includes(login.status)) j.stopRun(`login refused: HTTP ${login.status}`);
+    return;
+  }
   const token = login.json('token');
 
   // measured: search

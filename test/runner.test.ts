@@ -1,5 +1,5 @@
 import { Environment, healthCheckUrl } from "../src/schema/environment.js";
-import { validationStatus } from "../src/precheck.js";
+import { validationStatus, precheckInputs, staleInputs } from "../src/precheck.js";
 import type { ValidationVerdict } from "../src/run/smoke.js";
 import { describe, it, expect } from "vitest";
 import { readFileSync, mkdirSync, mkdtempSync, writeFileSync, existsSync, readdirSync, utimesSync } from "node:fs";
@@ -18,7 +18,7 @@ import { silenceMs } from "../src/run/watch.js";
 import { thresholdRow } from "../src/report/summary.js";
 import { parseLogLine } from "../src/run/k6.js";
 import { buildChromePlan } from "../src/chrome/plan.js";
-import { lintChromeSteps } from "../src/validate.js";
+import { lintChromeSteps, lintK6Script, lintK6Warnings, type Bundle } from "../src/validate.js";
 import { assembleObservation, keepScreenshot } from "../src/chrome/observation.js";
 import { ChromeSteps } from "../src/schema/journey.js";
 
@@ -766,6 +766,76 @@ describe("validation status", () => {
   it("is stale when k6.js changed", () => expect(validationStatus(v, { k6: "x", chrome: "b" }, true).detail).toMatch(/changed since validation/));
   it("ignores chrome.md when not checked", () => expect(validationStatus(v, { k6: "a", chrome: "x" }, false).ok).toBe(true));
   it("fails when never validated", () => expect(validationStatus(undefined, { k6: "a", chrome: "b" }, true).ok).toBe(false));
+});
+
+describe("precheck fingerprint", () => {
+  const record = (j: string) =>
+    `name: ${j}\ntitle: t\nuser_story: s\ndefault_environment: env\nstart: { path: /, description: d }\nend: { description: d }\nsuccess_condition: { business: b, ui: u, api: a }\nactions: [{ id: a, name: a, kind: measured }]\ntest_data: { file: data/${j}.csv }\n`;
+  const put = (f: string, text: string) => { mkdirSync(join(f, ".."), { recursive: true }); writeFileSync(f, text); };
+  const setup = (yaml: string, journeys: string[]) => {
+    const b = { profile: parse(yaml) } as Bundle;
+    const profileFile = paths.profile("fp", b.profile.test_type);
+    put(profileFile, yaml);
+    put(paths.environment("env"), "name: env");
+    for (const j of journeys) {
+      put(paths.journeyK6(j), "// k6");
+      put(paths.journeyChrome(j), "chrome");
+      put(paths.journeyRecord(j), record(j));
+      put(join(projectRoot(), "data", `${j}.csv`), "a\n1\n");
+    }
+    return { b, now: () => precheckInputs(profileFile, b), profileFile };
+  };
+  const cases: [string, (p: string) => string][] = [
+    ["profile", (p) => p],
+    ["environment", () => paths.environment("env")],
+    ["k6.js", () => paths.journeyK6("demo")],
+    ["chrome.md", () => paths.journeyChrome("demo")],
+    ["journey.yaml", () => paths.journeyRecord("demo")],
+    ["test data", () => join(projectRoot(), "data", "demo.csv")],
+  ];
+  for (const [what, file] of cases)
+    it(`names a changed ${what}`, () => {
+      const { now, profileFile } = setup(tpl("load"), ["demo"]);
+      const saved = now();
+      expect(staleInputs(saved, now())).toBeNull();
+      const f = file(profileFile);
+      writeFileSync(f, readFileSync(f, "utf8") + "\n# changed\n");
+      expect(staleInputs(saved, now())).toMatch(new RegExp(`changed since: [\\w/.-]*${f.split(/[\\\\/]/).pop()}$`));
+    });
+  it("names a changed lib/perf.js", () => {
+    const now = setup(tpl("load"), ["demo"]).now();
+    expect(staleInputs({ ...now, "lib/perf.js": "old" }, now)).toMatch(/changed since: lib\/perf\.js$/);
+  });
+  it("covers every journey of a mix, and chrome.md only of the observed one", () => {
+    const keys = Object.keys(setup(mixedTpl(), ["browse", "checkout"]).now());
+    for (const j of ["browse", "checkout"]) expect(keys).toEqual(expect.arrayContaining([`journeys/${j}/k6.js`, `journeys/${j}/journey.yaml`, `data/${j}.csv`]));
+    expect(keys.filter((k) => k.endsWith("chrome.md"))).toEqual(["journeys/checkout/chrome.md"]);
+  });
+  it("ignores chrome.md when Chrome is off", () => {
+    expect(Object.keys(setup(tpl("load").replace("enabled: true", "enabled: false"), ["demo"]).now()).some((k) => k.endsWith("chrome.md"))).toBe(false);
+  });
+  it("refuses the old one-string format and a missing one", () => {
+    for (const old of ["abc:def", undefined, null]) expect(staleInputs(old, {})).toContain("older version");
+  });
+});
+
+describe("login without stopRun", () => {
+  const warn = (text: string) => {
+    mkdirSync(join(paths.journeyK6("lint"), ".."), { recursive: true });
+    writeFileSync(paths.journeyK6("lint"), text);
+    return lintK6Warnings("lint");
+  };
+  const example = readFileSync("templates/journey/example.k6.js", "utf8");
+  it("the example script has no errors and no warning", () => {
+    expect(warn(example)).toEqual([]);
+    expect(lintK6Script("lint")).toEqual([]);
+  });
+  it("warns, but is not an error, when stopRun is missing or only in a comment", () => {
+    const without = example.replace(/^.*j\.stopRun.*$/m, "  // j.stopRun('x')");
+    expect(warn(without)[0]).toContain("never calls j.stopRun");
+    expect(lintK6Script("lint")).toEqual([]);
+  });
+  it("does not warn when nothing logs in", () => expect(warn("j.request('GET', '/api/products', null, { step: 'search' });")).toEqual([]));
 });
 
 describe("environment source_repo", () => {

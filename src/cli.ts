@@ -1,7 +1,7 @@
 #!/usr/bin/env -S npx tsx
 import { existsSync, copyFileSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
-import { loadBundle, loadJourneyRecord, loadChromeSteps, lintK6Script, lintChromeSteps, estimatedPeakRate } from "./validate.js";
+import { loadBundle, loadJourneyRecord, loadChromeSteps, lintK6Script, lintK6Warnings, lintChromeSteps, estimatedPeakRate } from "./validate.js";
 import { TEST_TYPES, profileName, observedJourney } from "./schema/profile.js";
 import { unitLabel } from "./phases.js";
 import { toK6Options } from "./mapping/k6.js";
@@ -10,7 +10,7 @@ import { Environment } from "./schema/environment.js";
 import { runTest } from "./run/runner.js";
 import { watch, statusLine } from "./run/watch.js";
 import { runSmoke, validationVerdict, type SmokeResult, type ValidationVerdict } from "./run/smoke.js";
-import { precheck, journeyValidationStatus } from "./precheck.js";
+import { precheck, precheckInputs, staleInputs, journeyValidationStatus } from "./precheck.js";
 import { summarize, describeLoad } from "./report/summarize.js";
 import { compareRunIds } from "./report/compare.js";
 import { writeReport, observationSentence } from "./report/render.js";
@@ -89,11 +89,6 @@ function envOrExit(name: string) {
   const r = validateYamlFile(paths.environment(name), Environment);
   if (!r.ok) fail(`Environment "${name}" is not valid:\n${formatErrors(paths.environment(name), r.errors)}`, 2);
   return r.value;
-}
-
-/** Fingerprint of the files a precheck approved, so `run` cannot start with different load settings. */
-function precheckInputs(profileFile: string, env: string): string {
-  return `${sha256File(profileFile)}:${sha256File(paths.environment(env))}`;
 }
 
 async function main() {
@@ -204,7 +199,7 @@ async function main() {
       const cl = cs.ok ? lintChromeSteps(cs.value, rec.ok ? rec.value : null) : { errors: [], warnings: [] };
       problems.push(...cl.errors.map((e) => `${paths.journeyChrome(j)}: ${e}`));
       problems.push(...lintK6Script(j).map((p) => `${paths.journeyK6(j)}: ${p}`));
-      for (const w of cl.warnings) console.log(`WARN  ${w}`);
+      for (const w of [...cl.warnings, ...lintK6Warnings(j)]) console.log(`WARN  ${w}`);
       if (problems.length) fail(`Journey "${j}" has problems:\n  - ${problems.join("\n  - ")}`, 2);
       console.log(`OK  journey ${j}: record approved, ${cs.ok ? cs.value.steps.length : 0} Chrome steps, k6 script lint clean`);
       return;
@@ -321,12 +316,14 @@ async function main() {
     case "precheck": {
       const b = bundleOrExit(args[0]);
       const runId = arg("run-id", args) ?? `${profileName(b.profile)}-${b.profile.test_type}-${timestampId()}`;
+      // Taken before the checks: an edit while they run must not count as checked.
+      const inputs = precheckInputs(profileArg(args[0]), b);
       const lines = await precheck(b, runId);
       for (const l of lines) console.log(`${l.ok ? "PASS" : "FAIL"}  ${l.name.padEnd(24)} ${l.detail}`);
       for (const w of b.warnings) console.log(`WARN  ${w}`);
       const ok = lines.every((l) => l.ok);
       ensureDir(paths.run(runId));
-      writeJson(paths.runFile(runId, "precheck.json"), { passed: ok, checked_at: new Date().toISOString(), inputs: precheckInputs(profileArg(args[0]), b.profile.environment), checks: lines });
+      writeJson(paths.runFile(runId, "precheck.json"), { passed: ok, checked_at: new Date().toISOString(), inputs, checks: lines });
       console.log(ok ? `PRECHECK PASSED run-id: ${runId}` : "PRECHECK FAILED: do not start k6 or Chrome");
       process.exit(ok ? 0 : 3);
     }
@@ -336,7 +333,8 @@ async function main() {
       if (existsSync(paths.runFile(runId, "events.jsonl"))) fail(`run ${runId} already has events; use a new run id`);
       const pc = readJson(paths.runFile(runId, "precheck.json"));
       if (!pc?.passed) fail(`run ${runId} has no passed precheck; run precheck first and use the run id it prints`, 3);
-      if (pc.inputs !== precheckInputs(profileArg(args[0]), b.profile.environment)) fail(`the profile or environment file changed after precheck ${runId}; run precheck again`, 3);
+      const stale = staleInputs(pc.inputs, precheckInputs(profileArg(args[0]), b));
+      if (stale) fail(`precheck ${runId} ${stale}. Run precheck again and use the new run id`, 3);
       const code = await runTest(b, runId);
       console.log(`run ${runId} finished, k6 exit code ${code}`);
       return;

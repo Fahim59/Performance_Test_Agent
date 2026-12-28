@@ -170,6 +170,16 @@ export function lintK6Script(name: string): string[] {
   return problems;
 }
 
+/** Patterns in a k6 script that are allowed but have caused harm. Never blocks a run. */
+export function lintK6Warnings(name: string): string[] {
+  const f = paths.journeyK6(name);
+  if (!existsSync(f)) return [];
+  const src = readFileSync(f, "utf8").replace(/(^|\s)\/\/.*$/gm, "$1");
+  const logsIn = /(\bstep\s*:\s*['"]|\/)[\w-]*(log[_-]?in|sign[_-]?in|authenticate)\b/i.test(src);
+  if (!logsIn || /\.stopRun\s*\(/.test(src)) return [];
+  return ["the k6 script logs in but never calls j.stopRun: when login is refused (401, 403, 423, 429), every later journey logs in again and can lock the test account"];
+}
+
 export function loadYamlLoose(file: string): any {
   return parseYaml(readFileSync(file, "utf8"));
 }

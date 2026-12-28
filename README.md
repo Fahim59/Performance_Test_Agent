@@ -662,6 +662,8 @@ PASS  test data                data/order_creation.csv: 20 rows
 PASS  api smoke (1 journey)    ok in 4271ms
 PRECHECK PASSED run-id: order_creation-load-20261205-230421
 ```
+If the profile, environment, journey files, test data or `lib/perf.js` change after this, the run does not start. The
+message names the changed file; run the precheck again.
 
 ### 11.2 Live lines
 Claude shows short lines in chat while the test runs:
