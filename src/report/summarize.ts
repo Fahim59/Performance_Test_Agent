@@ -3,7 +3,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { paths, readJson, writeJson } from "../util/paths.js";
 import { phaseAt, type Timeline } from "../phases.js";
 import type { PhaseStats, Bucket, JourneyStats } from "../run/stats.js";
-import { thresholdResults, isEvaluated } from "../run/runner.js";
+import { thresholdResults, isEvaluated, loadReached } from "../run/runner.js";
 
 /** Errors from the browser tooling itself, not from the system under test. The observer marks them "tooling: ...". */
 export const TOOLING = /^\s*tooling:|Detached while handling command|extension is not connected|browser_batch|No tab with id|Cannot access a chrome|debugger/i;
@@ -62,7 +62,15 @@ export interface ReportData {
   t0: string | null;
   duration_s: number;
   profile: any;
-  load: { reached_all: boolean; phases: PhaseStats[]; journeys_started: number; journeys_expected: number; dropped_total: number };
+  load: {
+    reached_all: boolean;
+    /** Planned phases that never started because the run ended early. */
+    not_run?: string[];
+    phases: PhaseStats[];
+    journeys_started: number;
+    journeys_expected: number;
+    dropped_total: number;
+  };
   thresholds: { metric: string; rule: string; ok: boolean; actual: string }[];
   overall: { p95_ms: number | null; p99_ms: number | null; avg_ms: number | null; business_success_rate: number | null; http_error_rate: number | null; iterations: number | null };
   observations: {
@@ -90,6 +98,10 @@ export function summarize(runId: string): ReportData {
   const phases = readJson<PhaseStats[]>(paths.runFile(runId, "phases.json")) ?? [];
   const events = readEvents(runId);
   const t0: number | null = meta.t0_ms ?? null;
+  const phaseOf = (ms: number) => {
+    const t = (ms - t0!) / 1000;
+    return t >= (meta.ended_early_s ?? Infinity) ? "after_test" : (phaseAt(tl, t)?.name ?? "after_test");
+  };
 
   const m = summary?.metrics ?? {};
   const dur = m["http_req_duration{kind:measured}"]?.values ?? {};
@@ -102,8 +114,8 @@ export function summarize(runId: string): ReportData {
   {
     for (const o of readObservations(runId) as unknown as Observation[]) {
       for (const s of o.steps ?? []) {
-        if (t0 && s.started_at_ms) s.start_phase = phaseAt(tl, (s.started_at_ms - t0) / 1000)?.name ?? "after_test";
-        if (t0 && s.ended_at_ms) s.end_phase = phaseAt(tl, (s.ended_at_ms - t0) / 1000)?.name ?? "after_test";
+        if (t0 && s.started_at_ms) s.start_phase = phaseOf(s.started_at_ms);
+        if (t0 && s.ended_at_ms) s.end_phase = phaseOf(s.ended_at_ms);
       }
       o.phases_spanned = [...new Set((o.steps ?? []).flatMap((s) => [s.start_phase, s.end_phase]).filter(Boolean) as string[])];
       o.measured_ms = (o.steps ?? []).filter((s) => s.kind === "measured").reduce((a, s) => a + (s.duration_ms ?? 0), 0);
@@ -144,7 +156,8 @@ export function summarize(runId: string): ReportData {
     duration_s: tl.total_s,
     profile,
     load: {
-      reached_all: phases.length > 0 && phases.filter(isEvaluated).every((p) => p.reached),
+      reached_all: loadReached(phases, tl.phases.length),
+      not_run: tl.phases.map((p) => p.name).filter((n) => !phases.some((p) => p.name === n)),
       phases,
       journeys_started: phases.reduce((a, p) => a + p.started, 0),
       journeys_expected: Math.round(phases.reduce((a, p) => a + p.expected, 0)),
@@ -222,6 +235,14 @@ export function browserSlowSteps(d: ReportData): string[] {
   );
 }
 
+/** Where a stopped or failed run was cut off; null when every planned phase ran to its end. */
+export function cutOffNote(d: ReportData): string | null {
+  const cut = d.load.phases.find((p) => p.interrupted);
+  const notRun = d.load.not_run ?? [];
+  if (!cut && !notRun.length) return null;
+  return [cut ? `the run was cut off during ${cut.name} (not evaluated)` : "the run ended early", notRun.length ? `never started: ${notRun.join(", ")}` : ""].filter(Boolean).join("; ");
+}
+
 /** One plain line saying why the banner is not a clean PASS; for PASS, only the browser coverage note (if any). */
 export function verdictWhy(d: ReportData): string {
   const fv = finalVerdict(d);
@@ -287,6 +308,8 @@ export function proposeVerdict(d: ReportData): { verdict: Verdict; reasons: stri
   if (d.state !== "finished" || !d.thresholds.length) {
     reasons.push(`k6 run did not finish normally (state=${d.state}, exit=${d.k6_exit_code}); no trustworthy summary`);
     if (d.k6_exit_code === 108) reasons.push(`the journey script stopped the run: ${d.k6_errors[0] ?? "no reason logged"}`);
+    const cut = cutOffNote(d);
+    if (cut) reasons.push(cut);
     return { verdict: "INCONCLUSIVE", reasons };
   }
   const notReached = d.load.phases.filter((p) => isEvaluated(p) && !p.reached);

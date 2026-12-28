@@ -40,6 +40,8 @@ export interface PhaseStats extends WindowStats {
   end_s: number;
   target_from: number;
   target_to: number;
+  /** The run ended inside this phase: end_s is when, and the numbers are not judged. */
+  interrupted?: true;
 }
 
 export interface JourneyStats extends WindowStats {
@@ -138,6 +140,7 @@ export class Stats {
     return { ...common, expected: r1(expected), target_users: null, active_users: null, achieved_percent, dropped_percent, reached };
   }
 
+  /** `untilS`: the run ended inside this phase, at this second. */
   phaseStats(name: string, untilS?: number): PhaseStats {
     const ph = this.tl.phases.find((p) => p.name === name)!;
     const end = untilS === undefined ? ph.end_s : Math.min(ph.end_s, untilS);
@@ -152,21 +155,24 @@ export class Stats {
       w.achieved_percent = w.active_users === null ? pct : Math.min(w.achieved_percent, pct);
       w.reached = usersOk && w.started >= this.tl.iterations;
     }
-    return { name, start_s: ph.start_s, end_s: ph.end_s, target_from: ph.rate_from, target_to: ph.rate_to, ...w };
+    const cut = untilS === undefined ? {} : { end_s: r1(end), interrupted: true as const };
+    return { name, start_s: ph.start_s, end_s: ph.end_s, target_from: ph.rate_from, target_to: ph.rate_to, ...w, ...cut };
   }
 
-  /** Whole-run numbers per journey of a mixed test, from the end of warmup. */
-  journeyStats(): JourneyStats[] {
+  /** Whole-run numbers per journey of a mixed test, from the end of warmup. `endedAt`: see phasesRun. */
+  journeyStats(endedAt: number | null = null): JourneyStats[] {
     if (!this.tl.parts) return [];
     const from = this.tl.phases.find((p) => p.name === "steady")?.start_s ?? 0;
-    return this.tl.parts.map((x) => ({ journey: x.journey, ...this.window(from, this.tl.total_s, x.journey, true) }));
+    const to = Math.min(this.tl.total_s, endedAt ?? Infinity);
+    if (to <= from) return [];
+    return this.tl.parts.map((x) => ({ journey: x.journey, ...this.window(from, to, x.journey, to === this.tl.total_s) }));
   }
 
-  buckets(): Bucket[] {
+  buckets(endedAt: number | null = null): Bucket[] {
     const out: Bucket[] = [];
     const lastPoint = this.points.reduce((m, p) => (p.t > m ? p.t : m), 0); // no spread: runs can have millions of points
     // Iteration modes end when the journeys are done, usually well before max_duration.
-    const last = this.tl.open_ended ? lastPoint + 1 : Math.max(this.tl.total_s, lastPoint);
+    const last = endedAt !== null && endedAt < this.tl.total_s ? endedAt : this.tl.open_ended ? lastPoint + 1 : Math.max(this.tl.total_s, lastPoint);
     for (let t = 0; t < last; t += BUCKET_S) {
       const w = this.window(t, t + BUCKET_S);
       out.push({

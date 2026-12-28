@@ -3,7 +3,8 @@ import { paths } from "../util/paths.js";
 import { formatDuration } from "../util/duration.js";
 import { loadYamlLoose } from "../validate.js";
 import { BUCKET_S } from "../run/stats.js";
-import { finalVerdict, verdictWhy, phaseLimitFailures, isBelowSuccessLimit, type ReportData } from "./summarize.js";
+import { isEvaluated } from "../run/runner.js";
+import { finalVerdict, cutOffNote, verdictWhy, phaseLimitFailures, isBelowSuccessLimit, type ReportData } from "./summarize.js";
 
 /**
  * Plain-language one-page summary for people who do not read k6 output:
@@ -76,7 +77,7 @@ export function renderSummaryHtml(d: ReportData): string {
   const phases = d.load.phases;
   const reached = d.load.reached_all;
   /** Load delivered: the weakest phase, because every phase must reach its target. Unreached phases come first. */
-  const judged = phases.filter((p) => p.name !== "warmup");
+  const judged = phases.filter(isEvaluated);
   const pool = judged.some((p) => !p.reached) ? judged.filter((p) => !p.reached) : judged;
   const reachPct: number | null = pool.length ? Math.round(Math.min(...pool.map((p) => p.achieved_percent))) : null;
   const bsr = d.overall.business_success_rate;
@@ -106,7 +107,7 @@ export function renderSummaryHtml(d: ReportData): string {
   });
   for (const f of phaseLimitFailures(d)) rows.push(`<tr><td>Limits during ${esc(human(f.phase))}</td><td>Same limits as above</td><td>${esc(f.problems.join("; "))}</td><td class="no">✘ Fail</td></tr>`);
   const minPct = d.profile?.load_tolerance?.min_achieved_percent;
-  rows.push(`<tr><td>Planned load actually delivered</td><td>${minPct ? `At least ${minPct}%` : "-"}</td><td>${reachPct === null ? "-" : reachPct + "%"}</td><td class="${reached ? "ok" : "no"}">${reached ? "✔ Pass" : "✘ Not reached"}</td></tr>`);
+  rows.push(`<tr><td>Planned load actually delivered</td><td>${minPct ? `At least ${minPct}%` : "-"}</td><td>${reachPct === null ? "-" : reachPct + "%"}</td><td class="${reached ? "ok" : "no"}">${reached ? "✔ Pass" : judged.length && judged.every((p) => p.reached) ? "✘ Not fully tested" : "✘ Not reached"}</td></tr>`);
   if (o.browser_limit_s !== null) rows.push(`<tr><td>Real-user journey time</td><td>Under ${o.browser_limit_s} s</td><td>${o.worst_measured_s ?? "-"} s</td><td class="${o.worst_measured_s !== null && o.worst_measured_s > o.browser_limit_s ? "no" : "ok"}">${o.worst_measured_s !== null && o.worst_measured_s > o.browser_limit_s ? "✘ Fail" : "✔ Pass"}</td></tr>`);
 
   const ts = d.timeseries;
@@ -140,7 +141,9 @@ export function renderSummaryHtml(d: ReportData): string {
   for (const x of o.list) if (x.phases_spanned && x.phases_spanned.length && !x.phases_spanned.includes(x.phase_requested)) good.push(`Real-user session ${esc(x.obs_id)} was planned for <b>${esc(x.phase_requested)}</b> but its steps ran in ${esc(x.phases_spanned.join(" and "))}, so it does not show how the screen felt during ${esc(x.phase_requested)}.`);
   const planned = new Set(o.planned_phases);
   for (const ph of planned) if (!o.list.some((x) => x.phase_requested === ph) && !o.skipped.some((x) => x.phase === ph)) good.push(`No real-user session was recorded for <b>${esc(ph)}</b> (it was planned).`);
-  if (!reached) good.push(`The planned load was <b>not reached</b> in: ${esc(phases.filter((p) => !p.reached).map((p) => `${p.name} (${p.achieved_percent}%)`).join(", "))}. Speed numbers do not describe the system at the planned load.`);
+  const cut = cutOffNote(d);
+  if (cut) good.push(`The test did not run to its end: ${esc(cut)}.`);
+  if (judged.some((p) => !p.reached)) good.push(`The planned load was <b>not reached</b> in: ${esc(phases.filter((p) => !p.interrupted && !p.reached).map((p) => `${p.name} (${p.achieved_percent}%)`).join(", "))}. Speed numbers do not describe the system at the planned load.`);
   if (d.load.dropped_total) good.push(`The test tool could not start ${d.load.dropped_total} planned journeys (dropped).`);
   if (o.skipped.length) good.push(`${o.skipped.length} browser observation(s) were skipped because the load was not reached; Chrome was not opened.`);
   if (d.test_type === "load") good.push(`This result applies to <b>${esc(d.load_model)}</b>. It does not tell us the maximum the system can handle.`);

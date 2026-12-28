@@ -191,6 +191,15 @@ export function averageTarget(tl: Timeline, a: number, b: number): number {
   return hi > lo ? integral(tl, lo, hi) / (hi - lo) : 0;
 }
 
+/**
+ * Phases that ran. `endedAt` is the second a stopped or failed run ended; null for a normal end, which runs every
+ * phase even when k6 exits before total_s (iteration modes).
+ */
+export function phasesRun(tl: Timeline, endedAt: number | null): { phase: Phase; interrupted: boolean }[] {
+  if (endedAt === null) return tl.phases.map((phase) => ({ phase, interrupted: false }));
+  return tl.phases.filter((p) => p.start_s < endedAt).map((phase) => ({ phase, interrupted: endedAt < phase.end_s }));
+}
+
 export function phaseAt(tl: Timeline, t: number): Phase | undefined {
   if (t < 0) return undefined;
   return tl.phases.find((p) => t >= p.start_s && t < p.end_s) ?? (t >= tl.total_s ? undefined : tl.phases[0]);

@@ -23,7 +23,7 @@ export function formatEvent(e: any): string | null {
         e.unit === "users" ? `users target ${e.target_users ?? "-"} active ${e.active_users ?? "-"} | journeys ${e.actual_per_min}/min` : `target ${e.target_per_min}/min actual ${e.actual_per_min}/min`
       } | p95 ${e.p95_ms_30s ?? "-"}ms | biz fails ${e.business_failed_total} | http fails ${e.http_failed_total} | chrome ${e.chrome ?? "idle"}`;
     case "phase_end":
-      return `${time} PHASE_END ${e.name} | ${e.reached ? "LOAD_REACHED" : "LOAD_NOT_REACHED"} ${e.achieved_percent}% (${
+      return `${time} PHASE_END ${e.name} | ${e.interrupted ? "INTERRUPTED (not evaluated)" : e.reached ? "LOAD_REACHED" : "LOAD_NOT_REACHED"} ${e.achieved_percent}% (${
         e.unit === "users" ? `active ${e.active_users ?? "-"}/${e.target_users} users, ${e.started}${e.planned_iterations ? `/${e.planned_iterations}` : ""} journeys` : `${e.started}/${e.expected}`
       }) dropped ${e.dropped_percent}% | p95 ${e.p95_ms ?? "-"}ms | biz fails ${e.business_failed}/${e.business_total}`;
     case "stop_requested":
@@ -86,7 +86,7 @@ export function statusLine(runId: string): string {
     `  chrome    ${obs}`,
   ];
   for (const p of s.phases_done ?? []) {
-    lines.push(`  phase ${p.name.padEnd(16)} ${p.reached ? "reached" : "NOT reached"} ${p.achieved_percent}%  p95 ${p.p95_ms ?? "-"}ms  biz fails ${p.business_failed}/${p.business_total}`);
+    lines.push(`  phase ${p.name.padEnd(16)} ${p.interrupted ? "interrupted" : p.reached ? "reached" : "NOT reached"} ${p.achieved_percent}%  p95 ${p.p95_ms ?? "-"}ms  biz fails ${p.business_failed}/${p.business_total}`);
   }
   return lines.join("\n");
 }

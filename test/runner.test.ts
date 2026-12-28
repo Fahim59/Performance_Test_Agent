@@ -9,11 +9,12 @@ import { paths, useProject, initProject, projectContents, removeProject, project
 import { Profile, profileName, observedJourney } from "../src/schema/profile.js";
 import { validateYamlText } from "../src/schema/load.js";
 import { toK6Options, vuSizing, mixedScript } from "../src/mapping/k6.js";
-import { buildTimeline, expectedJourneys, resolveObservePhases, phaseAt, defaultObservePhases } from "../src/phases.js";
+import { buildTimeline, expectedJourneys, resolveObservePhases, phaseAt, phasesRun, defaultObservePhases } from "../src/phases.js";
 import { parseDuration } from "../src/util/duration.js";
 import { Stats } from "../src/run/stats.js";
 import { proposeVerdict, TOOLING, finalVerdict, type ReportData } from "../src/report/summarize.js";
 import { compareRuns } from "../src/report/compare.js";
+import { loadReached } from "../src/run/runner.js";
 import { silenceMs } from "../src/run/watch.js";
 import { thresholdRow } from "../src/report/summary.js";
 import { parseLogLine } from "../src/run/k6.js";
@@ -766,6 +767,54 @@ describe("validation status", () => {
   it("is stale when k6.js changed", () => expect(validationStatus(v, { k6: "x", chrome: "b" }, true).detail).toMatch(/changed since validation/));
   it("ignores chrome.md when not checked", () => expect(validationStatus(v, { k6: "a", chrome: "x" }, false).ok).toBe(true));
   it("fails when never validated", () => expect(validationStatus(undefined, { k6: "a", chrome: "b" }, true).ok).toBe(false));
+});
+
+describe("runs that end early", () => {
+  const tl = buildTimeline(parse(tpl("stress"))); // step_1 0-120s, ramp_to_step_2 120-130s, step_2 130-250s, ...
+  const tol = { min_achieved_percent: 90, max_dropped_percent: 5 };
+  const names = (endedAt: number | null, t = tl) => phasesRun(t, endedAt).map((p) => p.phase.name + (p.interrupted ? "!" : ""));
+  it("a stop at 12s reports only the first phase, as interrupted", () => expect(names(12)).toEqual(["step_1!"]));
+  it("keeps finished phases, and a stop exactly between phases interrupts nothing", () => {
+    expect(names(200)).toEqual(["step_1", "ramp_to_step_2", "step_2!"]);
+    expect(names(120)).toEqual(["step_1"]);
+    expect(names(0)).toEqual([]);
+  });
+  it("a normal end, or a failure after the last phase, reports every phase whole", () => {
+    for (const end of [null, tl.total_s + 5]) expect(names(end)).toEqual(tl.phases.map((p) => p.name));
+  });
+  it("an iteration run that ends before max_duration is whole and reached", () => {
+    const p = parse(loadWith("  users: 1\n  iterations: 2\n  max_duration: 5m"));
+    const it = buildTimeline(p);
+    expect(names(null, it)).toEqual(["steady"]);
+    const s = new Stats(it, p.load_tolerance);
+    for (const t of [1, 2]) s.add({ metric: "journey_started", t, value: 1, tags: {} });
+    expect(loadReached([s.phaseStats("steady")], 1)).toBe(true);
+  });
+  it("an interrupted phase counts only up to the end of the run and is never judged", () => {
+    const s = new Stats(tl, tol);
+    for (const t of [1, 7, 50]) s.add({ metric: "journey_started", t, value: 1, tags: {} });
+    const cut = s.phaseStats("step_1", 12);
+    expect(cut).toMatchObject({ interrupted: true, started: 2, expected: 2, end_s: 12 });
+    expect(s.phaseStats("step_1").interrupted).toBeUndefined();
+    expect(loadReached([cut], 1)).toBe(false);
+  });
+  it("the load is not reached when phases are missing, even if the ones that ran reached it", () => {
+    const ok = { name: "step_1", reached: true } as any;
+    expect(loadReached([ok], 2)).toBe(false);
+    expect(loadReached([ok], 1)).toBe(true);
+    expect(loadReached([], 1)).toBe(false);
+  });
+  it("per-journey numbers of a mix stop where the run stopped", () => {
+    const p = parse(mixedTpl());
+    const s = new Stats(buildTimeline(p), p.load_tolerance); // steady starts at 30s
+    expect(s.journeyStats(20)).toEqual([]);
+    expect(s.journeyStats(90).map((j) => j.expected)).toEqual([42, 18]);
+  });
+  it("the verdict names the cut-off phase and those that never started", () => {
+    const d = { state: "stopped", k6_exit_code: 103, thresholds: [], load: { phases: [{ name: "step_1", interrupted: true }], not_run: ["step_2"] } } as any;
+    expect(proposeVerdict(d)).toMatchObject({ verdict: "INCONCLUSIVE" });
+    expect(proposeVerdict(d).reasons.join("; ")).toContain("cut off during step_1 (not evaluated); never started: step_2");
+  });
 });
 
 describe("precheck fingerprint", () => {

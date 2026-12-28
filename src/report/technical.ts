@@ -3,7 +3,7 @@ import { marked } from "marked";
 import { paths, readJson } from "../util/paths.js";
 import { formatDuration } from "../util/duration.js";
 import { BUCKET_S } from "../run/stats.js";
-import { finalVerdict, verdictWhy, isBelowSuccessLimit, type ReportData } from "./summarize.js";
+import { finalVerdict, cutOffNote, verdictWhy, isBelowSuccessLimit, type ReportData } from "./summarize.js";
 import { esc, human, pct, thresholdRow } from "./summary.js";
 import { observationSentence } from "./render.js";
 
@@ -86,8 +86,8 @@ export function renderTechnicalHtml(d: ReportData): string {
 
   const target = (p: { target_from: number; target_to: number }) => (p.target_from === p.target_to ? String(p.target_to) : `${p.target_from}→${p.target_to}`);
   const loadTable = users
-    ? tbl(["Phase", "Target users", "Active users (avg)", "Journeys started", "Achieved", "Reached?", "p95 ms", "Business fails"], phases.map((p) => [esc(p.name), target(p), String(p.active_users ?? "-"), p.planned_iterations ? `${p.started} of ${p.planned_iterations} planned` : String(p.started), `${p.achieved_percent}%`, p.reached ? "yes" : "<b>NO</b>", String(p.p95_ms ?? "-"), `${p.business_failed}/${p.business_total}`]))
-    : tbl(["Phase", "Target /min", "Expected", "Started", "Achieved", "Dropped", "Reached?", "p95 ms", "Business fails"], phases.map((p) => [esc(p.name), target(p), String(p.expected), String(p.started), `${p.achieved_percent}%`, `${p.dropped_percent}%`, p.reached ? "yes" : "<b>NO</b>", String(p.p95_ms ?? "-"), `${p.business_failed}/${p.business_total}`]));
+    ? tbl(["Phase", "Target users", "Active users (avg)", "Journeys started", "Achieved", "Reached?", "p95 ms", "Business fails"], phases.map((p) => [esc(p.name), target(p), String(p.active_users ?? "-"), p.planned_iterations ? `${p.started} of ${p.planned_iterations} planned` : String(p.started), `${p.achieved_percent}%`, p.interrupted ? "interrupted, not evaluated" : p.reached ? "yes" : "<b>NO</b>", String(p.p95_ms ?? "-"), `${p.business_failed}/${p.business_total}`]))
+    : tbl(["Phase", "Target /min", "Expected", "Started", "Achieved", "Dropped", "Reached?", "p95 ms", "Business fails"], phases.map((p) => [esc(p.name), target(p), String(p.expected), String(p.started), `${p.achieved_percent}%`, `${p.dropped_percent}%`, p.interrupted ? "interrupted, not evaluated" : p.reached ? "yes" : "<b>NO</b>", String(p.p95_ms ?? "-"), `${p.business_failed}/${p.business_total}`]));
   const perJourney = d.per_journey.length
     ? `<h3>Per journey (mixed test, after warmup)</h3>` + tbl(["Journey", users ? "Target users" : "Expected", "Started", "Achieved", "Dropped", "Reached?", "p95 ms", "p99 ms", "Business fails", "HTTP fails"], d.per_journey.map((j) => [esc(j.journey) + (j.journey === d.observed_journey ? " (Chrome)" : ""), String(users ? j.target_users : j.expected), String(j.started), users ? "not checked per journey" : `${j.achieved_percent}%`, users ? "-" : `${j.dropped_percent}%`, j.reached ? "yes" : "<b>NO</b>", String(j.p95_ms ?? "-"), String(j.p99_ms ?? "-"), `${j.business_failed}/${j.business_total}`, `${j.http_failed}/${j.http_total}`]))
     : "";
@@ -99,9 +99,12 @@ export function renderTechnicalHtml(d: ReportData): string {
   const latChart = ts.length ? chart(d, "p95 response time of measured actions (ms, 10 s buckets)", { label: "p95", pts: ts.map((b) => ({ x: b.t, y: b.p95_ms })) }, undefined, p95Limit ? { label: `Limit ${p95Limit} ms`, v: p95Limit } : undefined) : "";
   const firstEmpty = ts.length && ts[0].p95_ms === null ? `<p class="note">The first bucket has no p95 (no measured requests yet).</p>` : "";
 
-  const notReached = phases.filter((p) => !p.reached);
+  const notReached = phases.filter((p) => !p.interrupted && !p.reached);
+  const cut = cutOffNote(d);
   const s1 = d.load.reached_all
     ? "It did: every phase reached the planned traffic."
+    : cut
+    ? `Not fully tested: ${esc(cut)}.${notReached.length ? ` Planned traffic not reached in: ${esc(notReached.map((p) => p.name).join(", "))}.` : ""}`
     : `It did <b>not</b> in: ${esc(notReached.map((p) => `${p.name} (${p.achieved_percent}%)`).join(", "))}. The speed results below do not describe the system at the requested load.`;
   const thr = tbl(["Metric", "Rule", "Actual", "Result"], d.thresholds.map((t) => { const [label, goal] = thresholdRow(t); return [esc(t.metric), `<code>${esc(t.rule)}</code> (${esc(label.toLowerCase())}: ${esc(goal.toLowerCase())})`, esc(t.actual), `<span class="${t.ok ? "ok" : "no"}">${t.ok ? "✔ Pass" : "✘ Fail"}</span>`]; }));
   const nFail = d.thresholds.filter((t) => !t.ok).length;
