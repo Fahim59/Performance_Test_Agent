@@ -1,7 +1,7 @@
 # Performance Test Agent
 
 A performance testing tool for QA engineers, with a human in control. You describe what a user does on a website. The AI
-prepares the test, k6 sends the load, and Claude in Chrome watches one real user. You get a report and make the decision.
+prepares the test in Chrome, k6 sends the load, and a few browsers measure what real users see. You get a report and make the decision.
 
 **New here, or not technical? Read only [section 1: How to use this tool](#1-how-to-use-this-tool-start-here).**
 
@@ -45,7 +45,10 @@ read a report at the end.
 
 **What the tool does:** it checks if a website stays fast and correct when many people use it at the same time.
 - A program called **k6** plays the many users.
-- **Claude in Chrome** plays **one real user** in your browser and measures what that user sees.
+- **Claude in Chrome** works in your browser before and after the test: it learns the journey, prepares and checks it, and helps to find
+  out what went wrong.
+- **k6 browser** plays **a few real users** in hidden browsers during a load test and measures what they see. In the other test types
+  Claude in Chrome plays one real user.
 - **The AI** prepares the test and writes the report.
 - **You** decide what to test, how many users, what counts as "fast enough", and what to do with the result.
 
@@ -58,6 +61,8 @@ read a report at the end.
 | environment | the copy of the website you test, for example the test site. Its address is in a small settings file |
 | load | how many journeys start every minute |
 | profile | the settings file with your load and your pass/fail rules |
+| baseline | the same journey without load, done just before the test. It shows what is normal |
+| first visit | the first time a browser opens the site. It must download everything, so it is slow |
 | p95 | "95% of the requests were faster than this". 800 ms is 0.8 seconds |
 
 ### Before the first test
@@ -90,6 +95,7 @@ The examples use the project `shop` and the journey `checkout`. Use your own nam
    ```
    /prepare_journey checkout --project shop
    ```
+   The AI also shows you a small file that says how the test browsers sign in. Read it and approve it.
    Wait for **Validation PASSED**. If it fails, the AI stops and shows what went wrong. Show that to your technical
    colleague.
 5. **Set your numbers.** Type:
@@ -108,7 +114,7 @@ The examples use the project `shop` and the journey `checkout`. Use your own nam
 
    Not sure about the load? Type `/recommendation checkout --project shop` first. The AI suggests numbers; you decide.
 6. **Start the test.** Type the `/load_test` command from step 5 again. Check the plan it shows, then choose
-   **Start test**. Do not use Chrome or start another test until it ends. To end early, type `stop`.
+   **Start test**. Do not use the computer for heavy work or start another test until it ends. To end early, type `stop`.
 7. **Read the report.** Open `projects/shop/reports/checkout/`, then the newest folder, and double-click
    `report.html`.
 
@@ -274,7 +280,7 @@ Agree `max_journeys_per_minute` with whoever owns the environment (Acme dev: 100
 | 2 | `/prepare_journey <journey> --project <project>` | AI writes the test files and checks them | once per journey (again after edits) |
 | 3 (optional) | `/recommendation <journey> --project <project>` and/or `--repo <path>` | AI proposes starting values as draft profiles, and with `--repo` lists the critical flows; you may skip this | when you want a starting point |
 | 4 | `/load_test <journey> --project <project>` (or another test type) | **you set the load** in a YAML file | every test |
-| 5 | (you confirm "Start test") | prechecks, Chrome does the journey once without load, k6 runs, Chrome observes one user | every test |
+| 5 | (you confirm "Start test") | prechecks, the journey without load, then k6 runs while browser users are measured | every test |
 | 6 | (automatic) | report with a proposed verdict; **you decide** | every test |
 
 ---
@@ -322,11 +328,13 @@ Type:
 ```
 
 What happens:
-1. The AI writes 2 files:
+1. The AI writes these files:
    - `journeys/order_creation/k6.js`: the API calls k6 repeats under load (login once per k6 user, then
      create an order and find it in the list)
    - `journeys/order_creation/chrome.md`: the saved browser steps for the real user (23 steps: fill the form,
      validate the address, add an item, Save, then find the order in the list)
+   - `journeys/order_creation/browser-login.js`: how the k6 browser users of a load test sign in. **You read and approve it**
+     (see [10.2](#k6-browser-users-the-default-in-new-load-profiles))
 2. **Dry run in Chrome**: the saved browser steps run up to, but not including, the step that saves data
    (marked `commits: true`). Every step runs, even after a failure, so one dry run shows every broken
    selector. Nothing is saved. The AI fixes failing steps and dry-runs again (max 3 times).
@@ -442,7 +450,7 @@ Load model: 30 journeys/min for 300s after 30s warmup (k6 constant-arrival-rate)
 Total 5m30s, peak 30 journeys/min (env cap 100)
 Phases:
   warmup               0s - 30s    0->30/min
-  steady              30s - 5m30s  30/min  <- Chrome observes 1x
+  steady              30s - 5m30s  30/min  <- 3 k6 browser users, about 12 journeys
 Thresholds: response_time {"p95_ms":800,"p99_ms":1500}, business_success >= 99%, http errors <= 1%
 Load counted as reached when >= 90% of target and <= 5% dropped.
 ```
@@ -605,7 +613,17 @@ thresholds:
 ```
 Set at least one of `p95_ms`, `p99_ms`, `avg_ms`. The AI never changes these values.
 
-### 10.2 The real user in Chrome: `browser_observation`
+### 10.2 The real users in the browser: `browser_observation`
+
+| Work | Who does it |
+|---|---|
+| Discover, prepare, validate and investigate a journey | Claude in Chrome, always |
+| Measure during baseline and load in a **load test** | k6 browser: the default in new load profiles |
+| Measure in stress, spike, custom and mixed tests, and in older load profiles | Claude in Chrome, one user |
+
+A profile without a `driver` line uses Claude in Chrome. The tool never switches the driver by itself.
+
+#### Claude in Chrome (`driver: claude_in_chrome`)
 ```yaml
 browser_observation:
   enabled: true             # false = no Chrome, k6 only
@@ -620,6 +638,40 @@ browser_observation:
 Each browser observation costs AI tokens. Keep `journeys_per_phase` at 1 unless you need more.
 Each baseline journey also creates **one more real record** (for example one order). A profile without
 `baseline_journeys` uses 1.
+
+#### k6 browser users: the default in new load profiles
+
+```yaml
+browser_observation:
+  driver: k6_browser        # without this line: claude_in_chrome
+  browser_users: 3          # 1-5 users, each starts one journey per minute
+  observe_during: [steady]
+  # baseline_journeys: 3    # default 3 with k6_browser
+```
+
+The runner then starts hidden Chromes itself, with a temporary profile, never your own Chrome. They do the same saved steps from
+`chrome.md`, first without load and then during it. You click nothing. The report shows the median, the slowest and the number of journeys, and one
+journey that cannot finish means FAIL. It calls a step slower only with at least 3 good journeys without load and 5 during it.
+
+**What is a first visit?** The first time a browser opens a website, it downloads all pictures, styles and programs. That is slow. The browser
+keeps these files, so the next visit is faster. Most of your customers have been on the site before. So every browser user first makes one
+visit that is not measured, before the baseline and again before the load. It signs in and does the saved steps, but stops before the step
+that creates data (`commits: true`). The report shows its time separately. If a first visit fails, no load is sent. Between its journeys a
+user keeps the downloaded files; cookies and stored data are removed.
+
+**Why does the baseline wait?** During load, each user starts one journey per minute. In a pause of about a minute a server may close the
+connection to the browser, and opening it again takes time. If the baseline had shorter pauses, its connections would still be open. The test
+would then look slower during load, although the load did not cause it. So the baseline waits a minute too, and takes up to 55 s longer. It looks as
+if nothing happens; that is normal. If the waits still differ clearly, the report warns and does not call slower third-party time a slowdown.
+
+- **They need `journeys/<journey>/browser-login.js`**, which tells them how to sign in. If it is missing or not approved, the plan says
+  `browser sign-in NOT READY` and the test does not start. Type `/prepare_journey <journey> --project <project>`: the AI writes it. You read it and approve it with
+  `npm run perf -- approve-browser-login <journey> --by <name> --project <project>`. Passwords stay in `.env`.
+- Every browser journey creates one more real record and counts toward `max_journeys_per_minute`. The plan before "Start test" shows how many.
+- If the test computer is too busy (80% CPU on average), the report says so and compares no times. A step or journey that only took
+  too long is then INCONCLUSIVE, an error of the app is still FAIL.
+- If a browser crashes, or a result is missing, the test is INCONCLUSIVE, never PASS.
+- They work only in load tests with a duration (options A and B). For options C and D set `driver: claude_in_chrome`.
 
 ### 10.3 When the load counts as reached: `load_tolerance`
 ```yaml
@@ -649,7 +701,8 @@ live_summary_every: 30s
 ## 11. Step 5: Run the test
 
 After you choose **Start test**, Claude runs the steps below. You are needed for two things:
-- **Click Claude's new Chrome tab once** each time it opens: for the baseline, and again during the load (see 11.2).
+- **Only with `driver: claude_in_chrome`: click Claude's new Chrome tab once** each time it opens: for the baseline, and again during
+  the load (see 11.2). With the k6 browser users there is nothing to click.
 - **Decide if the baseline fails.** Claude then stops and asks you; it does not start the load by itself.
 
 ### 11.1 Prechecks
@@ -671,11 +724,14 @@ If the profile, environment, journey files, test data or `lib/perf.js` change af
 message names the changed file; run the precheck again.
 
 ### 11.2 Baseline without load
-Before the load starts, Chrome does the same journey once without load (`baseline_journeys`). The report then shows, per
+Before the load starts, the same journey is done without load (`baseline_journeys`): 3 times by the k6 browser users, or once by Claude in
+Chrome. The report then shows, per
 step, the time without load next to the time during load. It never changes the verdict. If the baseline fails, Claude shows
 you the failed step and asks; it does not repeat it and does not start the load by itself.
 
-**Click Claude's new tab once when it opens, for the baseline and again during the load.** Claude cannot put its own tab
+With the k6 browser users there is a pause of about a minute after the first visits ([why](#k6-browser-users-the-default-in-new-load-profiles)).
+
+Only with Claude in Chrome: **click Claude's new tab once when it opens, for the baseline and again during the load.** Claude cannot put its own tab
 in front. Then leave Chrome alone: not minimised, not covered by another window, no other tab in front. Chrome slows a
 page in the background, so the report marks such a step "tab was in the background, not reliable" and gives it no ratio.
 The verdict does not change.
@@ -828,6 +884,7 @@ The repository forces LF line endings (`.gitattributes`). Do not change this. On
 | `not approved by a human yet` | Step 1 not approved | run `/discover_journey` and approve |
 | `never validated: run journey preparation` | Step 2 not done | run `/prepare_journey <journey> --project <project>` |
 | `journey files changed since validation: re-validate` | `.k6.js` or `.chrome.md` edited | run `/prepare_journey <journey> --project <project>` |
+| `browser sign-in NOT READY` / `FAIL browser sign-in` | the k6 browser users have no approved `browser-login.js` | the message says what is missing: `/prepare_journey <journey> --project <project>` writes it, you approve it. Or set `driver: claude_in_chrome` yourself |
 | `missing --project <name>` / `unknown project` | the command does not say which project | add `--project <project>`; the message lists the projects |
 | `... is not inside project ...` | the profile belongs to another project | use a profile from the project you named |
 | `browser_observation.observe_during has unknown phase(s)` | wrong phase name | use a name listed in the plan |
@@ -840,7 +897,7 @@ The repository forces LF line endings (`.gitattributes`). Do not change this. On
 
 ## 16. Rules the tool always follows
 
-- Chrome is driven only by Claude in Chrome. No Playwright, Puppeteer or Selenium.
+- Your own Chrome is driven only by Claude in Chrome. The k6 browser users have their own hidden browsers. No Playwright, Puppeteer or Selenium.
 - The AI never chooses or changes load, durations, thresholds or observation settings.
 - No automatic retries or self-fixing during a test.
 - No load and no Chrome when a precheck fails.
@@ -906,6 +963,7 @@ npm run -s perf -- validate profiles/order_creation/load.yaml --project acme
 | `journeys/order_creation/journey.yaml` | Step 1 |
 | `journeys/order_creation/k6.js` | Step 2 |
 | `journeys/order_creation/chrome.md` | Step 2 |
+| `journeys/order_creation/browser-login.js` | Step 2 (you approve) |
 | `journeys/order_creation/validation.json` | Step 2 |
 | `recommendations/order_creation/` | Step 3 (optional) |
 | `recommendations/critical-flows.md` | Step 3 (optional, with `--repo`) |
@@ -955,7 +1013,7 @@ Run artifacts in `runs/<id>/` (the baseline has its own folder, `runs/<id>-basel
 If you change files in `.claude/agents/`, restart Claude Code: agents load at session start.
 
 ### 18.5 Limits (v0.1)
-- The real-user observation is one Chrome browser on the tester's machine. Its timings include that
+- The browsers that are measured run on the tester's machine. Its timings include that
   machine's network.
 - Chrome clicks are done by page JavaScript (`element.click()`), which fires the same handlers as a user
   click. Typed input uses native value setters plus input/change events.

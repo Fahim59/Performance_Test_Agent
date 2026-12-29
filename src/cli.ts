@@ -12,7 +12,10 @@ import { runTest } from "./run/runner.js";
 import { watch, statusLine } from "./run/watch.js";
 import { runSmoke, validationVerdict, type SmokeResult, type ValidationVerdict } from "./run/smoke.js";
 import { precheck, precheckInputs, journeyValidationStatus } from "./precheck.js";
-import { baselineId, baselineJourneys, baselineTime, doesNotFit, notARun, prepareBaseline, readBaseline, runBlocked } from "./baseline.js";
+import { baselineId, baselineJourneys, baselineTime, doesNotFit, notARun, prepareBaseline, readBaseline, runBlocked, takeBaseline } from "./baseline.js";
+import { approveBrowserLogin, browserLoginMissing, browserLoginStatus } from "./browser/login.js";
+import { isK6Browser, plannedJourneys } from "./browser/pace.js";
+import { visitText } from "./browser/users.js";
 import { summarize, describeLoad } from "./report/summarize.js";
 import { compareRunIds } from "./report/compare.js";
 import { writeReport, observationSentence } from "./report/render.js";
@@ -39,6 +42,7 @@ Profiles
   plan <profile.yaml>                           print the generated k6 options JSON
 Journeys
   lint-journey <journey>                        check journey record, k6 script and Chrome steps
+  approve-browser-login <journey> --by <name>   k6 browser users: record that a human read and approved browser-login.js
   validation-status <journey>                   last validation passed and k6.js / chrome.md unchanged since (read only)
   chrome-dry-run <journey> [--env <name>] [--all]
                                                 Chrome steps up to (not incl.) the first commits: true step; every step
@@ -52,7 +56,8 @@ Runs
   precheck <profile.yaml> [--run-id <id>]       environment, test data, journey validation, 1 API smoke journey
   new-run-id <profile.yaml>                     print a fresh run id
   baseline <profile.yaml> --run-id <id>         after precheck, before run: prepare runs/<id>-baseline/ (the same Chrome journey
-                                                without load; browser_observation.baseline_journeys, 0 = off)
+                                                without load; browser_observation.baseline_journeys, 0 = off).
+                                                With driver k6_browser it also does the journeys (hidden, no observer)
   baseline-check <run-id> [<profile.yaml>]      print each baseline step; exit 0 when complete, 3 when not (ask the human);
                                                 with the profile: also 3 when Chrome would not fit into the observed phase
   run <profile.yaml> --run-id <id> [--without-baseline] [--chrome-may-not-fit]
@@ -166,6 +171,8 @@ async function main() {
         .replace(/^environment: .*$/m, `environment: ${env}`);
       writeFileSync(target, text, "utf8");
       console.log(`created: ${target}`);
+      const missing = type === "load" ? browserLoginMissing(journey) : null;
+      if (missing) console.log(`WARN ${missing}`);
       return;
     }
     case "validate": {
@@ -184,7 +191,7 @@ async function main() {
       console.log("Phases:");
       for (const ph of tl.phases) {
         const rate = ph.rate_from === ph.rate_to ? `${ph.rate_to}${u}` : `${ph.rate_from}->${ph.rate_to}${u}`;
-        const obs = b.observePhases.includes(ph.name) ? `  <- Chrome observes ${p.browser_observation.journeys_per_phase}x` : "";
+        const obs = b.observePhases.includes(ph.name) ? isK6Browser(p) ? `  <- ${p.browser_observation.browser_users} k6 browser user${p.browser_observation.browser_users === 1 ? "" : "s"}, about ${plannedJourneys(b)} journeys` : `  <- Chrome observes ${p.browser_observation.journeys_per_phase}x` : "";
         console.log(`  ${ph.name.padEnd(16)} ${formatDuration(ph.start_s).padStart(6)} - ${formatDuration(ph.end_s).padEnd(6)} ${rate}${obs}`);
       }
       const t = p.thresholds;
@@ -220,6 +227,17 @@ async function main() {
       for (const w of [...cl.warnings, ...lintK6Warnings(j)]) console.log(`WARN  ${w}`);
       if (problems.length) fail(`Journey "${j}" has problems:\n  - ${problems.join("\n  - ")}`, 2);
       console.log(`OK  journey ${j}: record approved, ${cs.ok ? cs.value.steps.length : 0} Chrome steps, k6 script lint clean`);
+      return;
+    }
+    case "approve-browser-login": {
+      const j = args[0] ?? fail("usage: approve-browser-login <journey> --by <name>");
+      const by = arg("by", args) ?? fail("approve-browser-login needs --by <name of the human who read the file>");
+      try {
+        approveBrowserLogin(j, by);
+      } catch (e) {
+        fail((e as Error).message, 2);
+      }
+      console.log(`OK  journey ${j}: browser sign-in ${browserLoginStatus(j).detail}`);
       return;
     }
     case "validation-status": {
@@ -359,6 +377,15 @@ async function main() {
       const id = baselineId(runId);
       const commits = plan.steps.some((s) => s.commits);
       console.log(`Baseline plan: ${paths.runFile(id, "chrome-plan.json")} (${plan.steps.length} steps, no load${commits ? ", each journey creates one real record" : ""})`);
+      if (isK6Browser(b.profile)) {
+        console.log(`The k6 browser users do their first visit, one after the other, then ${baselineJourneys(b.profile)} journeys without load. Each user waits about a minute before its journey, as during load...`);
+        const r = await takeBaseline(b, runId);
+        for (const v of r.first_visits ?? []) console.log(`  first visit of user ${v.user}: ${visitText(v)}`);
+        for (const v of r.first_visits ?? []) if (v.error) console.log(`  page text and picture, if the page answered: ${paths.runFile(baselineId(runId), "observations")} (first-visit-${v.user}.*)`);
+        console.log(`Browser users ${r.state}: ${r.started} of ${r.planned} journeys started${r.error ? ` (${r.error})` : ""}. Load machine CPU ${r.machine?.cpu_avg_percent ?? "?"}% on average.`);
+        console.log(`NEXT: baseline-check ${runId} ${args[0]} --project ${project}`);
+        return;
+      }
       console.log(`NEXT: run the chrome-observer with project=${project} run_id=${id} obs_id=baseline-1 phase=baseline journeys=${baselineJourneys(b.profile)} mode=baseline, then: baseline-check ${runId} ${args[0]} --project ${project}`);
       return;
     }
@@ -372,7 +399,8 @@ async function main() {
       const problem = r.invalid ?? r.incomplete;
       console.log(problem ? `BASELINE FAILED: ${problem}. Do not start load and do not repeat it: show this to the human and ask` : `BASELINE COMPLETE run-id: ${runId}`);
       const time = baselineTime(r);
-      if (time) console.log(`Chrome needed ${Math.round(time.setup_s)}s to start and ${Math.round(time.journey_s)}s for the journey`);
+      if (time && r.list.some((o) => o.mode === "k6_browser")) console.log(`The longest browser journey took ${Math.round(time.journey_s)}s`);
+      else if (time) console.log(`Chrome needed ${Math.round(time.setup_s)}s to start and ${Math.round(time.journey_s)}s for the journey`);
       const late = !problem && args[1] ? doesNotFit(bundleOrExit(args[1]), runId) : null;
       if (late) console.log(`CHROME DOES NOT FIT: ${late}. Do not start load: show this to the human and ask`);
       process.exit(problem || late ? 3 : 0);
@@ -384,7 +412,9 @@ async function main() {
       const blocked = runBlocked(b, profileArg(args[0]), runId, args.includes("--without-baseline"), args.includes("--chrome-may-not-fit"));
       if (blocked) fail(blocked, 3);
       const code = await runTest(b, runId);
-      console.log(`run ${runId} finished, k6 exit code ${code}`);
+      const none = !existsSync(paths.runFile(runId, "k6.log"));
+      console.log(none ? `run ${runId}: NO LOAD WAS SENT. ${summarize(runId).browser_users?.error ?? ""}` : `run ${runId} finished, k6 exit code ${code}`);
+      if (none) process.exitCode = 3;
       return;
     }
     case "watch": {

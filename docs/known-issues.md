@@ -20,7 +20,57 @@ Small problems that are known and not fixed. As far as we know, none of them giv
 - The last step ends when the final result is visible. If that step is marked `setup`, its time, like that of every setup
   step, does not count toward `browser_journey_max_seconds`.
 
+## k6 browser users (`driver: k6_browser`)
+
+- If the runner itself is killed (not k6, not a normal stop), its hidden Chromes and the folder `perf-browser-*` in the temp folder can stay
+  behind. Nothing is closed later by itself, because only the runner that started them knows them. Unlikely.
+- k6 0.53 has no real mouse or keyboard here: the saved steps click and type by script, the same way as with Claude in Chrome.
+- The first visit stops before the first step marked `commits: true`. What only that step or a later page downloads is still new in each user's
+  first journey: every baseline journey, but only some during load. The report gives the size on both sides and warns when it differs
+  clearly. Without a marked step only the start page is opened, because nobody knows which step creates data. Low.
+- The first page of a first visit may take 60 s, whatever the step says; measured journeys keep the limit of the step. A first page over 20 s
+  gets a note in the report.
+- The list of files still loading (page text of a failure) names scripts, stylesheets and pictures of the page. A call that a script has
+  open, and a file that another file asks for, is not in it. Low.
+- During load a user's first journey comes later than a minute after its first visit (warm-up and settling). Later ones have the same wait as without
+  load, and the report compares medians. With very few journeys during load the waits can differ; the report then warns.
+- Slow first visits can make the baseline wait longer. No baseline journey starts before all first visits are over, so when a later user's visit is
+  slow, an earlier user waits longer than the planned minute (seen once: 75 s instead of about 60 s). It cannot wait clearly shorter. The report
+  warns when the typical wait then differs by more than 5 s from the wait during load. Low.
+- When the waits differ, only third-party time is set apart. Time of the app itself is still compared, although a server can close an idle
+  connection to the app too. Opening it again could then look like a slowdown of the app. The report does warn that the waits differed. Low.
+- The first visits call third-party services too, as far as their steps do. Low.
+- The downloaded size counts only hosts that tell the page about it: the site itself always does, an API or a map on another host often does not. Low.
+- Cookies, localStorage, sessionStorage and IndexedDB are removed between the journeys of a user. Not removed: service workers and their
+  caches (a returning customer has them too), and what a frame of another site stored. After a journey whose page froze, IndexedDB can stay. Low.
+- An app that empties the whole sessionStorage and then opens a new document in the same journey loses its localStorage there, except the sign-in. Low.
+- When a browser crashes, its user cannot get a new one: a new browser would be a first-time visitor. Its other journeys are broken off too,
+  and the run is INCONCLUSIVE. Low.
+- `compare` does not say when one run had returning customers and the other, older one first-time visitors. Medium for runs from before the first visits.
+- A browser user signs in again only when its session is 10 minutes old. If an app's token lives shorter than that, a later journey ends at
+  its first step and counts as a failed customer (FAIL). The failure screenshot then shows the sign-in page. Unlikely: few tokens live that short.
+- The time of the first page open is usually a range, as with Claude in Chrome, so it gets no ratio.
+- With fewer browser users than baseline journeys (for example `browser_users: 1` and 3 baseline journeys), a journey longer than its minute makes the
+  baseline skip a start. The baseline then counts as failed every time. Use as many users as baseline journeys. Low.
+- A run with `browser_journey_max_seconds` is FAIL when a journey took longer, also when the load machine was too busy; the report says both. Low.
+- `compare` does not say that two runs used different browser drivers, or that the load machine was too busy in one of them. Medium
+  when a profile was switched between the two runs.
+- The runner knows the passwords and what the browser users got at sign-in, and removes exactly those values. A token that the app fetches
+  by itself later, or that `k6.js` gets, is only hidden when it looks like one (`Bearer ...`, a JWT, `token=...`). Medium for apps that renew
+  a token in the page; it would have to appear in an error or a page text to be written at all.
+- A text that has 6 characters in common with a password or token is hidden as `[secret]` too, and no failure screenshot is taken while the
+  page shows it. Low.
+- When the load machine was too busy, a step that timed out is FAIL only when the server answered with HTTP 500 or higher during it. An error
+  that the page only shows as text gives INCONCLUSIVE. Low.
+- If the list of processes cannot be read, the temporary profile stays in the temp folder and the report does not say so. Very low on
+  Windows. On macOS the clean-up is not tested and probably does not find Chrome.
+- Now and then the first step of a journey is marked "tab was in the background" although the browser is hidden (1 of 7 in the local run).
+  That sample is left out of the median.
+
 ## Not yet proven
+
+- The k6 browser users have run against one real app so far (sign-in, first visits, baseline and load). Other kinds of sign-in, and how their
+  times compare with those of Claude in Chrome, are not proven yet.
 
 - A comparison of the baseline with the load, made with the shared page script (one script per page, short steps), has not
   been seen on a real site yet. In the one real load run with it, the site stopped answering in time and the browser

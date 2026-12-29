@@ -42,6 +42,11 @@ export interface AssembledObservation {
   dry_run?: boolean;
   stopped_before?: string | null;
   failed_steps?: string[];
+  /** k6 browser users only: which user did the journey, and whether its browser closed or crashed. */
+  user?: number;
+  browser_gone?: boolean;
+  /** What the browser downloaded in the journey, from hosts that tell it. */
+  downloaded_kb?: number;
 }
 
 function parse(o: unknown): any {
@@ -94,6 +99,9 @@ export function assembleObservation(raw: RawObservation, plan: Pick<ChromePlan, 
     error: toolingError ?? (bad ? (bad.error ?? (bad.result === "not_run" ? `step ${bad.id} not run (no record returned)` : bad.result)) : null),
     screenshot: raw.screenshot ?? null,
     tool_calls: raw.tool_calls,
+    ...(typeof raw.user === "number" ? { user: raw.user } : {}),
+    ...(raw.browser_gone === true ? { browser_gone: true } : {}),
+    ...(typeof raw.downloaded_kb === "number" ? { downloaded_kb: raw.downloaded_kb } : {}),
     ...(dry
       ? { dry_run: true, stopped_before: plan?.stopped_before ?? null, failed_steps: steps.filter((s) => s.result !== "ok" && s.result !== "not_run").map((s) => s.id) }
       : {}),

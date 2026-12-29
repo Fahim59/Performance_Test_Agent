@@ -2,9 +2,10 @@ import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { paths, ensureDir } from "../util/paths.js";
 import { formatDuration } from "../util/duration.js";
 import { finalVerdict, finished, ranOutsideLoad, resultText, type ReportData } from "./summarize.js";
-import { renderSummaryHtml, splitCells, callCells, hasBackground, hasSplit, hasRange, BACKGROUND_NOTE, SPLIT_HEAD, SPLIT_NOTE, CALLS_NOTE, RANGE_NOTE } from "./summary.js";
+import { renderSummaryHtml, splitCells, callCells, hasBackground, hasSplit, hasRange, BACKGROUND_NOTE, SPLIT_HEAD, STEP_HEAD, SPLIT_NOTE, CALLS_NOTE, RANGE_NOTE } from "./summary.js";
 import { measuredText, stepTime } from "../chrome/duration.js";
 import { BASELINE_HEAD, baselineCells, baselineGroups, baselineNotes } from "./baseline.js";
+import { browserUserNotes, firstVisitTexts, machineText, stepRows, visitorText, vitalsText } from "./browser.js";
 import { STATEMENT_TITLE, customerStatement } from "./statement.js";
 import { renderTechnicalHtml } from "./technical.js";
 
@@ -19,6 +20,10 @@ export function observationSentence(d: ReportData): string {
   const o = d.observations;
   const skipped = o.skipped.length ? `, ${o.skipped.length} skipped because the target load was not reached` : "";
   const outside = o.list.filter(ranOutsideLoad).length;
+  if (d.browser_users) {
+    const load = `${outside ? `, ${outside} of them not during the load` : o.total ? ", during the load" : ""}. k6 also ran ${d.load.journeys_started} journeys without a browser`;
+    return `Based on **${o.total} browser journey${o.total === 1 ? "" : "s"}** (${o.complete} complete, ${o.incomplete} incomplete${o.skipped.length ? "; not started in one phase because the target load was not reached" : ""}) of ${d.browser_users.users} k6 browser user${d.browser_users.users === 1 ? "" : "s"}${load}.`;
+  }
   const load = o.list.length > outside
     ? `, alongside ${d.load.journeys_started} k6 journeys${outside ? ` (${outside} browser observation${outside === 1 ? "" : "s"} outside the load)` : ""}`
     : `${outside ? ", not during the load" : ""}. k6 ran ${d.load.journeys_started} journeys`;
@@ -108,7 +113,21 @@ export function renderMarkdown(d: ReportData): string {
       o.failure_cause ? `${o.failure_cause}: ${o.error ?? ""}` : "",
     ]),
   );
-  const obsSteps = d.observations.list
+  const users_ = d.browser_users
+    ? [
+        "**Steps of all browser journeys during load** (median, slowest, number of journeys)",
+        table(STEP_HEAD, stepRows(d, (ms) => `${ms}ms`)),
+        `_${SPLIT_NOTE}_`,
+        visitorText(d),
+        firstVisitTexts(d).length ? `**First visit**\n\n${firstVisitTexts(d).join(" ")}` : "",
+        machineText(d),
+        vitalsText(d),
+        browserUserNotes(d).map((n) => `- ${n}`).join("\n"),
+        "Every journey step by step: `report-data.json` in the run folder. Below are only the journeys that did not finish.",
+      ].filter(Boolean).join("\n\n") + "\n\n"
+    : "";
+  const obsSteps = users_ + d.observations.list
+    .filter((o) => !d.browser_users || !finished(o))
     .map(
       (o) =>
         `**${o.obs_id} steps**\n\n` +
@@ -153,6 +172,7 @@ export function renderMarkdown(d: ReportData): string {
     load_model: d.load_model,
     journey_table: journeyTable,
     observed_journey: d.observed_journey ?? "none (Chrome disabled)",
+    observer: d.browser_users ? "k6 browser users" : "Claude in Chrome",
     charts: "_Charts: see technical.html in this folder._",
     threshold_table: thresholdTable,
     overall_table: overall,

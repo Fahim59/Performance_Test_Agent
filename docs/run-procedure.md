@@ -12,6 +12,10 @@ All runner output is compact; do not re-read files the runner already summarised
    (phases, rates, observed phases, thresholds, load tolerance, warnings). Always repeat the `baseline:` warning when it
    is there: each baseline journey creates one more real record, on top of the load, the precheck and the observations.
    Always repeat the `Chrome tab:` warning too: only the human can put Claude's tab in front.
+   With `driver: k6_browser` there is no such warning. Repeat the lines `browser users:`, `first visits:`, `extra records:`,
+   `baseline time:`, `extra third-party calls:` and `extra sign-ins:` instead, before you ask for "Start test".
+   `browser sign-in NOT READY`: show that line, say what is missing and how to create it, and stop. Do not ask for "Start test" and
+   do not change the `driver`; that is the human's choice.
 4. Ask the human with AskUserQuestion: "Start <type> test for <j> (project <project>) with this plan against <base_url>?"
    Options: "Start test", "I will edit the profile first", "Cancel".
    - Never pick or change load, thresholds or observation settings yourself. If the human tells you values
@@ -23,12 +27,18 @@ All runner output is compact; do not re-read files the runner already summarised
 - Prints PASS/FAIL per check and `PRECHECK PASSED run-id: <id>`.
 - Any FAIL: show the failing lines, stop. Do not start k6. Do not open Chrome. Do not try to fix the
   environment or the journey.
+- `FAIL browser sign-in` (only `driver: k6_browser`): show the human `projects/<project>/journeys/<j>/browser-login.js` and what the line says.
+  Only after their explicit yes to this file: `npm run -s perf -- approve-browser-login <j> --by <their name> --project <project>`,
+  then a new precheck. A missing file: `/prepare_journey <j> --project <project>` writes it. Never switch the `driver` instead.
 
 The last line says whether a baseline comes next. No `NEXT: baseline` line (Chrome is off, or `baseline_journeys: 0`): go to step 3.
 
-### Baseline: the same Chrome journey without load
+### Baseline: the same browser journey without load
 So the report can say how much slower each step was during load. It never changes the verdict.
 1. `npm run -s perf -- baseline projects/<project>/profiles/<j>/<type>.yaml --run-id <id> --project <project>`
+   With `driver: k6_browser` this command does the journeys itself, in hidden browsers (Bash `timeout: 600000`). It looks idle for
+   about a minute after the first visits: the users wait as long as between two journeys during load. Skip 2: no
+   observer and nothing to click.
 2. Spawn the `chrome-observer` agent with the prompt values it prints (`run_id=<id>-baseline obs_id=baseline-1
    phase=baseline journeys=<n> mode=baseline`) and wait until it has finished. k6 must not run yet.
    Tell the human at once: "Click Claude's new tab once, then leave Chrome alone until I say it is done."
@@ -59,6 +69,14 @@ with the same kind of message: ask in the same way.
      `project=<project> run_id=<id> obs_id=<p>-1 phase=<p> journeys=<n> mode=load`. One observer at a time; if one is still
      running, do not start another: tell the human the phase was not observed because the observer was busy.
      Tell the human at once to click Claude's new tab once and then leave Chrome alone.
+   - `BROWSER_FIRST_VISIT` (only `driver: k6_browser`): a browser user did its first visit, before the load. These lines come before the
+     first `PHASE_START`, so the load starts up to about a minute later than `RUN_START`. Relay as one short line.
+   - `LOAD_NOT_STARTED`: a first visit failed, so k6 was not started and no load was sent. Show the exact reason and stop. Never start it again.
+     What the page showed is in `observations/first-visit-<user>.page.txt` and `.png`; for a failed journey in `<obs_id>.page.txt` and `.png`.
+     There is no picture when the page showed a secret. The text ends with the files still loading and the slowest finished ones.
+   - `BROWSER_USERS_START`, `BROWSER_JOURNEY`, `BROWSER_SKIP`, `BROWSER_USERS_END`, `BROWSER_ERROR` (only `driver: k6_browser`):
+     relay as one short line each. The runner does these journeys itself: never spawn the observer, never start them again.
+     The load goes on when the browser users fail, and the report says so.
    - `OBSERVATION_SKIPPED`: tell the human the target load was not reached, so Chrome was skipped.
    - `K6_ERROR`: relay once. Do not restart k6.
    - `RUNNER_LOST`: the runner died. Tell the human at once, and that k6 may still be sending load. Do not restart

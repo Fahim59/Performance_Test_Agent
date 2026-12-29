@@ -2,6 +2,7 @@ import { inBackground, leastMs, stepRange } from "../chrome/duration.js";
 import { baselineGroups, type Parts, type Side } from "./baseline.js";
 import { finalVerdict, finished, phasesOf, ranOutsideLoad, stuckAt, type Observation, type ObservationStep, type ReportData } from "./summarize.js";
 import { MIN_SPLIT_MS, human, secs } from "./summary.js";
+import { browserGone, busyInBaseline, busyInLoad, enoughSamples, inLoadJourneys, loadSides, stuckCustomers, stuckText, unevenWaits, waitText } from "./browser.js";
 
 /**
  * The answer under the verdict: what did the customer feel, and where did the time go? At most two sentences, written
@@ -12,6 +13,7 @@ import { MIN_SPLIT_MS, human, secs } from "./summary.js";
 /** A step counts as slower for the customer only when it grew by at least this many ms AND this many percent. */
 export const SLOWER_MIN_MS = 300;
 export const SLOWER_MIN_PERCENT = 20;
+export const isSlower = (base_ms: number, diff_ms: number): boolean => diff_ms >= SLOWER_MIN_MS && diff_ms * 100 >= base_ms * SLOWER_MIN_PERCENT;
 /** A part of the step is named only when it makes up at least this much of the extra time (or of one step's time). */
 export const PART_MIN_PERCENT = 60;
 
@@ -41,6 +43,7 @@ const places = (phases: string[]) => list(phases.map(human));
 function notMeasured(d: ReportData): string {
   const o = d.observations;
   if (!d.observed_journey) return "Chrome was switched off";
+  if (d.browser_users && !o.list.length) return o.skipped.length ? "the browser users did not start because the planned load was not reached" : `no browser journey was recorded${d.browser_users.error ? ` (${d.browser_users.error})` : ""}`;
   if (!o.list.length) return o.skipped.length ? "Chrome was skipped because the planned load was not reached" : "no Chrome journey was recorded";
   if (o.list.every(ranOutsideLoad)) {
     const s = o.list.map(stuckAt).find((x) => x);
@@ -68,8 +71,16 @@ export function customerStatement(d: ReportData): string {
   const stuck = all.filter((o) => !ranOutsideLoad(o)).flatMap((o) => stuckAt(o) ?? []);
   if (stuck.length) {
     const s = stuck[0];
-    const what = s.result === "timeout" ? `${human(s.id)} did not show its result${s.max_wait_ms ? ` within ${secs(s.max_wait_ms)}` : ""}` : s.result === "failed" ? `${human(s.id)} failed` : `the expected result did not appear after ${human(s.id)}`;
+    const what = stuckText(s);
     const before = (d.baseline?.list ?? []).some((o) => stuckAt(o)?.id === s.id);
+    if (d.browser_users) {
+      const c = stuckCustomers(inLoadJourneys(d))!;
+      const at = [...new Set(stuck.flatMap(phasesOf))];
+      return sentences(`${c.stuck} of ${c.of} customer${c.of === 1 ? "" : "s"} could not finish: ${c.what} ${at.length ? `during load (${places(at)})` : "after the load had ended"}`, [
+        `cause not established${before ? `, and ${human(s.id)} fails without load too` : ""}`,
+        busyInLoad(d) && "the load machine was too busy, so the time limit may have been missed because of it",
+      ]);
+    }
     return sentences(`The customer could not finish: ${what} ${phasesOf(s).length ? `during load (${places(phasesOf(s))})` : "after the load had ended"}`, [
       `cause not established${before ? ", and this step fails without load too" : ""}`,
       stuck.length > 1 && `${stuck.length} of ${all.length} Chrome journeys got stuck`,
@@ -81,11 +92,29 @@ export function customerStatement(d: ReportData): string {
   const usable = all.filter((o) => finished(o) && reliable(o).length);
   if (!usable.length) return sentences(`The customer's experience during load was not measured: ${notMeasured(d)}`, ["the other results come from simulated customers only"]);
 
+  const tooBusy = busyInLoad(d);
+  if (tooBusy) return sentences("The customers could finish during load, but how long they waited is not known", [tooBusy]);
+
   const seen = new Set(usable.flatMap((o) => reliable(o).flatMap(phasesOf)));
   const missed = [...new Set([...all.map((o) => o.phase_requested), ...d.observations.skipped.map((s) => s.phase)])].filter((p) => p && !seen.has(p));
   const missedNote = missed.length > 0 && `${list(missed.map(human))} was not measured`;
 
+  const gone = all.filter(browserGone).length;
+  const lost = d.browser_users?.lost ?? 0;
+  const goneNote = lost ? `the results of ${lost} more journey${lost === 1 ? " are" : "s are"} missing, so it is not known whether every customer could finish` : gone > 0 && `${gone} more ${gone === 1 ? "journey was" : "journeys were"} broken off because the browser closed or crashed`;
+
   // 3. Nothing to compare with.
+  const badBaseline = busyInBaseline(d);
+  if (d.browser_users && (badBaseline || !d.baseline?.list.length)) {
+    const rows = loadSides(d, secs).filter((r) => r.kind === "measured" && r.side.ms !== null).sort((a, b) => b.side.ms! - a.side.ms!);
+    const r = rows[0], p = r?.side.parts;
+    const split = p ? mainPart(p, r.side.ms!) : undefined;
+    const where = !r || r.side.ms! < MIN_SPLIT_MS ? "" : split ? `, mostly in ${split[0]} (${secs(split[1])})` : split === null ? ", and no single part explains it" : "; where its time went is not known";
+    return sentences(r ? `The slowest measured step during load was ${human(r.id)} with ${r.side.samples > 1 ? "a median of " : ""}${r.side.text}${where}` : "The customers could finish during load, but no step has an exact time", [
+      badBaseline ? `this was not compared with the times without load, because ${badBaseline}` : "this was not compared with a run without load",
+      goneNote,
+    ]);
+  }
   if (!d.baseline?.list.length) {
     const ran = usable.flatMap(reliable);
     const exact = ran.filter((s) => !stepRange(s)).sort((a, b) => leastMs(b) - leastMs(a));
@@ -108,16 +137,24 @@ export function customerStatement(d: ReportData): string {
     const ids = rows.filter((r) => r.diff_ms === null && (r.load.why ?? r.base.why) === why).map((r) => r.id);
     return ids.length > 0 && `${steps(ids)} could not be compared, because ${WHY[why](new Set(ids).size > 1)}`;
   });
-  notes.push(missedNote);
+  const w = unevenWaits(d), apart = compared.filter((r) => r.uneven && isSlower(r.base.ms!, r.diff_ms!)).map((r) => r.id);
+  if (w && apart.length) notes.push(`${steps(apart)} took longer in third-party services, but that is not called a slowdown: ${waitText(w)}`);
+  notes.push(missedNote, goneNote);
   if (!compared.length) return sentences("It is not known whether the customer waited longer during load than without load", notes);
 
   // 4 and 5. The step that grew most, and which part grew.
-  const slower = compared.filter((r) => r.diff_ms! >= SLOWER_MIN_MS && r.diff_ms! * 100 >= r.base.ms! * SLOWER_MIN_PERCENT).sort((a, b) => b.diff_ms! - a.diff_ms!)[0];
-  const chance = (rs: typeof compared) => (rs.some((r) => r.base.samples === 1 || r.load.samples === 1) ? " (single sample, could be chance)" : "");
+  const slower = compared.filter((r) => !r.uneven && isSlower(r.base.ms!, r.diff_ms!)).sort((a, b) => b.diff_ms! - a.diff_ms!)[0];
+  const chance = (rs: typeof compared) => {
+    if (!d.browser_users) return single(rs);
+    const r = rs.find((x) => !enoughSamples(x.base.samples, x.load.samples));
+    return r ? ` (only ${r.base.samples} good journey${r.base.samples === 1 ? "" : "s"} without load and ${r.load.samples} during it, could be chance)` : "";
+  };
+  const single = (rs: typeof compared) => (rs.some((r) => r.base.samples === 1 || r.load.samples === 1) ? " (single sample, could be chance)" : "");
   if (slower) {
     const { base, load, diff_ms } = slower;
     const grew = base.parts && load.parts ? mainPart({ app: load.parts.app - base.parts.app, third: load.parts.third - base.parts.third, other: load.parts.other - base.parts.other }, diff_ms!) : undefined;
-    return sentences(`${human(slower.id)} was slower during load: ${secs(load.ms)} in ${places(slower.phases)}, ${secs(base.ms)} without load${chance([slower])}`, [
+    const many = d.browser_users ? [load.samples === 1 ? "" : "a median of ", load.samples === 1 ? " (1 journey)" : ` (slowest ${load.slowest_ms === null ? "not known" : secs(load.slowest_ms)}, ${load.samples} journeys)`, ` (${base.samples} journey${base.samples === 1 ? "" : "s"})`] : ["", "", ""];
+    return sentences(`${human(slower.id)} was slower during load: ${many[0]}${secs(load.ms)} in ${places(slower.phases)}${many[1]}, ${secs(base.ms)} without load${many[2]}${chance([slower])}`, [
       grew ? `the extra time went mainly to ${grew[0]} (+${secs(grew[1])}${grew[1] > diff_ms! ? ", while the rest got shorter" : ""})` : grew === null ? "no single part explains it" : "where the extra time went is not known",
       verdict === "PASS" && "the agreed limits were still met",
       ...notes,

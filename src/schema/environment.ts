@@ -46,6 +46,9 @@ export const Environment = z
 export type Environment = z.infer<typeof Environment>;
 
 /** The full URL a health check calls. */
+/** Names of the required variables that hold a secret; a user name alone is none. */
+export const secretNames = (env: { required_env_vars: string[] }): string[] => env.required_env_vars.filter((v) => !/(^|_)(USER|USERNAME|USER_NAME|EMAIL|LOGIN)$/i.test(v));
+
 export function healthCheckUrl(env: Environment, h: HealthCheck): string {
   if (h.url) return h.url.replace(/\{\{\s*([A-Za-z0-9_]+)\s*\}\}/g, (_, k) => env.variables[k] ?? "");
   return env.base_url.replace(/\/$/, "") + h.path;

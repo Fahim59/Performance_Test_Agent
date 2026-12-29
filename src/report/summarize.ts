@@ -3,6 +3,7 @@ import { readBaseline } from "../baseline.js";
 import type { StepSplit } from "../chrome/split.js";
 import { BACKGROUND, inBackground, leastMs, measuredText, measuredTime, stepRange, type MeasuredTime, type StepTime } from "../chrome/duration.js";
 import { customerStatement } from "./statement.js";
+import { browserGone, browserUserNotes, browserUsersOf, busyInLoad, onlyTooLate, stuckCustomers, type BrowserUsersData } from "./browser.js";
 import { existsSync, readFileSync } from "node:fs";
 import { paths, readJson, writeJson } from "../util/paths.js";
 import { phaseAt, type Timeline } from "../phases.js";
@@ -16,6 +17,8 @@ export type Verdict = "PASS" | "FAIL" | "INCONCLUSIVE";
 
 export interface ObservationStep extends StepSplit, StepTime {
   max_wait_ms?: number;
+  /** k6 browser users only: the server answered with this error while the step waited for its result. */
+  http_error?: number;
   id: string;
   kind: "setup" | "measured";
   started_at_ms: number;
@@ -49,6 +52,10 @@ export interface Observation extends Partial<MeasuredTime> {
   failure_cause?: "app" | "tooling" | null;
   /** The page looked for the final result and it was not there. */
   result_missing?: boolean;
+  /** k6 browser users only. */
+  user?: number;
+  browser_gone?: boolean;
+  downloaded_kb?: number;
 }
 
 export interface ReportData {
@@ -99,6 +106,8 @@ export interface ReportData {
     incomplete: string | null;
     list: Observation[];
   } | null;
+  /** Only in runs with the k6 browser users. */
+  browser_users?: BrowserUsersData;
   failed_samples: { check: string; count: number; example: unknown }[];
   k6_errors: string[];
   verdict_proposal: { verdict: Verdict; reasons: string[] };
@@ -161,6 +170,7 @@ export function summarize(runId: string): ReportData {
       groups.set(f.check, g);
     }
 
+  const browserUsers = browserUsersOf(runId, profile, list.length);
   const data: ReportData = {
     run_id: runId,
     journey: profile.test_type === "mixed" ? profile.name : profile.journey,
@@ -204,6 +214,7 @@ export function summarize(runId: string): ReportData {
       list,
     },
     baseline: baselineOf(runId, profile),
+    ...(browserUsers ? { browser_users: browserUsers } : {}),
     failed_samples: [...groups.values()].sort((a, b) => b.count - a.count).slice(0, 5),
     k6_errors: events.filter((e) => e.event === "k6_error").map((e) => e.message).slice(0, 10),
     verdict_proposal: { verdict: "INCONCLUSIVE", reasons: [] },
@@ -297,6 +308,10 @@ export function isBelowSuccessLimit(d: ReportData): boolean {
  * nothing about the system: it limits what the browser timing shows, it does not change the verdict.
  */
 export function browserPhaseNotes(d: ReportData): string[] {
+  if (d.browser_users) {
+    const late = d.observations.list.filter((o) => finished(o) && o.phases_spanned?.some((p) => p !== o.phase_requested)).length;
+    return late ? [`${late} browser journey${late === 1 ? "" : "s"} ended after the load; steps after it do not count as measured during load`] : [];
+  }
   return d.observations.list
     .filter((o) => finished(o) && o.phase_requested && o.phases_spanned?.some((p) => p !== o.phase_requested))
     .map((o) => `browser not fully measured in ${o.phase_requested}: observation ${o.obs_id} ran in ${o.phases_spanned!.join(" and ")}`);
@@ -336,7 +351,7 @@ export function cutOffNote(d: ReportData): string | null {
 /** One plain line saying why the banner is not a clean PASS; for PASS, only the browser coverage note (if any). */
 export function verdictWhy(d: ReportData): string {
   const fv = finalVerdict(d);
-  if (fv.verdict === "PASS") return [...browserPhaseNotes(d), ...browserSlowSteps(d)].join("; ");
+  if (fv.verdict === "PASS") return [...browserPhaseNotes(d), ...browserSlowSteps(d), ...browserUserNotes(d)].join("; ");
   if (fv.downgraded) return fv.why;
   return d.verdict_proposal.reasons.join("; ");
 }
@@ -397,7 +412,7 @@ function stressCapacity(d: ReportData, broken: Set<string>): string | null {
 export function proposeVerdict(d: ReportData): { verdict: Verdict; reasons: string[] } {
   const reasons: string[] = [];
   if (d.state !== "finished" || !d.thresholds.length) {
-    const how = d.state === "stopped" ? `the run was stopped early (k6 exit=${d.k6_exit_code})` : `k6 run did not finish normally (state=${d.state}, exit=${d.k6_exit_code})`;
+    const how = d.k6_exit_code === null && d.browser_users ? `no load was sent: ${d.browser_users.error}` : d.state === "stopped" ? `the run was stopped early (k6 exit=${d.k6_exit_code})` : `k6 run did not finish normally (state=${d.state}, exit=${d.k6_exit_code})`;
     reasons.push(d.thresholds.length ? how : `${how}; no trustworthy summary`);
     if (d.k6_exit_code === 108) reasons.push(`the journey script stopped the run: ${d.k6_errors[0] ?? "no reason logged"}`);
     const cut = cutOffNote(d);
@@ -421,8 +436,17 @@ export function proposeVerdict(d: ReportData): { verdict: Verdict; reasons: stri
   const capacity = stressCapacity(d, new Set(phaseFailures.map((f) => f.phase)));
   if (capacity) reasons.push(capacity);
   const where = (o: Pick<Observation, "phases_spanned">) => (ranOutsideLoad(o) ? " (outside the load)" : "");
-  for (const o of incomplete) reasons.push(`browser observation ${o.obs_id} incomplete (app did not show the expected result): ${o.error ?? (resultMissing(o) ? NO_RESULT : "a step failed")}${where(o)}`);
-  for (const o of toolingFailed) reasons.push(`browser observation ${o.obs_id} incomplete because of a browser tooling error, says nothing about the app: ${o.error ?? ""}${where(o)}`);
+  if (d.browser_users) {
+    for (const [list, at] of [[incomplete.filter((o) => !ranOutsideLoad(o)), ""], [incomplete.filter(ranOutsideLoad), " (outside the load)"]] as const) {
+      const s = stuckCustomers(list);
+      const all = d.observations.list.filter((o) => finished(o) || o.failure_cause !== "tooling").length;
+      if (s) reasons.push(`${s.stuck} of ${all} browser customers could not finish: ${s.what}${at}. Journeys: ${list.map((o) => o.obs_id).join(", ")}`);
+    }
+    const broken = toolingFailed.filter((o) => !browserGone(o));
+    if (broken.length) reasons.push(`${broken.length} browser journey${broken.length === 1 ? "" : "s"} could not be checked to the end, says nothing about the app: ${[...new Set(broken.map((o) => o.error ?? ""))].join("; ")}`);
+    reasons.push(...browserUserNotes(d));
+  } else for (const o of incomplete) reasons.push(`browser observation ${o.obs_id} incomplete (app did not show the expected result): ${o.error ?? (resultMissing(o) ? NO_RESULT : "a step failed")}${where(o)}`);
+  if (!d.browser_users) for (const o of toolingFailed) reasons.push(`browser observation ${o.obs_id} incomplete because of a browser tooling error, says nothing about the app: ${o.error ?? ""}${where(o)}`);
   reasons.push(...browserSlowSteps(d));
   if (slow) {
     // Name the slowest journey under load; one outside the load only when no other broke the limit.
@@ -440,7 +464,14 @@ export function proposeVerdict(d: ReportData): { verdict: Verdict; reasons: stri
     if (d.test_type === "stress") reasons.push("stress: the load generator or the system could not sustain the higher steps; capacity limit needs human interpretation");
     return { verdict: "INCONCLUSIVE", reasons };
   }
-  if (limitBroken || incomplete.length || slow) return { verdict: "FAIL", reasons };
+  const late = busyInLoad(d) ? incomplete.filter(onlyTooLate) : [];
+  if (limitBroken || incomplete.length > late.length || (slow && !busyInLoad(d))) return { verdict: "FAIL", reasons };
+  if (late.length || slow) {
+    const what = [late.length && "a browser step did not end in time", slow && "a browser journey broke its time limit"].filter(Boolean).join(" and ");
+    reasons.push(`${what}, but the load machine was too busy: not known whether the app or the machine was slow`);
+    return { verdict: "INCONCLUSIVE", reasons };
+  }
+  if (d.browser_users?.lost || d.browser_users?.not_started) return { verdict: "INCONCLUSIVE", reasons };
   const unsure = browserLimitUnsure(d);
   if (unsure.length) {
     for (const o of unsure) reasons.push(`browser measured journey ${measuredText(o, (ms) => `${Math.round(ms / 10) / 100}s`)}: not known if it kept the ${d.observations.browser_limit_s}s limit, because a step in it is only known as a range`);

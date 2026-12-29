@@ -20,7 +20,7 @@ request/response shapes.
   `export const journey = defineJourney((j) => { ... });`.
   Tag every request with `step` (action id) and `kind` (setup|measured) from the record. Check the BUSINESS
   result (not only status codes) with `j.expect`, and `return` after a failed expect. Call `j.result({...})`.
-- When login is refused with 401, 403, 423 or 429, call `j.stopRun(reason)` after the failed `j.expect` and return (see the
+- When login is refused with 400, 401, 403, 423 or 429, call `j.stopRun(reason)` after the failed `j.expect` and return (see the
   example script): it ends the whole test, because repeated logins can lock the account. Never stop the run for a
   timeout or 5xx: under load that is a finding. Do the same for other failures that more load makes worse, such as a
   session that is not released. Evidence and reason: status, error code and description only, never tokens, credentials
@@ -51,6 +51,11 @@ request/response shapes.
     pickers: open, next month, a mid-month day (never a day that may be in the past). Dialog lists: a
     structural selector for the first entry, not its text.
   - Keep steps minimal: they cost time on every observation.
+
+- Browser sign-in: only when your prompt asks for the k6 browser users, also write `projects/<project>/journeys/<name>/browser-login.js`
+  in the shape of `templates/journey/example.browser-login.js`. Find out from the discovery record and from how the app
+  stores its session (key NAMES in localStorage, sessionStorage or cookies) what a signed-in page needs. Never print or write down a stored
+  value. Never test a wrong password. Do not approve the file: only the human may do that. Name it in your reply as "needs your approval".
 
 ## Procedure
 1. Write both files.
