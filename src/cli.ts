@@ -376,7 +376,7 @@ async function main() {
       const commits = plan.steps.some((s) => s.commits);
       console.log(`Baseline plan: ${paths.runFile(id, "chrome-plan.json")} (${plan.steps.length} steps, no load${commits ? ", each journey creates one real record" : ""})`);
       if (isK6Browser(b.profile)) {
-        console.log(`The k6 browser users open the start page once each, then do ${baselineJourneys(b.profile)} journeys without load now...`);
+        console.log(`The k6 browser users do their first visit, one after the other, then ${baselineJourneys(b.profile)} journeys without load...`);
         const r = await takeBaseline(b, runId);
         for (const v of r.first_visits ?? []) console.log(`  first visit of user ${v.user}: ${visitText(v)}`);
         console.log(`Browser users ${r.state}: ${r.started} of ${r.planned} journeys started${r.error ? ` (${r.error})` : ""}. Load machine CPU ${r.machine?.cpu_avg_percent ?? "?"}% on average.`);
@@ -409,7 +409,9 @@ async function main() {
       const blocked = runBlocked(b, profileArg(args[0]), runId, args.includes("--without-baseline"), args.includes("--chrome-may-not-fit"));
       if (blocked) fail(blocked, 3);
       const code = await runTest(b, runId);
-      console.log(`run ${runId} finished, k6 exit code ${code}`);
+      const none = !existsSync(paths.runFile(runId, "k6.log"));
+      console.log(none ? `run ${runId}: NO LOAD WAS SENT. ${summarize(runId).browser_users?.error ?? ""}` : `run ${runId} finished, k6 exit code ${code}`);
+      if (none) process.exitCode = 3;
       return;
     }
     case "watch": {

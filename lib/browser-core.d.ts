@@ -19,7 +19,7 @@ export function isGone(why: string, connected: boolean): boolean;
 export interface Page { goto(url: string, o: object): Promise<unknown>; evaluate(code: string): Promise<unknown>; close(): Promise<unknown>; url(): string }
 export interface Plan { chunks: { name: string; input: Record<string, any> }[][]; steps: { n: number; id: string; kind: string; commits?: boolean; max_wait_ms: number }[] }
 export function firstVisitPlan(plan: Plan): Plan;
-export function firstVisit(o: { page: Page; plan: Plan; idle: () => Promise<unknown>; connected: () => boolean; timers: Timers; guardMs?: number }): Promise<{ error: string | null; ms?: number; at_most?: boolean; kb?: number }>;
+export function firstVisit(o: { page: Page; plan: Plan; idle: () => Promise<unknown>; connected: () => boolean; timers: Timers; guardMs?: number }): Promise<{ error: string | null; ms?: number | null; at_most?: boolean; total_ms?: number; kb?: number }>;
 export function runJourney(o: {
   page: Page;
   plan: Plan;

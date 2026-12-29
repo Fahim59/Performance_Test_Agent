@@ -412,7 +412,7 @@ function stressCapacity(d: ReportData, broken: Set<string>): string | null {
 export function proposeVerdict(d: ReportData): { verdict: Verdict; reasons: string[] } {
   const reasons: string[] = [];
   if (d.state !== "finished" || !d.thresholds.length) {
-    const how = d.state === "stopped" ? `the run was stopped early (k6 exit=${d.k6_exit_code})` : `k6 run did not finish normally (state=${d.state}, exit=${d.k6_exit_code})`;
+    const how = d.k6_exit_code === null && d.browser_users ? `no load was sent: ${d.browser_users.error}` : d.state === "stopped" ? `the run was stopped early (k6 exit=${d.k6_exit_code})` : `k6 run did not finish normally (state=${d.state}, exit=${d.k6_exit_code})`;
     reasons.push(d.thresholds.length ? how : `${how}; no trustworthy summary`);
     if (d.k6_exit_code === 108) reasons.push(`the journey script stopped the run: ${d.k6_errors[0] ?? "no reason logged"}`);
     const cut = cutOffNote(d);

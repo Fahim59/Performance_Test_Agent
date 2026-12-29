@@ -16,14 +16,17 @@ import { cleanUp } from "./processes.js";
  * The browser users: hidden Chromes driven by a k6 process of their own, so a crash on one side cannot spoil the other.
  * They do the steps of chrome-plan.json in the same folder. The runner writes one observation file per journey, in the
  * format the chrome-observer uses, so everything after that is the same for both.
- * Every user first opens the start page once, one user after the other, and keeps its cache. The journeys start with `go`.
+ * Every user first does the steps before the one that creates data, once, one user after the other, and keeps its cache.
+ * The journeys start with `go`.
  */
 export interface FirstVisit {
   user: number;
-  /** Until the start page was ready; null when it did not get ready. */
+  /** Until the start page was ready; null when it did not get ready or no step waits for it. */
   ms: number | null;
   /** The page was ready when the script first looked, so `ms` is the longest it can have been. */
   at_most: boolean;
+  /** All steps of the visit. */
+  total_ms: number | null;
   /** Downloaded from hosts that tell it. */
   kb: number | null;
   error: string | null;
@@ -76,13 +79,13 @@ export interface BrowserUsersOptions {
   command?: string[];
 }
 
-/** "2.4 s, 3.1 MB downloaded" for one first visit. */
-export const visitText = (v: Pick<FirstVisit, "ms" | "at_most" | "kb" | "error">): string =>
-  v.error ? `NOT DONE: ${v.error}` : `${v.at_most ? "at most " : ""}${((v.ms ?? 0) / 1000).toFixed(1)} s${v.kb === null ? "" : `, ${sizeText(v.kb)} downloaded`}`;
+/** "start page 2.4 s, all steps 9.0 s, 3.1 MB downloaded" for one first visit. */
+export const visitText = (v: Omit<FirstVisit, "user">): string =>
+  v.error ? `NOT DONE: ${v.error}` : `${v.ms === null ? "" : `start page ${v.at_most ? "at most " : ""}${(v.ms / 1000).toFixed(1)} s, `}all steps ${((v.total_ms ?? 0) / 1000).toFixed(1)} s${v.kb === null ? "" : `, ${sizeText(v.kb)} downloaded`}`;
 export const sizeText = (kb: number): string => (kb >= 1000 ? `${(kb / 1024).toFixed(1)} MB` : `${kb} KB`);
 
 /** Longest time for one first visit. When the first visits are not over in time, the browser users are ended: no download may run into the load. */
-export const VISIT_MAX_S = 90;
+export const VISIT_MAX_S = 120;
 
 /** The user's k6 settings must not reach this process: they could point it to a running Chrome or write raw metrics. */
 export function browserEnv(from: NodeJS.ProcessEnv, profileDir: string): NodeJS.ProcessEnv {
@@ -162,7 +165,7 @@ export async function startBrowserUsers(o: BrowserUsersOptions): Promise<Browser
   let visited = () => {};
   const onEvent = (e: any) => {
     if (e.ev === "visit") {
-      const v: FirstVisit = { user: e.user, ms: e.ms ?? null, at_most: !!e.at_most, kb: e.kb ?? null, error: e.error ? hide(e.error) : null };
+      const v: FirstVisit = { user: e.user, ms: e.ms ?? null, at_most: !!e.at_most, total_ms: e.total_ms ?? null, kb: e.kb ?? null, error: e.error ? hide(e.error) : null };
       visits.push(v);
       emit("browser_first_visit", { ...v });
       if (v.error) stop(visitError()!);

@@ -29,6 +29,8 @@ export function formatEvent(e: any): string | null {
       }) dropped ${e.dropped_percent}% | p95 ${e.p95_ms ?? "-"}ms | biz fails ${e.business_failed}/${e.business_total}`;
     case "browser_first_visit":
       return `${time} BROWSER_FIRST_VISIT user ${e.user} | ${visitText(e)}`;
+    case "load_not_started":
+      return `${time} LOAD_NOT_STARTED no load was sent: ${e.reason}`;
     case "browser_users_start":
       return `${time} BROWSER_USERS_START phase=${e.phase} | ${e.users} k6 browser users | ${e.planned} journeys planned`;
     case "browser_journey":

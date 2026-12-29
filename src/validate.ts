@@ -84,7 +84,7 @@ export function loadBundle(profileFile: string): Checked<Bundle> {
     if (k6Browser) {
       if (profile.test_type !== "load" || timeline.iterations) errs.push("browser_observation.driver k6_browser works only in load tests with a duration so far; use claude_in_chrome here");
       else if (observePhases.join() !== "steady") errs.push("browser_observation.driver k6_browser observes the steady phase: set observe_during: [steady]");
-      else warnings.push(...browserUserPlan({ profile, timeline, observePhases }, cs.ok && cs.value.steps.some((s) => s.commits)));
+      else warnings.push(...browserUserPlan({ profile, timeline, observePhases }, cs.ok ? cs.value.steps.find((s) => s.commits)?.id : undefined));
       if (bo.journeys_per_phase !== 1) errs.push("browser_observation.journeys_per_phase is not used with k6_browser: remove it, and set browser_users");
     }
     if (n && !k6Browser)
@@ -124,15 +124,16 @@ function thirdPartyCalls(journey: string): number | null {
 }
 
 /** What the browser users add to the test, for the plan the human sees before "Start test". */
-function browserUserPlan(b: Pick<Bundle, "profile" | "timeline" | "observePhases">, commits: boolean): string[] {
+function browserUserPlan(b: Pick<Bundle, "profile" | "timeline" | "observePhases">, commits: string | undefined): string[] {
   const bo = b.profile.browser_observation;
   const load = plannedJourneys(b), base = bo.baseline_journeys, all = load + base;
+  const visits = Math.min(base, bo.browser_users) + bo.browser_users;
   const calls = thirdPartyCalls(observedJourney(b.profile));
   return [
     `browser users: ${bo.browser_users} hidden Chrome${bo.browser_users === 1 ? "" : "s"} driven by k6, with a temporary profile (never your own Chrome). Each starts one journey per minute: about ${load} during the load${base ? `, after ${base} without load` : ""}. Nothing to click.`,
-    `first visits: before the journeys without load and again before the load, each browser user opens the start page once, signed in, and keeps its cache. That creates no record, is reported apart, and is over before the load starts.`,
+    `first visits: before the journeys without load and again before the load, each browser user ${commits ? `does the saved steps up to, but without, ${commits}` : "opens the start page"} once, signed in, and keeps its cache. That creates no record, is reported apart, and is over before the load starts. If one fails, no load is sent.`,
     commits ? `extra records: about ${all} more real records (${base} without load + ${load} during it), on top of the load and the precheck.` : "extra records: no saved step is marked commits: true, so the browser users should create none.",
-    calls === null ? `extra third-party calls: not known, the last validation did not count them. Every one of the about ${all} browser journeys calls the third-party services its steps use.` : `extra third-party calls: about ${calls * all} (${calls} per browser journey in the last validation).`,
+    calls === null ? `extra third-party calls: not known, the last validation did not count them. Every one of the about ${all} browser journeys calls the third-party services its steps use.` : `extra third-party calls: about ${calls * all} (${calls} per browser journey in the last validation), and up to ${calls * visits} more in the ${visits} first visits.`,
     `extra sign-ins: ${base ? `${Math.min(base, bo.browser_users)} before the load and ` : ""}${bo.browser_users} during it, one per browser user, again after 10 minutes. A refused sign-in is not tried again.`,
     ...(base < MIN_BASELINE || load < MIN_LOAD ? [`too few browser journeys to be sure of a slowdown: it needs at least ${MIN_BASELINE} without load (planned ${base}) and ${MIN_LOAD} during it (planned about ${load}). With fewer, the report says "could be chance".`] : []),
     ...(bo.browser_users > 3 ? ["more than 3 browser users can slow down the load machine and with it the measured times."] : []),

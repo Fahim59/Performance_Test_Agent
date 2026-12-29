@@ -124,10 +124,11 @@ export async function runTest(b: Bundle, runId: string, commands: { k6?: string[
     live.go(list);
   };
   /**
-   * The browser users open the start page once each before k6 starts, so that their downloads do not disturb the load.
-   * When that does not work the load goes on without them, and the report says so.
+   * The first visits of the browser users, before k6 starts, so that their downloads do not disturb the load. Returns why
+   * one did not work, or null. Then no load is sent: the answer the human wants could not come out of it any more.
    */
-  const firstVisits = async () => {
+  const firstVisits = async (): Promise<string | null> => {
+    let problem: string | null;
     const beat = setInterval(() => writeStatus("starting", 0), 5000); // or `watch` reports a lost runner
     try {
       const u = await startBrowserUsers({ folder: runId, journey: observedJourney(b.profile), env: b.env, users: bo.browser_users, phase: b.observePhases[0], max_s: Math.round(b.timeline.total_s + 2 * BROWSER_WAIT_S), emit, command: commands.browser });
@@ -137,13 +138,13 @@ export async function runTest(b: Bundle, runId: string, commands: { k6?: string[
         emit("browser_users_end", { state: r.state, planned: r.planned, started: r.started, skipped: r.skipped.length, error: r.error });
       });
       const ask = setInterval(() => existsSync(stopFile) && u.stop("stopped by the human"), 500);
-      const problem = await u.ready;
+      problem = await u.ready;
       clearInterval(ask);
-      if (problem) emit("browser_error", { message: problem });
     } catch (e) {
-      emit("browser_error", { message: `the browser users could not start: ${String((e as Error)?.message ?? e).slice(0, 200)}` });
+      problem = `the browser users could not start: ${String((e as Error)?.message ?? e).slice(0, 200)}`;
     }
     clearInterval(beat);
+    return problem;
   };
   let exitCode: number | null = null;
   /** When load ended early: the stop request, or k6 exiting on a failure. Null while running and after a normal end. */
@@ -280,10 +281,13 @@ export async function runTest(b: Bundle, runId: string, commands: { k6?: string[
     live?.stop("stopped by the human");
     return true;
   };
-  if (k6Browser) await firstVisits();
+  const noLoad = k6Browser ? await firstVisits() : null;
   let machine: ReturnType<typeof sampleMachine> | null = null;
-  // A stop during the first visits: no load is sent at all.
-  if (!askedToStop()) {
+  // A stop or a failure during the first visits: no load is sent at all.
+  if (!askedToStop() && noLoad) {
+    endedMs = Date.now();
+    emit("load_not_started", { reason: noLoad });
+  } else if (!stopRequested) {
     machine = k6Browser ? sampleMachine() : null;
     const apiPort = await freePort();
     const child = startK6({ script, options, env: b.env, runDir: dir, mode: "load", runId, apiPort, command: commands.k6 }, onLog);

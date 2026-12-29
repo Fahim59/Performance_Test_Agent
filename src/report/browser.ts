@@ -85,7 +85,7 @@ export function browserUserNotes(d: ReportData): string[] {
 export function visitorText(d: ReportData): string {
   if (!d.browser_users) return "";
   return d.browser_users.first_visits
-    ? "The step times are for returning customers: each browser user had already opened the start page once and kept what its browser had downloaded. Cookies and stored data of the journey before were removed."
+    ? "The step times are for returning customers: each browser user had already been on the site once and kept what its browser had downloaded. Cookies and stored data of the journey before were removed."
     : "The step times are for first-time visitors: every browser journey started with an empty cache.";
 }
 
@@ -95,8 +95,9 @@ export function firstVisitTexts(d: ReportData): string[] {
   if (!b?.first_visits) return [];
   const one = (list: FirstVisit[] | undefined, when: string) => {
     if (!list?.length) return "";
-    const good = list.filter((v) => v.ms !== null), kb = good.flatMap((v) => v.kb ?? []);
-    const time = good.length ? `${good.some((v) => v.at_most) ? "at most " : ""}${secs(median(good.map((v) => v.ms!)))} median, slowest ${secs(Math.max(...good.map((v) => v.ms!)))}, ${plural(good.length, "user")}${kb.length ? `, about ${sizeText(median(kb))} downloaded each` : ""}` : "none worked";
+    const good = list.filter((v) => !v.error), kb = good.flatMap((v) => v.kb ?? []), opened = good.filter((v) => v.ms !== null), all = good.flatMap((v) => v.total_ms ?? []);
+    const both = (ms: number[]) => `${secs(median(ms))} median, slowest ${secs(Math.max(...ms))}`;
+    const time = good.length ? `${opened.length ? `start page ${opened.some((v) => v.at_most) ? "at most " : ""}${both(opened.map((v) => v.ms!))}; ` : ""}${all.length ? `all steps ${both(all)}; ` : ""}${plural(good.length, "user")}${kb.length ? `, about ${sizeText(median(kb))} downloaded each` : ""}` : "none worked";
     return `${when}: ${time}${good.length < list.length ? ` (${list.length - good.length} did not work: ${list.find((v) => v.error)!.error})` : ""}`;
   };
   const rows = [one(b.baseline?.first_visits, "before the journeys without load"), one(b.first_visits, "before the load started")].filter(Boolean);
@@ -104,12 +105,18 @@ export function firstVisitTexts(d: ReportData): string[] {
   const base = kb(d.baseline?.list), load = kb(d.observations.list);
   const [x, y] = [base, load].map((l) => (l.length ? median(l) : null));
   return [
-    ...(rows.length ? [`Opening the start page with an empty cache, ${rows.join("; ")}. This is not part of any step time, ratio or the verdict.`] : []),
-    ...(x !== null || y !== null ? [`Downloaded in one journey after that (median): ${[x !== null && `${sizeText(x)} without load`, y !== null && `${sizeText(y)} during load`].filter(Boolean).join(", ")}.${x !== null && y !== null && x > 2 * y && x - y > UNEVEN_KB ? " The journeys without load downloaded clearly more, because pages after the start page were new to them. That makes their times longer and can hide a slowdown." : ""}`] : []),
+    ...(rows.length ? [`First visit with an empty cache, all steps up to the one that creates data. ${rows.map((r) => `${r[0].toUpperCase()}${r.slice(1)}`).join(". ")}. This is not part of any step time, ratio or the verdict.`] : []),
+    ...(x !== null || y !== null ? [`Downloaded in one journey after that (median): ${[x !== null && `${sizeText(x)} without load`, y !== null && `${sizeText(y)} during load`].filter(Boolean).join(", ")}.${uneven(x, y)}`] : []),
   ];
 }
 /** From this difference on, the two sides did not have the same amount to download. */
 const UNEVEN_KB = 100;
+function uneven(base: number | null, load: number | null): string {
+  if (base === null || load === null || Math.abs(base - load) <= UNEVEN_KB || Math.max(base, load) <= 2 * Math.min(base, load)) return "";
+  return base > load
+    ? " The journeys without load downloaded clearly more. That makes their times longer and can hide a slowdown."
+    : " The journeys during load downloaded clearly more. That makes their times longer and can look like a slowdown.";
+}
 
 const inLoad = (s: ObservationStep) => phasesOf(s).length > 0 && s.end_phase !== "after_test";
 /** Every step of the journey over all browser journeys during load. */
