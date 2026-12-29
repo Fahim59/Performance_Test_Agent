@@ -379,6 +379,7 @@ async function main() {
         console.log(`The k6 browser users do their first visit, one after the other, then ${baselineJourneys(b.profile)} journeys without load...`);
         const r = await takeBaseline(b, runId);
         for (const v of r.first_visits ?? []) console.log(`  first visit of user ${v.user}: ${visitText(v)}`);
+        for (const v of r.first_visits ?? []) if (v.error) console.log(`  page text and picture, if the page answered: ${paths.runFile(baselineId(runId), "observations")} (first-visit-${v.user}.*)`);
         console.log(`Browser users ${r.state}: ${r.started} of ${r.planned} journeys started${r.error ? ` (${r.error})` : ""}. Load machine CPU ${r.machine?.cpu_avg_percent ?? "?"}% on average.`);
         console.log(`NEXT: baseline-check ${runId} ${args[0]} --project ${project}`);
         return;

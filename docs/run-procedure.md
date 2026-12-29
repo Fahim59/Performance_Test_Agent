@@ -69,6 +69,8 @@ with the same kind of message: ask in the same way.
    - `BROWSER_FIRST_VISIT` (only `driver: k6_browser`): a browser user did its first visit, before the load. These lines come before the
      first `PHASE_START`, so the load starts up to about a minute later than `RUN_START`. Relay as one short line.
    - `LOAD_NOT_STARTED`: a first visit failed, so k6 was not started and no load was sent. Show the exact reason and stop. Never start it again.
+     What the page showed is in `observations/first-visit-<user>.page.txt` and `.png`; for a failed journey in `<obs_id>.page.txt` and `.png`.
+     There is no picture when the page showed a secret.
    - `BROWSER_USERS_START`, `BROWSER_JOURNEY`, `BROWSER_SKIP`, `BROWSER_USERS_END`, `BROWSER_ERROR` (only `driver: k6_browser`):
      relay as one short line each. The runner does these journeys itself: never spawn the observer, never start them again.
      The load goes on when the browser users fail, and the report says so.

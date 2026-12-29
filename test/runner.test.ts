@@ -26,7 +26,7 @@ import { approveBrowserLogin, browserLoginStatus } from "../src/browser/login.js
 import { cleanUp, ourProcesses, type Proc } from "../src/browser/processes.js";
 import { judgeMachine, tooBusy } from "../src/browser/machine.js";
 import { browserEnv, startBrowserUsers } from "../src/browser/users.js";
-import { cleanOutput, firstVisit, firstVisitPlan, isGone, redactor, runJourney, secretValues, signIn, signedInJs } from "../lib/browser-core.js";
+import { cleanOutput, firstVisit, firstVisitPlan, isGone, PAGE_TEXT_JS, keepEvidence, redactor, runJourney, secretValues, signIn, signedInJs } from "../lib/browser-core.js";
 import { silenceMs, statusLine } from "../src/run/watch.js";
 import { customerStatement, PART_MIN_PERCENT, SLOWER_MIN_MS, SLOWER_MIN_PERCENT, STATEMENT_TITLE } from "../src/report/statement.js";
 import { thresholdRow, renderSummaryHtml, splitCells, callCells, hasSplit } from "../src/report/summary.js";
@@ -2343,6 +2343,21 @@ describe("k6 browser users", () => {
     expect(ids(planOf(nav("new") + save("")).visit)).toEqual(["open"]);
     for (const steps of [save(), save(""), nav("other") + save("")]) expect(planOf(steps).visit.chunks[0].map((x) => x.name)).toEqual(["navigate", "computer", "javascript_tool"]);
   });
+  it("a failure keeps the page text without secrets, and a picture only of a page without one", async () => {
+    // k6 calls the text it is given: it must be a function, and leave password fields out.
+    const page = { innerText: "Order form" }, asked: string[] = [];
+    const f = new Function("location", "document", `return (${PAGE_TEXT_JS})()`);
+    expect(f({ pathname: "/new" }, { body: page, querySelectorAll: (q: string) => { asked.push(q); return [{ id: "name", value: "Ann" }]; } })).toBe("/new\n\nOrder form\n\n--- fields ---\nname: Ann");
+    expect(asked[0]).toContain("input:not([type=password])");
+    expect(PAGE_TEXT_JS.startsWith("() =>")).toBe(true);
+    const keep = async (evaluate: () => Promise<unknown>, picture = async () => {}) => { const text: string[] = []; let shots = 0; const ok = await keepEvidence({ page: { evaluate }, hide: redactor(["tok-998877"]), text: (t) => void text.push(t), picture: () => { shots++; return picture(); }, timers }); return { ok, shots, text: text.join() }; };
+    expect(await keep(async () => "/orders\n\nReady\n\n--- fields ---\nname: Ann")).toEqual({ ok: true, shots: 1, text: "/orders\n\nReady\n\n--- fields ---\nname: Ann" });
+    const secret = await keep(async () => "key tok-998877");
+    expect(secret).toMatchObject({ ok: false, shots: 0 });
+    expect(secret.text).toMatch(/^key \[secret\]\n\n\(no picture/);
+    expect(await keep(async () => { throw new Error("frozen"); })).toMatchObject({ ok: false, shots: 0, text: expect.stringContaining("did not answer") });
+    expect((await keep(async () => "x", async () => { throw new Error("no"); })).ok).toBe(false);
+  });
   it("the first visit gives its times and size, and says which step did not work", async () => {
     const rec = (id: string, x = {}) => JSON.stringify({ id, result: "ok", duration_ms: 900, ...x });
     const visit = (out: Record<string, string>, nav = "nav:true,") => firstVisit({
@@ -2531,11 +2546,12 @@ describe("k6 browser users", () => {
     expect(obs()[1]).toMatchObject({ status: "incomplete", error: "tooling: stopped by the human" });
   });
   it("a failed first visit ends the browser users at once: nobody else signs in, no journey starts", async () => {
-    const { u, problem, obs } = await users("browser-visit-fails");
+    const { folder, u, problem, obs } = await users("browser-visit-fails");
     expect(problem).toBe("the first visit of user 2 did not work: the start page was not ready for [secret]");
     expect(await u.done).toMatchObject({ state: "stopped", started: 0, error: problem });
     expect((await u.done).first_visits).toHaveLength(2); // user 3 never got its turn
     expect(obs()).toEqual([]);
+    expect(readFileSync(paths.runFile(folder, "observations/first-visit-2.page.txt"), "utf8")).toBe("Order form [secret]");
     expect((await users("browser-visit-crash")).problem).toContain("ended before their first visits were over");
   });
   it("a baseline whose first visit failed creates no record", async () => {

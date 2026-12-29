@@ -171,7 +171,9 @@ export async function startBrowserUsers(o: BrowserUsersOptions): Promise<Browser
       if (v.error) stop(visitError()!);
       else if (visits.length === o.users) visited();
     } else if (e.ev === "start") open.set(e.id, { user: e.user, outputs: [] }), started++;
-    else if (e.ev === "out") open.get(e.id)?.outputs.push(e.out);
+    else if (e.ev === "page" && /^[\w-]+$/.test(e.id)) {
+      try { writeFileSync(join(observations, `${e.id}.page.txt`), hide(e.text), "utf8"); } catch { /* the step record is still there */ }
+    } else if (e.ev === "out") open.get(e.id)?.outputs.push(e.out);
     else if (e.ev === "end") write(e.id, e);
     else if (e.ev === "skip") skipped.push(e.id), emit("browser_skip", { id: e.id, user: e.user });
     else if (e.ev === "refused") refused = e.status;

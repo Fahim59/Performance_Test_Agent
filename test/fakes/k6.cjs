@@ -35,6 +35,7 @@ async function browser({ users, gate }) {
   const bad = mode === "browser-visit-fails" ? 2 : 0;
   for (let u = 1; u <= users; u++) {
     await told(u, "visit");
+    if (u === bad) out({ ev: "page", id: `first-visit-${u}`, text: `Order form ${process.env.BU_PASSWORD}` });
     out(u === bad ? { ev: "visit", user: u, error: `the start page was not ready for ${process.env.BU_PASSWORD}` } : { ev: "visit", user: u, error: null, ms: 2000 + u, at_most: u === 1, total_ms: 9000, kb: 3000 });
   }
   const { starts } = await told(1, "go");
