@@ -19,3 +19,10 @@ Small problems that are known and not fixed. As far as we know, none of them giv
   no ratio and is never called a slowdown.
 - The last step ends when the final result is visible. If that step is marked `setup`, its time, like that of every setup
   step, does not count toward `browser_journey_max_seconds`.
+
+## Not yet proven
+
+- A comparison of the baseline with the load, made with the shared page script (one script per page, short steps), has not
+  been seen on a real site yet. In the one real load run with it, the site stopped answering in time and the browser
+  journey ended at its first step, so there was nothing to compare. The baseline itself, the check that the journey fits
+  and the report worked in that run, and the comparison is covered by tests.
