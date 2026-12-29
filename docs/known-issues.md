@@ -33,9 +33,13 @@ Small problems that are known and not fixed. As far as we know, none of them giv
 - A run with `browser_journey_max_seconds` is FAIL when a journey took longer, also when the load machine was too busy; the report says both. Low.
 - `compare` does not say that two runs used different browser drivers, or that the load machine was too busy in one of them. Medium
   when a profile was switched between the two runs.
-- An ordinary word of 8 or more letters in the app's session (for example a role name) is hidden in the evidence as `[secret]`, and no failure
-  screenshot is taken while the page shows it. Low.
-- A letter with an accent can be damaged in the evidence text when k6's output is split in the middle of it. The verdict does not change. Very low.
+- The runner knows the passwords and what the browser users got at sign-in, and removes exactly those values. A token that the app fetches
+  by itself later, or that `k6.js` gets, is only hidden when it looks like one (`Bearer ...`, a JWT, `token=...`). Medium for apps that renew
+  a token in the page; it would have to appear in an error or a page text to be written at all.
+- A text that has 6 characters in common with a password or token is hidden as `[secret]` too, and no failure screenshot is taken while the
+  page shows it. Low.
+- When the load machine was too busy, a step that timed out is FAIL only when the server answered with HTTP 500 or higher during it. An error
+  that the page only shows as text gives INCONCLUSIVE. Low.
 - If the list of processes cannot be read, the temporary profile stays in the temp folder and the report does not say so. Very low on
   Windows. On macOS the clean-up is not tested and probably does not find Chrome.
 - Now and then the first step of a journey is marked "tab was in the background" although the browser is hidden (1 of 7 in the local run).

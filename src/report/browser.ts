@@ -14,20 +14,23 @@ export interface BrowserUsersData {
   started: number;
   skipped: number;
   not_started: number;
+  /** Results of journeys that are missing: a customer who could not finish may be among them. */
+  lost: number;
   error: string | null;
   machine: Machine | null;
   web_vitals: BrowserUsersResult["web_vitals"];
   baseline: { machine: Machine | null; web_vitals: BrowserUsersResult["web_vitals"] } | null;
 }
 
-export function browserUsersOf(runId: string, profile: any): BrowserUsersData | undefined {
+export function browserUsersOf(runId: string, profile: any, saved: number): BrowserUsersData | undefined {
   const bo = profile.browser_observation;
   if (!bo?.enabled || bo.driver !== "k6_browser") return undefined;
   const r = readJson<BrowserUsersResult>(paths.runFile(runId, "browser-users.json"));
   const b = readJson<BrowserUsersResult>(paths.runFile(baselineId(runId), "browser-users.json"));
   return {
     users: bo.browser_users, planned: r?.planned ?? 0, started: r?.started ?? 0, skipped: r?.skipped.length ?? 0, not_started: r?.not_started ?? 0,
-    error: r ? r.error : "the browser users did not run", machine: r?.machine ?? null, web_vitals: r?.web_vitals ?? {},
+    lost: r ? Math.max(r.lost ?? 0, r.started - saved) : saved ? 1 : 0,
+    error: r ? r.error : saved ? "the record of the browser users is missing" : "the browser users did not run", machine: r?.machine ?? null, web_vitals: r?.web_vitals ?? {},
     baseline: b ? { machine: b.machine, web_vitals: b.web_vitals } : null,
   };
 }
@@ -38,14 +41,14 @@ const busy = (m: Machine | null | undefined, when: string) => (m && tooBusy(m) ?
 export const busyInLoad = (d: ReportData): string | null => busy(d.browser_users?.machine, "during the load");
 export const busyInBaseline = (d: ReportData): string | null => busy(d.browser_users?.baseline?.machine, "while the times without load were taken");
 
-/** The browser or its tab went away: that says nothing about the site, so it does not stand in the way of the other journeys. */
+/** The browser or its tab went away: that says nothing about the site, so it is no FAIL. It is no PASS either: that customer's result is not known. */
 export const browserGone = (o: Observation): boolean => o.failure_cause === "tooling" && o.browser_gone === true && !finished(o);
 
 const plural = (n: number, one: string) => `${n} ${one}${n === 1 ? "" : "s"}`;
 
 /** "Save Order did not show its result within 30 s", for the step where a customer got stuck. */
 export function stuckText(s: ObservationStep): string {
-  return s.result === "timeout" ? `${human(s.id)} did not show its result${s.max_wait_ms ? ` within ${secs(s.max_wait_ms)}` : ""}` : s.result === "failed" ? `${human(s.id)} failed` : `the expected result did not appear after ${human(s.id)}`;
+  return s.http_error ? `${human(s.id)} ended with HTTP ${s.http_error} from the server` : s.result === "timeout" ? `${human(s.id)} did not show its result${s.max_wait_ms ? ` within ${secs(s.max_wait_ms)}` : ""}` : s.result === "failed" ? `${human(s.id)} failed` : `the expected result did not appear after ${human(s.id)}`;
 }
 
 /** Customers who got stuck, of all customers whose browser did its work, in these journeys. */
@@ -58,6 +61,9 @@ export function stuckCustomers(list: Observation[]): { stuck: number; of: number
   return { stuck: steps.length, of: list.filter((o) => o.failure_cause !== "tooling" || finished(o)).length, what: what.map(([t, n]) => (what.length > 1 ? `${t} (${n})` : t)).join("; "), first: steps[0] };
 }
 
+/** On a machine that was too busy, a step that only took too long may be the machine's fault. An error of the app is not. */
+export const onlyTooLate = (o: Observation): boolean => { const s = stuckAt(o); return s?.result === "timeout" && !s.http_error; };
+
 /** Notes that belong to the result but do not change it. */
 export function browserUserNotes(d: ReportData): string[] {
   const b = d.browser_users;
@@ -66,6 +72,7 @@ export function browserUserNotes(d: ReportData): string[] {
   return [
     busyInLoad(d),
     b.skipped && `${plural(b.skipped, "browser journey start")} skipped, because the user's journey before took longer than its minute`,
+    b.lost && `${plural(b.lost, "browser journey result")} missing${b.error ? ` (${b.error})` : ""}: not known whether every customer could finish`,
     gone && `${plural(gone, "browser journey")} broken off because the browser closed or crashed, which says nothing about the app`,
     b.not_started && `${b.not_started} of ${b.planned} planned browser journeys never started${b.error ? `: ${b.error}` : ""}`,
   ].filter((x): x is string => !!x);

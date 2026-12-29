@@ -17,10 +17,25 @@ createServer((q, r) => { q.resume(); r.end("{}"); setTimeout(() => process.exit(
     if (mode === "load-crash") setTimeout(() => process.exit(107), 4000);
     return;
   }
+  if (mode === "log-password") {
+    const pw = process.env.BU_PASSWORD;
+    console.log(JSON.stringify({ level: "error", msg: `login with ${pw} failed` }));
+    out(`PERF_RESULT ${JSON.stringify({ ok: false, failures: [{ check: "c", evidence: pw }] })}`);
+    process.exit(0);
+  }
   const { starts } = JSON.parse(process.env.PERF_BROWSER);
   const step = (id, result = "ok", more = {}) => JSON.stringify({ n: 1, id, kind: "measured", started_at_ms: Date.now(), ended_at_ms: Date.now() + 5, duration_ms: 5, t_end_source: "change", result, error: result === "ok" ? null : "expected result not visible", tab_visible: true, ...more });
   const journey = (s, ...outs) => { out({ ev: "start", id: s.id, user: s.user }); for (const o of outs) out({ ev: "out", id: s.id, out: o }); };
   const [a, b, c] = starts;
+  if (mode === "browser-token") {
+    const token = "opaque-tok_77-k9k9";
+    out(`PERF_SECRET ${JSON.stringify([token])}`);
+    console.log(JSON.stringify({ level: "warning", error: `Get "http://127.0.0.1:1/s/${token}?q=${token}": refused`, msg: "Request Failed" }));
+    journey(a, step("fill", "ok", { evidence: `cut ${token.slice(0, 9)}` }));
+    out({ ev: "end", id: a.id, error: `tooling: got ${token}` });
+    console.log(JSON.stringify({ level: "error", msg: `boom ${token.slice(4, 14)}` }));
+    process.exit(3);
+  }
   journey(a, step("fill"), step("save", "ok", { success: true }));
   out({ ev: "end", id: a.id, error: null });
   if (mode === "browser") {

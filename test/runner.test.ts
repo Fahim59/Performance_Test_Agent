@@ -1,4 +1,4 @@
-import { Environment, healthCheckUrl } from "../src/schema/environment.js";
+import { Environment, healthCheckUrl, secretNames } from "../src/schema/environment.js";
 import { validationStatus, precheckInputs, staleInputs } from "../src/precheck.js";
 import type { ValidationVerdict } from "../src/run/smoke.js";
 import { describe, it, expect } from "vitest";
@@ -24,14 +24,14 @@ import { isK6Browser, starts } from "../src/browser/pace.js";
 import { approveBrowserLogin, browserLoginStatus } from "../src/browser/login.js";
 import { cleanUp, ourProcesses, type Proc } from "../src/browser/processes.js";
 import { judgeMachine, tooBusy } from "../src/browser/machine.js";
-import { browserEnv, secretNames, startBrowserUsers } from "../src/browser/users.js";
-import { cleanOutput, isGone, redactor, runJourney, signIn, signedInJs } from "../lib/browser-core.js";
+import { browserEnv, startBrowserUsers } from "../src/browser/users.js";
+import { cleanOutput, isGone, redactor, runJourney, secretValues, signIn, signedInJs } from "../lib/browser-core.js";
 import { silenceMs, statusLine } from "../src/run/watch.js";
 import { customerStatement, PART_MIN_PERCENT, SLOWER_MIN_MS, SLOWER_MIN_PERCENT, STATEMENT_TITLE } from "../src/report/statement.js";
 import { thresholdRow, renderSummaryHtml, splitCells, callCells, hasSplit } from "../src/report/summary.js";
 import { renderTechnicalHtml } from "../src/report/technical.js";
 import { observationSentence, renderMarkdown } from "../src/report/render.js";
-import { parseLogLine, stopK6, freePort } from "../src/run/k6.js";
+import { parseLogLine, startK6, stopK6, freePort } from "../src/run/k6.js";
 import { buildChromePlan } from "../src/chrome/plan.js";
 import { appHosts } from "../src/chrome/split.js";
 import { PAGE_PROPERTY, installJs } from "../src/chrome/page.js";
@@ -2264,7 +2264,7 @@ describe("k6 browser users", () => {
   // ---- secrets
   it("hides passwords and tokens in every form, but not names, steps or results", () => {
     const token = 'opaque"tok/en+1234';
-    const hide = redactor(["pw1"], { localStorage: { access_token: token, profile: JSON.stringify({ name: "Ann Lee", mail: "ann@x.test", token: "innerTok99" }) } });
+    const hide = redactor(["pw1", ...secretValues({ localStorage: { access_token: token, profile: JSON.stringify({ name: "Ann Lee", mail: "ann@x.test", token: "innerTok99" }) } })]);
     for (const s of [token, JSON.stringify(token), encodeURIComponent(token), "pw1", "innerTok99", "Bearer abc.def", "eyJhbGciOi.eyJzdWIi.c2ln"]) {
       const h = hide(`x ${s} y`);
       expect(h).toContain("[secret]");
@@ -2279,7 +2279,7 @@ describe("k6 browser users", () => {
     const login = ({ request, env }: any) => { const r = request("POST", "/login", { password: env.P }); return { localStorage: { t: r.json.token } }; };
     const run = (status: number, f = login) => signIn(f, () => ({ status, json: { token: "tok-12345678", message: "pw1 is wrong" } }), { P: "pw1" });
     expect(run(200)).toEqual({ ok: true, state: { localStorage: { t: "tok-12345678" } } });
-    for (const s of [401, 403, 423, 429]) expect(run(s)).toEqual({ ok: false, refused: true, status: s, error: `sign-in was refused: HTTP ${s}` });
+    for (const s of [400, 401, 403, 423, 429]) expect(run(s)).toEqual({ ok: false, refused: true, status: s, error: `sign-in was refused: HTTP ${s}` });
     expect(run(503)).toMatchObject({ refused: false, error: "sign-in did not work: HTTP 503" });
     expect(run(0)).toMatchObject({ refused: false, error: "sign-in did not work: no answer" });
     const boom = run(200, () => { throw new TypeError("token tok-12345678 is bad"); });
@@ -2332,6 +2332,61 @@ describe("k6 browser users", () => {
     expect(isGone("SyntaxError: x", true)).toBe(false);
   });
 
+  // ---- found by the review
+  it("a sign-in whose answer has no token is a sign-in error, not a signed-out customer", () => {
+    const f = (json: any, make: (j: any) => any) => signIn(({ request }: any) => make(request("POST", "/login").json), () => ({ status: 200, json }), {});
+    expect(f({ error: "busy" }, (j) => ({ localStorage: { access_token: j.token } }))).toEqual({ ok: false, refused: false, error: "sign-in did not work: the answer had no usable value for localStorage.access_token" });
+    expect(f({}, (j) => ({ cookies: { auth: `Bearer ${j.token}` } })).ok).toBe(false);
+    expect(f({}, () => ({ sessionStorage: { t: null } })).ok).toBe(false);
+    expect(f({}, () => ({}))).toEqual({ ok: true, state: {} }); // a journey without a sign-in
+  });
+  it("a page that freezes before its first step is a failed step of the app", async () => {
+    const out: any[] = [];
+    const p: any = plan([{ id: "a" }]);
+    p.chunks[0].unshift({ name: "javascript_tool", input: { text: "P.begin()" } });
+    const page: any = { goto: async () => null, url: () => "https://x.test/", close: async () => {}, evaluate: never };
+    expect(await runJourney({ page, plan: p, say: (o) => out.push(JSON.parse(o)), shot: () => {}, connected: () => true, timers, guardMs: 40 })).toEqual({ error: null });
+    expect(out).toMatchObject([{ id: "a", result: "timeout", error: "the page stopped responding" }]);
+  });
+  it("an address with the word crash in it is no crashed browser", async () => {
+    const goto = async () => { throw new Error('navigating to "https://x.test/crash-reports": timed out after 10s'); };
+    expect(await go([{ id: "a", url: "https://x.test/crash-reports" }], { goto })).toMatchObject({ end: { error: null }, out: [{ id: "a", result: "timeout" }] });
+    expect(isGone("GET https://x.test/target-has-crashed failed", true)).toBe(false);
+    expect(isGone("Target has crashed", true)).toBe(true);
+  });
+  it("hides every part of 6 or more characters of a secret, wherever a text was cut", () => {
+    const token = "abcdefghij0123456789ABCDEFGHIJ987654321";
+    const hide = redactor([token]);
+    for (let i = 0; i + 6 <= token.length; i++) for (const n of [6, 9, 28]) {
+      const h = hide(`x ${token.slice(i, i + n)}`);
+      expect(h).toBe("x [secret]");
+      expect(hide(h)).toBe(h);
+    }
+    expect(hide("order 0123 abcde")).toBe("order 0123 abcde");
+  });
+  it("knows short tokens, tokens with @ and a scheme before the token; not the user's name, mail, date or role", () => {
+    const s = { localStorage: { access_token: "ab12cd3", other: "x@tok-998877665544", h: "Token ab12cd34ef56" }, cookies: { sid: "q7z9" } };
+    const hide = redactor(secretValues(s));
+    expect(hide("ab12cd3 | x@tok-998877665544 | Token ab12cd34ef56 | q7z9")).toBe("[secret] | [secret] | Token [secret] | [secret]");
+    expect(secretValues({ profile: JSON.stringify({ name: "Ann Lee", mail: "ann1@x.test", role: "Customer", since: "2026-12-29", id: 123456789, admin: true }), url: "https://x.test/a1b2c3d4" })).toEqual([]);
+    expect(secretValues({ next: "https://x.test/cb?token=zz11&lang=en" })).toEqual(["zz11"]);
+    expect(redactor([])("GET https://x.test/s?a=1&token=unknown1 failed, Basic dXNlcg==")).toBe("GET https://x.test/s?a=1&token=[secret] failed, Basic [secret]");
+  });
+  it("a login refused with 400 needs a stop in the k6 script too", () => {
+    const f = paths.journeyK6("bu400");
+    const script = (codes: string) => put(f, `j.request('POST', '/api/login', {}, { step: 'login' }); if ([${codes}].includes(s)) j.stopRun('x');`);
+    script("401, 403, 423, 429");
+    expect(lintK6Warnings("bu400").join()).toContain("not with 400");
+    script("400, 401, 403, 423, 429");
+    expect(lintK6Warnings("bu400")).toEqual([]);
+    expect(readFileSync("templates/journey/example.k6.js", "utf8")).toContain("[400, 401, 403, 423, 429]");
+  });
+  it("a timeout says when the server answered with an error meanwhile", async () => {
+    const evaluate = async (c: string) => (c.includes("responseStatus") ? 503 : c.includes('"a"') ? '{"id":"a","result":"timeout","started_at_ms":5}' : answer(c));
+    expect((await go([{ id: "a" }], { evaluate })).out[0]).toMatchObject({ result: "timeout", http_error: 503 });
+    expect((await go([{ id: "a" }], { evaluate: async (c: string) => (c.includes("responseStatus") ? 200 : evaluate(c)) })).out[0].http_error).toBeUndefined();
+  });
+
   // ---- the processes (test/fakes/k6.cjs stands in for k6)
   const fake = (mode: string) => [process.execPath, resolve("test/fakes/k6.cjs"), mode];
   const env = () => bundle().b.env;
@@ -2355,6 +2410,39 @@ describe("k6 browser users", () => {
     expect(log).toContain("failed for [secret]");
     expect(log).not.toMatch(/pw-of-the-test|TOPSECRET/);
     for (const f of readdirSync(paths.run(folder))) if (f.endsWith(".json") || f.endsWith(".js")) expect(readFileSync(paths.runFile(folder, f), "utf8")).not.toMatch(/pw-of-the-test|TOPSECRET/);
+  });
+  it("a result that cannot be saved is counted as lost, not forgotten", async () => {
+    process.env.BU_PASSWORD = "pw-of-the-test";
+    const folder = `bu-users-${++n}`;
+    writeChromePlan("bu", env(), folder, 30, 20);
+    mkdirSync(paths.runFile(folder, "observations/steady-02.json"), { recursive: true }); // the failed customer's file cannot be written
+    const events: string[] = [];
+    const u = await startBrowserUsers({ folder, journey: "bu", env: env(), users: 3, starts: starts(3, "steady", { count: 3 }), phase: "steady", max_s: 60, command: fake("browser"), emit: (e) => events.push(e) });
+    expect(await u.done).toMatchObject({ state: "failed", started: 2, lost: 1, error: expect.stringContaining("could not be saved") });
+    expect(events).toContain("browser_error");
+  });
+  it("the runner removes the exact token from what k6 itself logs, and never writes the line that names it", async () => {
+    const { folder, u, obs } = await users("browser-token");
+    const r = await u.done;
+    const all = readdirSync(paths.run(folder), { recursive: true, withFileTypes: true }).filter((f) => f.isFile()).map((f) => f.name + readFileSync(join(f.parentPath, f.name), "utf8")).join("\n");
+    expect(all).toContain("Request Failed");
+    expect(all + JSON.stringify(r)).not.toMatch(/opaque|tok_77|k9k9|PERF_SECRET|pw-of/);
+    expect(obs()[0].error).toBe("tooling: got [secret]");
+  });
+  it("the password never reaches k6.log or the events of the load", () => {
+    process.env.BU_PASSWORD = "pw-of-the-test";
+    const dir = mkdtempSync(join(tmpdir(), "perf-k6-"));
+    mkdirSync(join(dir, "j"));
+    const seen: any[] = [];
+    return new Promise<void>((done) => {
+      const c = startK6({ script: join(dir, "j", "k6.js"), options: {} as any, env: env(), runDir: dir, mode: "smoke", runId: "x", apiPort: 1, command: fake("log-password") }, (e) => seen.push(e));
+      c.on("close", () => setTimeout(() => {
+        expect(readFileSync(join(dir, "k6.log"), "utf8")).toContain("[secret]");
+        expect(readFileSync(join(dir, "k6.log"), "utf8") + JSON.stringify(seen)).not.toContain("pw-of");
+        expect(seen).toMatchObject([{ error: "login with [secret] failed" }, { result: { ok: false, failures: [{ check: "c", evidence: "[secret]" }] } }]);
+        done();
+      }, 100));
+    });
   });
   it("a crash of the process breaks off its journeys and says which never started", async () => {
     const { u, obs } = await users("browser-crash");
@@ -2409,7 +2497,7 @@ describe("k6 browser users", () => {
       load: { achieved: true, phases: [{ name: "steady", reached: true, started: 9, dropped: 0, expected: 9 }], not_run: [], journeys_started: 9 }, k6_errors: [], failed_samples: [],
       observations: { list, skipped: [], planned_phases: ["steady"], total: list.length, complete: list.filter((o) => o.status === "complete").length, incomplete: list.filter((o) => o.status !== "complete").length },
       baseline: base.length ? { taken_at: null, problem: null, incomplete: null, list: base } : null,
-      browser_users: { users: 3, planned: list.length, started: list.length, skipped: 0, not_started: 0, error: null, machine: M(30), web_vitals: {}, baseline: { machine: M(20), web_vitals: {} }, ...bu },
+      browser_users: { users: 3, planned: list.length, started: list.length, skipped: 0, not_started: 0, lost: 0, error: null, machine: M(30), web_vitals: {}, baseline: { machine: M(20), web_vitals: {} }, ...bu },
     };
     d.verdict_proposal = proposeVerdict(d);
     return d;
@@ -2423,9 +2511,10 @@ describe("k6 browser users", () => {
     expect(customerStatement(d)).toBe("1 of 15 customers could not finish: Save Order did not show its result within 30 s during load (Steady). Cause not established.");
     expect(customerStatement(data([obs(1, [STUCK]), obs(2, [st("open", 5, { result: "failed", error: "x" })]), obs(3, [STUCK])]))).toContain("3 of 3 customers could not finish: Save Order did not show its result within 30 s (2); Open failed (1)");
   });
-  it("a crashed browser leaves fewer journeys; without any finished one the result is INCONCLUSIVE", () => {
+  it("a crashed browser is never a PASS and never a FAIL by itself: INCONCLUSIVE", () => {
     const some = data([...many(4, 400), obs(5, [], GONE)], many(3, 400));
-    expect(some.verdict_proposal.verdict).toBe("PASS");
+    expect(some.verdict_proposal.verdict).toBe("INCONCLUSIVE");
+    expect(data(many(4, 400), [], { not_started: 2, error: "x" }).verdict_proposal.verdict).toBe("INCONCLUSIVE");
     expect(some.verdict_proposal.reasons.join()).toContain("1 browser journey broken off because the browser closed or crashed");
     expect(customerStatement(some)).not.toContain("could not finish");
     expect(data([obs(1, [], GONE)]).verdict_proposal.verdict).toBe("INCONCLUSIVE");
@@ -2434,6 +2523,31 @@ describe("k6 browser users", () => {
     expect(data([obs(1, [STUCK]), obs(2, [], GONE)]).verdict_proposal.verdict).toBe("FAIL");
     // A journey that finished only after the load is no evidence of it.
     expect(data([obs(1, [st("save_order", 9, { start_phase: "after_test", end_phase: "after_test" })]), obs(2, [], GONE)]).verdict_proposal.verdict).toBe("INCONCLUSIVE");
+  });
+  it("a missing result means nobody knows: INCONCLUSIVE, but a customer who failed is still FAIL", () => {
+    const d = data(many(4, 400), many(3, 400), { lost: 1 });
+    expect(d.verdict_proposal.verdict).toBe("INCONCLUSIVE");
+    expect(d.verdict_proposal.reasons.join()).toContain("1 browser journey result missing");
+    expect(customerStatement(d)).toContain("results of 1 more journey are missing");
+    expect(data([...many(4, 400), obs(5, [STUCK])], [], { lost: 1 }).verdict_proposal.verdict).toBe("FAIL");
+  });
+  it("too busy: a step or journey that only took too long is INCONCLUSIVE, an error of the app is FAIL", () => {
+    const busyRun = { machine: M(92) };
+    const v = (list: S[], bu: S, limit?: number) => { const d = data(list, [], bu); if (limit) { Object.assign(d.observations, { browser_limit_s: limit, worst_measured_s: 9 }); d.verdict_proposal = proposeVerdict(d); } return d.verdict_proposal; };
+    const late = v([...many(4, 400), obs(5, [STUCK])], busyRun);
+    expect(late.verdict).toBe("INCONCLUSIVE");
+    expect(late.reasons.join("; ")).toMatch(/1 of 5 browser customers could not finish.*too busy.*a browser step did not end in time, but the load machine was too busy/);
+    const slow = v(many(5, 400), busyRun, 2);
+    expect(slow.verdict).toBe("INCONCLUSIVE");
+    expect(slow.reasons.join("; ")).toMatch(/9s > limit 2s.*a browser journey broke its time limit, but the load machine was too busy/);
+    expect(v([obs(1, [STUCK])], busyRun, 2).reasons.at(-1)).toContain("did not end in time and a browser journey broke its time limit");
+    expect(v(many(5, 400), {}, 2).verdict).toBe("FAIL");
+    expect(v([...many(4, 400), obs(5, [STUCK])], {}).verdict).toBe("FAIL");
+    for (const bad of [{ ...STUCK, http_error: 500 }, { ...STUCK, result: "failed", error: "the page did not open" }]) expect(v([...many(4, 400), obs(5, [bad]), obs(6, [STUCK])], busyRun).verdict).toBe("FAIL");
+    expect(customerStatement(data([obs(1, [{ ...STUCK, http_error: 500 }])], [], busyRun))).toContain("Save Order ended with HTTP 500 from the server");
+    const broken = data(many(5, 400), [], busyRun) as any;
+    broken.thresholds = [{ ok: false, metric: "p95", rule: "< 1", actual: 2 }];
+    expect(proposeVerdict(broken).verdict).toBe("FAIL");
   });
   it("shows median, slowest and number, and names a slowdown firmly only with 3 and 5 good journeys", () => {
     const load = (k: number) => many(k, (i) => 1300 + i * 100);

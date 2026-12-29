@@ -2,7 +2,8 @@ import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { createWriteStream } from "node:fs";
 import { createServer, type AddressInfo } from "node:net";
 import { join } from "node:path";
-import type { Environment } from "../schema/environment.js";
+import { cleanOutput, redactor } from "../../lib/browser-core.js";
+import { secretNames, type Environment } from "../schema/environment.js";
 import type { K6Options } from "../mapping/k6.js";
 
 export function k6Available(): { ok: boolean; version?: string } {
@@ -48,21 +49,29 @@ export function startK6(l: K6Launch, onLog: (e: LogEvent) => void): ChildProcess
   const args = ["run", "--quiet", "--log-format=json", "--no-color", "--out", `json=${join(l.runDir, "k6.json")}`, ...(l.apiPort ? ["--address", `127.0.0.1:${l.apiPort}`] : []), l.script];
   const [bin, ...pre] = l.command ?? ["k6"];
   const child = spawn(bin, [...pre, ...args], { env, cwd: join(l.script, "..", ".."), stdio: ["ignore", "pipe", "pipe"] });
+  const hide = redactor(secretNames(l.env).map((k) => process.env[k] ?? ""));
   const log = createWriteStream(join(l.runDir, "k6.log"));
   let buf = "";
+  // A script can log an answer or an address with the password in it: it never reaches a file.
+  const take = (line: string) => {
+    log.write(hide(line) + "\n");
+    const e = parseLogLine(line);
+    if (e.error) e.error = hide(e.error);
+    if (e.result) e.result = JSON.parse(cleanOutput(JSON.stringify(e.result), hide));
+    onLog(e);
+  };
   const handle = (chunk: Buffer) => {
-    log.write(chunk);
     buf += chunk.toString("utf8");
     let i: number;
     while ((i = buf.indexOf("\n")) >= 0) {
       const line = buf.slice(0, i).trim();
       buf = buf.slice(i + 1);
-      if (line) onLog(parseLogLine(line));
+      if (line) take(line);
     }
   };
   child.stdout!.on("data", handle);
   child.stderr!.on("data", handle);
-  child.on("close", () => log.end());
+  child.on("close", () => log.end(hide(buf)));
   return child;
 }
 

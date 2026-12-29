@@ -20,7 +20,7 @@ request/response shapes.
   `export const journey = defineJourney((j) => { ... });`.
   Tag every request with `step` (action id) and `kind` (setup|measured) from the record. Check the BUSINESS
   result (not only status codes) with `j.expect`, and `return` after a failed expect. Call `j.result({...})`.
-- When login is refused with 401, 403, 423 or 429, call `j.stopRun(reason)` after the failed `j.expect` and return (see the
+- When login is refused with 400, 401, 403, 423 or 429, call `j.stopRun(reason)` after the failed `j.expect` and return (see the
   example script): it ends the whole test, because repeated logins can lock the account. Never stop the run for a
   timeout or 5xx: under load that is a finding. Do the same for other failures that more load makes worse, such as a
   session that is not released. Evidence and reason: status, error code and description only, never tokens, credentials

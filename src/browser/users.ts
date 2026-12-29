@@ -2,8 +2,8 @@ import { spawn } from "node:child_process";
 import { createWriteStream, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { redactor } from "../../lib/browser-core.js";
-import type { Environment } from "../schema/environment.js";
+import { cleanOutput, redactor } from "../../lib/browser-core.js";
+import { secretNames, type Environment } from "../schema/environment.js";
 import { freePort, stopK6 } from "../run/k6.js";
 import { ensureDir, paths, readJson, writeJson } from "../util/paths.js";
 import { sampleMachine, type Machine } from "./machine.js";
@@ -24,6 +24,8 @@ export interface BrowserUsersResult {
   skipped: string[];
   /** Planned journeys that neither started nor were skipped: the browser users ended early. */
   not_started: number;
+  /** Results that could not be saved or read. With one missing, nobody knows whether that customer could finish. */
+  lost: number;
   state: "finished" | "stopped" | "failed";
   /** Why the process did not do all its work, or null. */
   error: string | null;
@@ -55,9 +57,6 @@ export interface BrowserUsersOptions {
   command?: string[];
 }
 
-/** Names of the required variables that hold a secret; a user name alone is none. */
-export const secretNames = (env: Pick<Environment, "required_env_vars">): string[] => env.required_env_vars.filter((v) => !/(^|_)(USER|USERNAME|USER_NAME|EMAIL|LOGIN)$/i.test(v));
-
 /** The user's k6 settings must not reach this process: they could point it to a running Chrome or write raw metrics. */
 export function browserEnv(from: NodeJS.ProcessEnv, profileDir: string): NodeJS.ProcessEnv {
   const kept = Object.entries(from).filter(([k]) => !/^K6_/i.test(k) || k.toUpperCase() === "K6_BROWSER_EXECUTABLE_PATH");
@@ -82,7 +81,9 @@ export async function startBrowserUsers(o: BrowserUsersOptions): Promise<Browser
   const profileDir = mkdtempSync(join(tmpdir(), "perf-browser-"));
   const variables = { ...o.env.variables, BASE_URL: o.env.base_url.replace(/\/$/, "") };
   const secrets = secretNames(o.env);
-  const hide = redactor(secrets.map((k) => process.env[k] ?? ""));
+  // Everything written below goes through `hide`. It knows the passwords and, from PERF_SECRET, the tokens; both stay in memory.
+  const known = secrets.map((k) => process.env[k] ?? "");
+  let hide = redactor(known);
   const slash = (p: string) => p.replace(/\\/g, "/");
   writeFileSync(file("browser.k6.js"), browserScript(o.journey), "utf8");
   const config = { starts: o.starts, max_s: o.max_s, env: [...Object.keys(variables), ...o.env.required_env_vars], secret_env: secrets, shots: slash(observations), summary: slash(file("browser-summary.json")) };
@@ -98,18 +99,25 @@ export async function startBrowserUsers(o: BrowserUsersOptions): Promise<Browser
   const log = createWriteStream(file("browser.log"));
   const open = new Map<string, { user: number; outputs: string[] }>();
   const skipped: string[] = [];
-  let started = 0, finished = 0, stopWhy: string | null = null, refused: number | null = null, lastError: string | null = null, killed = false;
+  let started = 0, finished = 0, lost = 0, stopWhy: string | null = null, refused: number | null = null, lastError: string | null = null, killed = false;
 
   const write = (id: string, end: { error: string | null; browser_gone?: boolean; screenshot?: string | null }) => {
     const j = open.get(id);
     if (!j) return;
     open.delete(id);
     finished++;
-    writeJson(join(observations, `${id}.json`), {
-      obs_id: id, run_id: o.folder, phase_requested: o.phase, mode: "k6_browser", user: j.user, outputs: j.outputs, error: end.error, screenshot: end.screenshot ?? null,
-      ...(end.browser_gone ? { browser_gone: true } : {}),
-    });
-    emit("browser_journey", { id, user: j.user, ok: !end.error && !j.outputs.some((x) => /"result":"(failed|timeout)"/.test(x)), error: end.error });
+    const error = end.error && hide(end.error);
+    try {
+      writeJson(join(observations, `${id}.json`), {
+        obs_id: id, run_id: o.folder, phase_requested: o.phase, mode: "k6_browser", user: j.user, outputs: j.outputs.map((x) => cleanOutput(x, hide)), error, screenshot: end.screenshot ? join(observations, `${id}.png`) : null,
+        ...(end.browser_gone ? { browser_gone: true } : {}),
+      });
+    } catch (e) {
+      lost++;
+      lastError = `the result of ${id} could not be saved: ${hide((e as Error).message).slice(0, 200)}`;
+      emit("browser_error", { message: lastError });
+    }
+    emit("browser_journey", { id, user: j.user, ok: !error && !j.outputs.some((x) => /"result":"(failed|timeout)"/.test(x)), error });
   };
   const onEvent = (e: any) => {
     if (e.ev === "start") open.set(e.id, { user: e.user, outputs: [] }), started++;
@@ -120,8 +128,8 @@ export async function startBrowserUsers(o: BrowserUsersOptions): Promise<Browser
   };
   const reader = () => {
     let buf = "";
-    return (chunk: Buffer) => {
-      buf += chunk.toString("utf8");
+    return (chunk: string) => {
+      buf += chunk;
       for (let i; (i = buf.indexOf("\n")) >= 0; buf = buf.slice(i + 1)) {
         const line = buf.slice(0, i).trim();
         if (!line) continue;
@@ -129,16 +137,25 @@ export async function startBrowserUsers(o: BrowserUsersOptions): Promise<Browser
         try { j = JSON.parse(line); } catch { /* plain text */ }
         // k6 also logs what the page itself writes to its console. That can hold a token and is no error of ours.
         if (/^browser/.test(j?.source ?? "")) continue;
-        log.write(hide(line) + "\n");
         const msg = String(j?.msg ?? line);
-        if (msg.startsWith("PERF_BROWSER ")) {
-          try { onEvent(JSON.parse(msg.slice(13))); } catch { /* a cut line: the journey then has no end and says so */ }
-        } else if (j?.level === "error" || j?.level === "fatal") lastError = hide(msg).slice(0, 300);
+        if (line.includes("PERF_SECRET ")) {
+          try { known.push(...JSON.parse(msg.slice(12))); } catch { /* cut: the k6 side has cleaned its own lines */ }
+          hide = redactor(known);
+          continue;
+        }
+        const ours = line.includes("PERF_BROWSER ");
+        // k6 logs a failed request with its whole address; what follows the ? is never needed.
+        log.write(hide(ours ? line : line.replace(/\?[^\s"\\]*/g, "?...")) + "\n");
+        if (ours) {
+          let e: any;
+          try { e = JSON.parse(msg.slice(13)); } catch { lost++; continue; }
+          onEvent(e);
+        } else if (j?.level === "error" || j?.level === "fatal") lastError = hide(msg.replace(/\?[^\s"\\]*/g, "?...")).slice(0, 300);
       }
     };
   };
-  child.stdout!.on("data", reader());
-  child.stderr!.on("data", reader());
+  child.stdout!.setEncoding("utf8").on("data", reader());
+  child.stderr!.setEncoding("utf8").on("data", reader());
 
   const closed = new Promise<number | null>((r) => {
     child.once("error", (e) => ((lastError = e.message), r(null)));
@@ -153,14 +170,14 @@ export async function startBrowserUsers(o: BrowserUsersOptions): Promise<Browser
     try { closed_processes = cleanUp(profileDir); } catch (e) { lastError ??= `could not look for left-over Chrome processes: ${(e as Error).message}`; }
     await new Promise<void>((r) => log.end(() => r()));
     const not_started = o.starts.length - started - skipped.length;
-    const state = stopWhy ? "stopped" : code === 0 && !not_started ? "finished" : "failed";
+    const state = stopWhy ? "stopped" : code === 0 && !not_started && !lost ? "finished" : "failed";
     const result: BrowserUsersResult = {
-      driver: "k6_browser", users: o.users, planned: o.starts.length, started, skipped, not_started, state,
-      error: state === "finished" ? null : (stopWhy ?? (refused ? `the browser users' sign-in was refused (HTTP ${refused}); it was not tried again` : `the browser users' process ended early (exit ${code})${lastError ? `: ${lastError}` : ""}`)),
+      driver: "k6_browser", users: o.users, planned: o.starts.length, started, skipped, not_started, lost, state,
+      error: state === "finished" ? null : (stopWhy ?? (refused ? `the browser users' sign-in was refused (HTTP ${refused}); it was not tried again` : lost ? `${lost} result${lost === 1 ? "" : "s"} of the browser users could not be saved or read${lastError ? `: ${lastError}` : ""}` : `the browser users' process ended early (exit ${code})${lastError ? `: ${lastError}` : ""}`)),
       machine: busy, web_vitals: readJson(file("browser-summary.json")) ?? {}, closed_processes,
     };
     if (killed) result.error += "; it did not stop in time and was killed";
-    writeJson(file("browser-users.json"), result);
+    try { writeJson(file("browser-users.json"), result); } catch (e) { emit("browser_error", { message: `browser-users.json could not be saved: ${(e as Error).message}` }); }
     return result;
   });
 

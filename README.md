@@ -638,7 +638,9 @@ journey that cannot finish means FAIL. It calls a step slower only with at least
 - They need `journeys/<journey>/browser-login.js`, which tells them how to sign in. The AI writes it; you read it and approve it with
   `npm run perf -- approve-browser-login <journey> --by <name> --project <project>`. Passwords stay in `.env`.
 - Every browser journey creates one more real record and counts toward `max_journeys_per_minute`. The plan before "Start test" shows how many.
-- If the test computer is too busy (80% CPU on average), the report says so and compares no times.
+- If the test computer is too busy (80% CPU on average), the report says so and compares no times. A step or journey that only took
+  too long is then INCONCLUSIVE, an error of the app is still FAIL.
+- If a browser crashes, or a result is missing, the test is INCONCLUSIVE, never PASS.
 - Discovery, preparation and validation still use Claude in Chrome.
 
 ### 10.3 When the load counts as reached: `load_tolerance`

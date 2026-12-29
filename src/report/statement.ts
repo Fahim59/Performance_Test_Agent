@@ -99,7 +99,8 @@ export function customerStatement(d: ReportData): string {
   const missedNote = missed.length > 0 && `${list(missed.map(human))} was not measured`;
 
   const gone = all.filter(browserGone).length;
-  const goneNote = gone > 0 && `${gone} more ${gone === 1 ? "journey was" : "journeys were"} broken off because the browser closed or crashed`;
+  const lost = d.browser_users?.lost ?? 0;
+  const goneNote = lost ? `the results of ${lost} more journey${lost === 1 ? " are" : "s are"} missing, so it is not known whether every customer could finish` : gone > 0 && `${gone} more ${gone === 1 ? "journey was" : "journeys were"} broken off because the browser closed or crashed`;
 
   // 3. Nothing to compare with.
   const badBaseline = busyInBaseline(d);

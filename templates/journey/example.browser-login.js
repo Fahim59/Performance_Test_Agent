@@ -4,7 +4,7 @@
 //
 // The k6 browser users do not have your signed-in session. Each user calls login() once, before its first journey.
 // - request(method, url, body, headers) sends one API request and returns { status, json, cookies }. Any answer other
-//   than 2xx ends the sign-in; 401, 403, 423 and 429 also end all browser users, so an account is not locked.
+//   than 2xx ends the sign-in; 400, 401, 403, 423 and 429 also end all browser users, so an account is not locked.
 // - env has BASE_URL, the environment's variables and the names in required_env_vars. Never write a secret here.
 // - Return what a signed-in page holds: { localStorage, sessionStorage, cookies }, names with text values.
 //   A journey without a sign-in: export const login = () => ({});

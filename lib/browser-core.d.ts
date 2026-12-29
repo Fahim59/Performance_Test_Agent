@@ -1,7 +1,8 @@
 export const GUARD_MS: number;
 export const REFUSED: number[];
-export interface Redactor { (text: unknown): string; found(text: unknown): boolean }
-export function redactor(passwords: string[], state?: LoginState | null): Redactor;
+export type Redactor = (text: unknown) => string;
+export function secretValues(v: unknown): string[];
+export function redactor(values: string[]): Redactor;
 export function cleanOutput(out: string, hide: Redactor): string;
 export interface LoginState { localStorage?: Record<string, string>; sessionStorage?: Record<string, string>; cookies?: Record<string, string> }
 export type Send = (method: string, url: string, body: unknown, headers: Record<string, string>) => { status: number; json?: any; cookies?: Record<string, string> };

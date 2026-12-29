@@ -3,7 +3,7 @@ import { readBaseline } from "../baseline.js";
 import type { StepSplit } from "../chrome/split.js";
 import { BACKGROUND, inBackground, leastMs, measuredText, measuredTime, stepRange, type MeasuredTime, type StepTime } from "../chrome/duration.js";
 import { customerStatement } from "./statement.js";
-import { browserGone, browserUserNotes, browserUsersOf, stuckCustomers, type BrowserUsersData } from "./browser.js";
+import { browserGone, browserUserNotes, browserUsersOf, busyInLoad, onlyTooLate, stuckCustomers, type BrowserUsersData } from "./browser.js";
 import { existsSync, readFileSync } from "node:fs";
 import { paths, readJson, writeJson } from "../util/paths.js";
 import { phaseAt, type Timeline } from "../phases.js";
@@ -17,6 +17,8 @@ export type Verdict = "PASS" | "FAIL" | "INCONCLUSIVE";
 
 export interface ObservationStep extends StepSplit, StepTime {
   max_wait_ms?: number;
+  /** k6 browser users only: the server answered with this error while the step waited for its result. */
+  http_error?: number;
   id: string;
   kind: "setup" | "measured";
   started_at_ms: number;
@@ -167,6 +169,7 @@ export function summarize(runId: string): ReportData {
       groups.set(f.check, g);
     }
 
+  const browserUsers = browserUsersOf(runId, profile, list.length);
   const data: ReportData = {
     run_id: runId,
     journey: profile.test_type === "mixed" ? profile.name : profile.journey,
@@ -210,7 +213,7 @@ export function summarize(runId: string): ReportData {
       list,
     },
     baseline: baselineOf(runId, profile),
-    ...(browserUsersOf(runId, profile) ? { browser_users: browserUsersOf(runId, profile) } : {}),
+    ...(browserUsers ? { browser_users: browserUsers } : {}),
     failed_samples: [...groups.values()].sort((a, b) => b.count - a.count).slice(0, 5),
     k6_errors: events.filter((e) => e.event === "k6_error").map((e) => e.message).slice(0, 10),
     verdict_proposal: { verdict: "INCONCLUSIVE", reasons: [] },
@@ -460,7 +463,14 @@ export function proposeVerdict(d: ReportData): { verdict: Verdict; reasons: stri
     if (d.test_type === "stress") reasons.push("stress: the load generator or the system could not sustain the higher steps; capacity limit needs human interpretation");
     return { verdict: "INCONCLUSIVE", reasons };
   }
-  if (limitBroken || incomplete.length || slow) return { verdict: "FAIL", reasons };
+  const late = busyInLoad(d) ? incomplete.filter(onlyTooLate) : [];
+  if (limitBroken || incomplete.length > late.length || (slow && !busyInLoad(d))) return { verdict: "FAIL", reasons };
+  if (late.length || slow) {
+    const what = [late.length && "a browser step did not end in time", slow && "a browser journey broke its time limit"].filter(Boolean).join(" and ");
+    reasons.push(`${what}, but the load machine was too busy: not known whether the app or the machine was slow`);
+    return { verdict: "INCONCLUSIVE", reasons };
+  }
+  if (d.browser_users?.lost || d.browser_users?.not_started) return { verdict: "INCONCLUSIVE", reasons };
   const unsure = browserLimitUnsure(d);
   if (unsure.length) {
     for (const o of unsure) reasons.push(`browser measured journey ${measuredText(o, (ms) => `${Math.round(ms / 10) / 100}s`)}: not known if it kept the ${d.observations.browser_limit_s}s limit, because a step in it is only known as a range`);
@@ -473,10 +483,9 @@ export function proposeVerdict(d: ReportData): { verdict: Verdict; reasons: stri
   }
   if (d.observations.planned_phases.length && usable.length === 0) return { verdict: "INCONCLUSIVE", reasons };
   // A journey whose final result could not be checked is not known to have worked: no PASS.
-  // Of the k6 browser users, a crashed browser only leaves fewer journeys: another one did reach its result during load.
-  if (toolingFailed.some((o) => o.success_condition_met !== true && !browserGone(o))) return { verdict: "INCONCLUSIVE", reasons };
+  if (toolingFailed.some((o) => o.success_condition_met !== true)) return { verdict: "INCONCLUSIVE", reasons };
   const notes = browserPhaseNotes(d);
-  reasons.push(`load reached in every phase, all thresholds passed, ${toolingFailed.some(browserGone) ? "every browser journey that was not broken off reached its result" : toolingFailed.length ? "every browser journey reached its result" : "all browser observations complete"}${notes.length ? ", but not all inside their phase" : ""}`, ...notes);
+  reasons.push(`load reached in every phase, all thresholds passed, ${toolingFailed.length ? "every browser journey reached its result" : "all browser observations complete"}${notes.length ? ", but not all inside their phase" : ""}`, ...notes);
   return { verdict: "PASS", reasons };
 }
 

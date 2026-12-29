@@ -218,8 +218,10 @@ export function lintK6Warnings(name: string): string[] {
   if (!existsSync(f)) return [];
   const src = readFileSync(f, "utf8").replace(/(^|\s)\/\/.*$/gm, "$1");
   const logsIn = /(\bstep\s*:\s*['"]|\/)[\w-]*(log[_-]?in|sign[_-]?in|authenticate)\b/i.test(src);
-  if (!logsIn || /\.stopRun\s*\(/.test(src)) return [];
-  return ["the k6 script logs in but never calls j.stopRun: when login is refused (401, 403, 423, 429), every later journey logs in again and can lock the test account"];
+  if (!logsIn) return [];
+  if (/\.stopRun\s*\(/.test(src))
+    return /\b401\b/.test(src) && !/\b400\b/.test(src) ? ["the k6 script stops at a refused login with 401 but not with 400: some servers refuse a wrong password with 400, and then every later journey logs in again and can lock the test account"] : [];
+  return ["the k6 script logs in but never calls j.stopRun: when login is refused (400, 401, 403, 423, 429), every later journey logs in again and can lock the test account"];
 }
 
 export function loadYamlLoose(file: string): any {
