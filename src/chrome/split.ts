@@ -41,10 +41,12 @@ P.addEventListener && P.addEventListener('resourcetimingbufferfull', () => { if 
 if (G.fetch) { const f = G.fetch; G.fetch = function (...a) { const n = note(a[0], a[1] && a[1].method || a[0] && a[0].method);
   // The app gets the promise that follows this note. Handing out the original would hide failures the app ignores:
   // it would count as handled here, and the browser would not raise unhandledrejection.
-  return f.apply(this, a).then((r) => { n.e = P.now(); n.r = r; return r; }, (e) => { n.e = P.now(); throw e; }); }; }
+  // A call that throws at once never runs: without an end it would look like one that never finished.
+  let p; try { p = f.apply(this, a); } catch (e) { n.e = P.now(); throw e; }
+  return p.then((r) => { n.e = P.now(); n.r = r; return r; }, (e) => { n.e = P.now(); throw e; }); }; }
 if (G.XMLHttpRequest) { const X = G.XMLHttpRequest.prototype, open = X.open, send = X.send, reqs = new WeakMap();
   X.open = function (...a) { reqs.set(this, a); return open.apply(this, a); };
-  X.send = function (...a) { const [m, u] = reqs.get(this) || [], n = note(u, m); this.addEventListener('loadend', () => { n.e = P.now(); }); return send.apply(this, a); }; }
+  X.send = function (...a) { const [m, u] = reqs.get(this) || [], n = note(u, m); this.addEventListener('loadend', () => { n.e ??= P.now(); }); try { return send.apply(this, a); } catch (e) { n.e = P.now(); throw e; } }; }
 const read = () => { const o = off(), listed = new Set();
   const es = P.getEntriesByType('resource').filter((e) => e.initiatorType === 'fetch' || e.initiatorType === 'xmlhttprequest');
   const call = (url, s, e, m) => { const u = new URL(url); return [Math.round(s + o), Math.round(e + o), HOSTS.includes(u.host) ? 1 : 0, mask(u.pathname), m]; };

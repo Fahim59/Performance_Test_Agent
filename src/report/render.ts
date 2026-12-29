@@ -1,7 +1,7 @@
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { paths, ensureDir } from "../util/paths.js";
 import { formatDuration } from "../util/duration.js";
-import { ranOutsideLoad, type ReportData } from "./summarize.js";
+import { finalVerdict, ranOutsideLoad, resultText, type ReportData } from "./summarize.js";
 import { renderSummaryHtml, splitCells, callCells, hasBackground, hasSplit, hasRange, BACKGROUND_NOTE, SPLIT_HEAD, SPLIT_NOTE, CALLS_NOTE, RANGE_NOTE } from "./summary.js";
 import { measuredText, stepTime } from "../chrome/duration.js";
 import { BASELINE_HEAD, baselineCells, baselineGroups, baselineNotes } from "./baseline.js";
@@ -103,7 +103,7 @@ export function renderMarkdown(d: ReportData): string {
       (o.phases_spanned ?? []).join(" → "),
       o.status === "complete" ? "complete" : "**incomplete**",
       o.measured_ms ? measuredText(o, (ms) => `${(ms / 1000).toFixed(2)}s`) : "-",
-      o.success_condition_met ? "met" : "**not met**",
+      resultText(o) === "met" ? "met" : `**${resultText(o)}**`,
       typeof o.business_result === "string" ? o.business_result : JSON.stringify(o.business_result ?? null),
       o.failure_cause ? `${o.failure_cause}: ${o.error ?? ""}` : "",
     ]),
@@ -133,6 +133,7 @@ export function renderMarkdown(d: ReportData): string {
     ? table(["Check", "Count (sampled)", "Example evidence"], d.failed_samples.map((f) => [f.check, f.count, JSON.stringify(f.example).slice(0, 200)]))
     : "_none_";
 
+  const fv = finalVerdict(d);
   const vars: Record<string, string> = {
     journey: d.journey,
     test_type: d.test_type,
@@ -144,7 +145,8 @@ export function renderMarkdown(d: ReportData): string {
     state: d.state,
     k6_exit_code: String(d.k6_exit_code),
     generated_at: new Date().toISOString(),
-    verdict: d.verdict_proposal.verdict,
+    verdict: fv.verdict,
+    verdict_note: fv.downgraded ? ` (the automatic checks gave ${fv.mechanical}; the investigation lowered it: ${fv.why})` : "",
     customer_statement: `**${STATEMENT_TITLE}** ${customerStatement(d)}`,
     observation_sentence: observationSentence(d),
     load_table: loadTable,

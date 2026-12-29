@@ -15,7 +15,7 @@ import { buildTimeline, expectedJourneys, resolveObservePhases, phaseAt, phasesR
 import { parseDuration } from "../src/util/duration.js";
 import { Stats } from "../src/run/stats.js";
 import { baselineJourneys, notARun, prepareBaseline, runBlocked } from "../src/baseline.js";
-import { baselineCells, baselineGroups } from "../src/report/baseline.js";
+import { baselineCells, baselineGroups, baselineNotes, notableRows } from "../src/report/baseline.js";
 import { writeChromePlan } from "../src/chrome/write.js";
 import { summarize, proposeVerdict, TOOLING, finalVerdict, type ReportData } from "../src/report/summarize.js";
 import { compareRuns } from "../src/report/compare.js";
@@ -28,7 +28,7 @@ import { observationSentence, renderMarkdown } from "../src/report/render.js";
 import { parseLogLine, stopK6, freePort } from "../src/run/k6.js";
 import { buildChromePlan } from "../src/chrome/plan.js";
 import { appHosts, installJs } from "../src/chrome/split.js";
-import { measuredTime, stepRange, stepTime } from "../src/chrome/duration.js";
+import { boundRanges, measuredTime, stepRange, stepTime } from "../src/chrome/duration.js";
 import { lintChromeSteps, lintK6Script, lintK6Warnings, loadBundle, type Bundle } from "../src/validate.js";
 import { assembleObservation, keepScreenshot } from "../src/chrome/observation.js";
 import { ChromeSteps } from "../src/schema/journey.js";
@@ -323,6 +323,9 @@ describe("verdict proposal", () => {
     const v = proposeVerdict(d);
     expect(v.verdict).toBe("PASS");
     expect(v.reasons.join("; ")).toContain("browser step open in s-1 took 22.6s, over its 20s max wait");
+    // A page open that is only known as a range is not over its max wait when it may have been fast.
+    Object.assign(d.observations.list[0].steps[0], { duration_ms: null, duration_range_ms: [300, 22583], nav: { first_paint_ms: 300 } });
+    expect(proposeVerdict(d).reasons.join("; ")).not.toContain("max wait");
   });
   it("per-phase limits skip ramps, tiny samples and a single failure", () => {
     const v = proposeVerdict(stress(phase("step_1", 60, { p95_ms: 1200, measured_total: 10, business_total: 5, business_failed: 1 }), phase("ramp_to_step_2", 120, { target_from: 60, p95_ms: 1200 }), phase("step_2", 120)));
@@ -788,7 +791,7 @@ describe("API and browser time per step", () => {
   it("slowest call: the one that ran longest inside the step, not a longer one that only touched it; carried over is marked", async () => {
     const [a, b] = await run({
       a: (call, show) => { void call(`${APP}/save`, 250).then(() => { void call(`${APP}/list`, 600); setTimeout(() => show("a-done"), 20); }); },
-      b: (call, show) => void call(`${APP}/quick`, 40).then(() => show("b-done")),
+      b: (call, show) => void call(`${APP}/quick`, 130).then(() => show("b-done")),
     });
     expect(a.slowest_call).toMatchObject({ path: "/save", carried: false });
     expect(a.carried_calls).toBe(0);
@@ -811,6 +814,21 @@ describe("API and browser time per step", () => {
     expect(splitCells(s)).toEqual(["-", "-", "too short"]);
     expect(callCells(s)).toEqual(["7 + 0, 7 carried over", "-"]);
     expect(splitCells({ ...s, duration_ms: 100 })[0]).toBe("99 ms");
+  });
+  it("a call that throws at once: the app sees the error, and it is not a call that never finished", () => {
+    const g = globalThis as any, oldFetch = g.fetch, oldX = g.XMLHttpRequest, boom = new Error("not opened");
+    delete g.__perfSplit;
+    try {
+      g.location = { href: "https://x.test/" };
+      g.fetch = () => { throw boom; };
+      g.XMLHttpRequest = class { open() {} addEventListener() {} send() { throw boom; } };
+      new Function(installJs(["x.test"]))();
+      const x = new g.XMLHttpRequest();
+      x.open("GET", "/a");
+      expect(() => x.send()).toThrow(boom);
+      expect(() => g.fetch("/b")).toThrow(boom);
+      expect(g.__perfSplit.total().pending).toEqual([]);
+    } finally { g.fetch = oldFetch; g.XMLHttpRequest = oldX; delete g.__perfSplit; }
   });
   it("a failed fetch the app ignores still raises unhandledrejection; one it handles does not", async () => {
     const g = globalThis as any, oldFetch = g.fetch, old = process.listeners("unhandledRejection"), seen: [unknown, unknown][] = [];
@@ -889,7 +907,61 @@ describe("end of a step and tab state", () => {
     await runChunks(plan("500ms"));
     clearInterval(t);
     expect(changes).toBeGreaterThan(500);
-    expect(looks).toBeLessThan(30); // 3 ms per look, then at least 30 ms rest
+    expect(looks).toBeLessThan(30); // 3 ms per look, then at least 27 ms rest
+  });
+  it("looking takes at most about a tenth of the time, also when one look is slow", async () => {
+    let spent = 0, on = false;
+    fakePage({ "#a": { text: "a", onClick: () => { on = true; } } }, () => { if (on) { const e = performance.now() + 40; while (performance.now() < e); spent += 40; } return ""; });
+    const t = setInterval(() => g.__changed?.(), 5);
+    const s = (await runChunks(plan("2s"))).steps[0];
+    clearInterval(t);
+    expect(s.result).toBe("timeout");
+    expect((spent - 120) / s.duration_ms).toBeLessThan(0.13); // without the last look and the two for evidence and success
+  });
+  /** One click step whose result is there after `at` ms, on a page that changes all the time. */
+  const seen = async (at: number, lookMs: (n: number) => number, max = "9s") => {
+    let on = 0, n = 0;
+    fakePage({ "#a": { text: "a", onClick: () => { on = Date.now(); } } }, () => {
+      if (!on) return "";
+      const e = performance.now() + lookMs(n++);
+      while (performance.now() < e);
+      return Date.now() - on >= at ? "Done" : "";
+    });
+    const t = setInterval(() => g.__changed?.(), 5);
+    try { return (await runChunks(plan(max))).steps[0]; } finally { clearInterval(t); }
+  };
+  it("a result that may have been there long before it was seen: a range from the previous look, not one number", async () => {
+    const s = await seen(300, (n) => (n === 0 ? 100 : 0)); // one slow look is enough: the script then rests 900 ms
+    expect(s).toMatchObject({ result: "ok", duration_ms: null, t_end_source: "late", split_unknown: "the step's end is only known as a range" });
+    const [from, to] = s.duration_range_ms;
+    expect(from).toBeLessThanOrEqual(300);
+    expect(to).toBeGreaterThan(900);
+    expect(s.late_ms).toBe(to - from);
+    expect(stepRange(s)).toEqual([from, to]); // a click step has no paint times: its lower end stays
+  });
+  it("steps of a normal, light page stay one exact number", async () => {
+    for (const at of [40, 130, 260, 410]) {
+      const s = await seen(at, () => 0);
+      expect(s).toMatchObject({ result: "ok", t_end_source: expect.stringMatching(/^(change|poll)$/) });
+      expect(s.duration_range_ms).toBeUndefined();
+      expect(s.late_ms).toBeLessThanOrEqual(100);
+      expect(Math.abs(s.duration_ms - at)).toBeLessThan(60);
+    }
+    // Nothing changes for a long time, then the result comes: seen at once, although the last look may be old.
+    const quiet = await step((show) => setTimeout(() => { const e = performance.now() + 250; while (performance.now() < e); show(); g.__changed(); }, 20));
+    expect(quiet).toMatchObject({ t_end_source: "change", late_ms: 0 });
+    // A result that is no page change is found by the timer, still as one number.
+    expect((await step((show) => setTimeout(show, 330))).duration_range_ms).toBeUndefined();
+  });
+  it("the same real time with light and with slow looks is not called a slowdown", async () => {
+    const at = (s: any) => ({ ...s, start_phase: "steady", end_phase: "steady" });
+    const light = at(await seen(300, () => 0)), heavy = at(await seen(300, (n) => (n === 0 ? 100 : 0)));
+    const o = (steps: any[]) => ({ obs_id: "o", phase_requested: "steady", status: "complete", success_condition_met: true, phases_spanned: ["steady"], steps });
+    const d = { run_id: "none", verdict_proposal: { verdict: "PASS", reasons: [] }, observations: { list: [o([heavy])], skipped: [], planned_phases: ["steady"] }, baseline: { list: [o([light])] } } as any;
+    const text = customerStatement(d);
+    expect(text).not.toMatch(/slower during load/);
+    expect(text).toContain("A could not be compared, because its time is a range");
+    expect(baselineGroups(d)[0].rows[0]).toMatchObject({ diff_ms: null, ratio: null });
   });
   it("records that the tab was visible", async () => expect((await step((show) => show())).tab_visible).toBe(true));
   it("not drawn although the page says visible (minimised, or another tab in front): not visible", async () => {
@@ -929,12 +1001,12 @@ describe("end of a step and tab state", () => {
 
 describe("time of steps that open a page", () => {
   /** One page-open step: the page loaded 400 ms after it opened, the script came in after 1000 ms, the result is visible `afterMs` later. */
-  async function open(afterMs: number) {
+  async function open(afterMs: number, nav = { responseStart: 5, domContentLoadedEventEnd: 300, loadEventEnd: 400 }, paint: number[] = [250, 260]) {
     const g = globalThis as any, real = performance, now = Date.now();
     fakePage({}, () => (Date.now() - now >= afterMs ? "Ready" : ""));
     delete g.__perfSplit;
     const oldFetch = g.fetch;
-    Object.defineProperty(g, "performance", { configurable: true, writable: true, value: { timeOrigin: now - 1000, now: () => Date.now() - now + 1000, getEntriesByType: (t: string) => (t === "navigation" ? [{ responseStart: 5, domContentLoadedEventEnd: 300, loadEventEnd: 400 }] : []) } });
+    Object.defineProperty(g, "performance", { configurable: true, writable: true, value: { timeOrigin: now - 1000, now: () => Date.now() - now + 1000, getEntriesByType: (t: string) => (t === "navigation" ? [nav] : t === "paint" ? paint.map((startTime) => ({ startTime })) : []) } });
     try {
       const cs = ChromeSteps.parse({ journey: "demo", start_url: "{{base_url}}/create", stop_rule: "stop", success: { text: "Ready" }, steps: [{ id: "open", kind: "measured", do: "o", action: "navigate", url: "{{base_url}}/create", expect_text: "Ready" }] });
       return await runChunks(buildChromePlan(cs, "https://x.test", 5, 50));
@@ -944,9 +1016,15 @@ describe("time of steps that open a page", () => {
     const o = await open(0), s = o.steps[0];
     expect(o.status).toBe("complete");
     expect(s).toMatchObject({ duration_ms: null, t_end_source: "range", split_unknown: "the step's end is only known as a range" });
-    expect(s.duration_range_ms[0]).toBe(400);
+    expect(s.duration_range_ms[0]).toBe(250); // first paint, not the load event at 400
     expect(s.duration_range_ms[1]).toBeGreaterThanOrEqual(1000);
-    expect(stepTime(s, (ms) => `${ms} ms`)).toMatch(/^400 ms to 1\d\d\d ms$/);
+    expect(stepTime(s, (ms) => `${ms} ms`)).toMatch(/^250 ms to 1\d\d\d ms$/);
+  });
+  it("the range starts when the page could first show anything, not at a late load event", async () => {
+    const slowLoad = { responseStart: 20, domContentLoadedEventEnd: 300, loadEventEnd: 900 };
+    expect((await open(0, slowLoad, [310])).steps[0].duration_range_ms[0]).toBe(310);
+    expect((await open(0, slowLoad, [])).steps[0].duration_range_ms[0]).toBe(20); // never painted: from the first byte
+    expect((await open(0, slowLoad, [99999])).steps[0].duration_range_ms).toSatisfy((r: number[]) => r[0] === r[1]);
   });
   it("result appears after the first check: the exact time", async () => {
     const s = (await open(300)).steps[0];
@@ -955,12 +1033,20 @@ describe("time of steps that open a page", () => {
     expect(s.duration_ms).toBeGreaterThanOrEqual(1300);
     expect(s.duration_ms).toBeLessThan(1600);
   });
-  it("older runs that used the page load show it as a lower end only", () => {
+  it("older runs that used the page load: from the first byte up to the next step", () => {
     const old = { kind: "measured", duration_ms: 816, t_end_source: "navigation_timing" }, click = { kind: "measured", duration_ms: 100, t_end_source: "poll" };
-    expect(stepTime(old, (ms) => `${ms} ms`)).toBe("at least 816 ms");
-    expect(measuredTime([old, click])).toEqual({ measured_ms: 916, measured_max_ms: null });
+    const ms = (n: number) => `${n} ms`;
+    expect(stepTime(old, ms)).toBe("not known");
+    expect(stepTime({ ...old, nav: { ttfb_ms: 6 } }, ms)).toBe("at least 6 ms");
+    expect(measuredTime([old, click])).toEqual({ measured_ms: 100, measured_max_ms: null });
+    const known = boundRanges([{ ...old, nav: { ttfb_ms: 6 }, started_at_ms: 1000 }, { ...click, started_at_ms: 3500 }]);
+    expect(stepTime(known[0], ms)).toBe("6 ms to 2500 ms");
+    expect(known[1]).toEqual({ ...click, started_at_ms: 3500 });
+    expect(measuredTime(known)).toEqual({ measured_ms: 106, measured_max_ms: 2600 });
+    // Runs in between recorded a range, but from the load event.
+    expect(stepRange({ duration_ms: null, duration_range_ms: [6000, 8000], nav: { ttfb_ms: 40 } })).toEqual([40, 8000]);
     expect(measuredTime([click, { kind: "setup", duration_ms: 5 }])).toEqual({ measured_ms: 100 });
-    expect(measuredTime([click, { kind: "measured", duration_ms: null, duration_range_ms: [400, 1000] }])).toEqual({ measured_ms: 500, measured_max_ms: 1100 });
+    expect(measuredTime([click, { kind: "measured", duration_ms: null, duration_range_ms: [400, 1000], nav: { first_paint_ms: 400 } }])).toEqual({ measured_ms: 500, measured_max_ms: 1100 });
   });
 });
 
@@ -1172,7 +1258,7 @@ describe("Chrome outside the load, and runs cut short, in the verdict and report
     expect(verdict(range, 3)).toMatchObject({ verdict: "INCONCLUSIVE", reasons: [expect.stringContaining("2s to 4s: not known if it kept the 3s limit")] });
     expect(verdict(range, 5).verdict).toBe("PASS");
     expect(verdict(range, 1).verdict).toBe("FAIL");
-    expect(verdict({ measured_ms: 2000, measured_max_ms: null }, 3).verdict).toBe("PASS"); // older run, upper end not recorded
+    expect(verdict({ measured_ms: 2000, measured_max_ms: null }, 3).verdict).toBe("INCONCLUSIVE"); // no known upper end: the limit may lie inside
   });
   it("reports say Chrome ran with the load only when it did", () => {
     const claims = /in parallel|alongside|while the simulated traffic ran/i;
@@ -1231,20 +1317,22 @@ describe("customer statement at the top of the report", () => {
     expect(t).not.toMatch(/load caused|caused by|because of the load|fault/i);
     return t;
   };
-  const range = { duration_ms: null, duration_range_ms: [400, 3000], app_api_ms: undefined, split_unknown: "x" };
+  const range = { duration_ms: null, duration_range_ms: [400, 3000], nav: { first_paint_ms: 400 }, app_api_ms: undefined, split_unknown: "x" };
 
   it("1. a failed or timed-out step: which one, and that the customer could not finish", () => {
     const stuck = st("save_order", 0, 0, 0, { result: "timeout", max_wait_ms: 30000, error: "expected result not visible", end_phase: "ramp_down" });
-    expect(say(null, [obs([st("a", 900), stuck], "peak")], "FAIL")).toBe("The customer could not finish: Save Order did not show its result within 30 s during load (Peak). Cause not established.");
-    expect(say([[st("a", 9), st("save_order", 5)]], [obs([{ ...stuck, result: "failed" }], "peak")], "FAIL")).toBe("The customer could not finish: Save Order failed during load (Peak). Cause not established.");
+    expect(say(null, [obs([st("a", 900), stuck], "peak")], "FAIL")).toBe("The customer could not finish: Save Order did not show its result within 30 s during load (Peak and Ramp Down). Cause not established.");
+    expect(say([[st("a", 9), st("save_order", 5)]], [obs([{ ...stuck, result: "failed" }], "peak")], "FAIL")).toBe("The customer could not finish: Save Order failed during load (Peak and Ramp Down). Cause not established.");
     expect(say([[st("a", 9), stuck]], [obs([stuck])], "FAIL")).toContain("Cause not established, and this step fails without load too.");
     expect(say(null, [obs([stuck], "peak"), obs([st("a", 9)], "recovery")], "FAIL")).toMatch(/Cause not established\.$/);
     expect(say(null, [obs([stuck], "peak"), obs([stuck], "recovery")], "FAIL")).toContain("2 of 2 Chrome journeys got stuck.");
-    expect(say(null, [obs([st("save", 9)], "steady", { success_condition_met: false })], "PASS")).toContain("the expected result did not appear after Save during load");
+    expect(say(null, [obs([st("save", 9)], "steady", { success_condition_met: false })], "FAIL")).toContain("the expected result did not appear after Save during load");
+    const late = { start_phase: "after_test", end_phase: "after_test" };
+    expect(say(null, [obs([st("save", 9), st("find", 9, 0, 0, late)], "steady", { success_condition_met: false })], "FAIL")).toBe("The customer could not finish: the expected result did not appear after Find after the load had ended. Cause not established.");
   });
   it("1. a stuck step after the load, or a browser tool error, is not a stuck customer", () => {
     const after = { start_phase: "after_test", end_phase: "after_test" };
-    expect(say(null, [obs([st("a", 0, 0, 0, { result: "timeout", ...after })])], "FAIL")).toMatch(/was not measured: Chrome ran only outside the load/);
+    expect(say(null, [obs([st("a", 0, 0, 0, { result: "timeout", ...after })])], "FAIL")).toMatch(/was not measured: Chrome ran only outside the load, and it could not finish there either \(A\)\./);
     expect(say(null, [obs([st("a", 0, 0, 0, { result: "failed", error: "tooling: Detached while handling command" })])], "INCONCLUSIVE")).toMatch(/was not measured: the browser tool failed/);
   });
   it("2. not measured: Chrome off, no journey, outside the load, tab not reliable", () => {
@@ -1311,6 +1399,28 @@ describe("customer statement at the top of the report", () => {
     const base = [[st("save", 500)]];
     expect(say(base, [obs([st("save", 3000)], "peak"), obs([st("save", 900)], "recovery")])).toContain("3 s in Peak, 0.5 s without load");
     expect(say(base, [obs([st("save", 500)], "peak"), obs([st("save", 1, 0, 0, { result: "not_run" })], "recovery", { status: "incomplete", error: "tooling: x" })], "INCONCLUSIVE")).toContain("Recovery was not measured");
+  });
+  it("names the phase where the step ran, not where the journey was planned; both when it crossed", () => {
+    const base = [[st("open", 100), st("save", 500)]];
+    const run = (a: string, b: string) => [obs([st("open", 100), st("save", 2000, 0, 0, { start_phase: a, end_phase: b })], "peak")];
+    expect(say(base, run("recovery", "recovery"))).toContain("2 s in Recovery, 0.5 s without load");
+    expect(say(base, run("peak", "ramp_down"))).toContain("2 s in Peak and Ramp Down, 0.5 s without load");
+    expect(say(null, run("peak", "ramp_down"))).toContain("Save with 2 s (Peak and Ramp Down)");
+    expect(baselineGroups(data(base, run("recovery", "recovery"))).map((g) => [g.phase, g.samples, g.rows.map((r) => r.id)])).toEqual([["peak", 1, ["open"]], ["recovery", 1, ["save"]]]);
+    // Planned for peak, but every step ran in recovery: peak was not measured.
+    expect(say(base, [obs([st("open", 100, 0, 0, { start_phase: "recovery", end_phase: "recovery" }), st("save", 500, 0, 0, { start_phase: "recovery", end_phase: "recovery" })], "peak")])).toContain("Peak was not measured");
+  });
+  it("a step that ran through three phases names all of them", () => {
+    const run = [obs([st("save", 2000, 0, 0, { start_phase: "peak", end_phase: "recovery", phases: ["peak", "ramp_down", "recovery"] })], "peak")];
+    expect(say([[st("save", 500)]], run)).toContain("2 s in Peak, Ramp Down and Recovery");
+  });
+  it("short table: a page-open in the background with a wide range is shown, not called quick; samples are counted per step", () => {
+    const bg = { duration_ms: null, duration_range_ms: [40, 8000], t_end_source: "range", nav: { first_paint_ms: 40 }, tab_visible: false };
+    const g = baselineGroups(data([[st("open", 200)]], [obs([{ ...st("open", 0), ...bg }], "peak")]));
+    expect(notableRows(g[0]).map((r) => r.id)).toEqual(["open"]);
+    const two = data([[st("open", 100), st("save", 500)]], [obs([st("open", 100, 0, 0, { start_phase: "peak", end_phase: "peak" }), st("save", 2000, 0, 0, { start_phase: "peak", end_phase: "peak" })], "peak"), obs([st("open", 100, 0, 0, { start_phase: "peak", end_phase: "peak" }), st("save", 2100, 0, 0, { start_phase: "peak", end_phase: "ramp_down" })], "peak")]);
+    expect(baselineNotes(two).join(" ")).toContain("During load (peak): 1 to 2 journeys per step, median where there is more than one.");
+    expect(baselineNotes(two).join(" ")).toContain("During load (peak and ramp_down): single sample.");
   });
   it("several journeys: median with the parts of the same journeys, and no 'single sample'", () => {
     const t = say([[st("s", 100, 0, 300)], [st("s", 200, 0, 300)], [st("s", 9000)]], [obs([st("s", 1200, 0, 300)], "steady"), obs([st("s", 1400, 0, 300)], "steady", { obs_id: "steady-2" })]);
@@ -1590,6 +1700,113 @@ describe("baseline without load", () => {
     }
     expect(renderSummaryHtml(d)).toContain("1 other step took under 0.3 s");
   });
+  /** A run whose Chrome journeys returned these records; `tool` is an error the observer saw. */
+  const journeys = (list: { phase?: string; at?: number; steps: Record<string, unknown>[]; tool?: string }[], limit?: number) => {
+    const s = setup((y) => (limit ? y.replace("# browser_journey_max_seconds: 10", `browser_journey_max_seconds: ${limit}`) : y));
+    finished(s, { fill: 10, save: 10 });
+    list.forEach(({ phase = "steady", at = 60_000, steps, tool }, i) => {
+      let t = T + 300_000 + at;
+      const outputs = steps.map((r) => { const ms = (r.duration_ms as number) ?? 100, o = { started_at_ms: t, ended_at_ms: t + ms, duration_ms: ms, t_end_source: "poll", result: "ok", ...r }; t += ms; return JSON.stringify(o); });
+      put(paths.runFile(s.id, `observations/steady-${i + 1}.json`), JSON.stringify({ obs_id: `steady-${i + 1}`, phase_requested: phase, outputs, error: tool ?? null }));
+    });
+    return summarize(s.id);
+  };
+  const good = [{ id: "fill" }, { id: "save", success: true }];
+  it("final result missing: FAIL, also outside the load, where the reason says so", () => {
+    const missing = [{ id: "fill" }, { id: "save", success: false }];
+    const d = journeys([{ steps: missing }]);
+    expect(d.verdict_proposal).toMatchObject({ verdict: "FAIL", reasons: [expect.stringMatching(/steady-1 incomplete .*the expected final result did not appear$/)] });
+    expect(d.observations).toMatchObject({ complete: 0, incomplete: 1 });
+    expect(d.customer_statement).toContain("The customer could not finish: the expected result did not appear after Save during load (Steady)");
+    const out = journeys([{ steps: missing, at: 400_000 }]).verdict_proposal;
+    expect(out.verdict).toBe("FAIL");
+    expect(out.reasons.join()).toContain("the expected final result did not appear (outside the load)");
+    expect(journeys([{ steps: missing, tool: "tooling: Detached while handling command" }]).verdict_proposal.verdict).toBe("FAIL"); // the page had already checked it
+  });
+  it("final result not checked because of a tool error: INCONCLUSIVE, also next to a good journey", () => {
+    const lost = { steps: [{ id: "fill" }], tool: "tooling: browser_batch timed out" };
+    for (const d of [journeys([lost]), journeys([{ steps: good }, lost])]) {
+      expect(d.verdict_proposal.verdict).toBe("INCONCLUSIVE");
+      expect(d.observations.list.at(-1)!.failure_cause).toBe("tooling");
+      expect(d.customer_statement).not.toContain("could not finish");
+    }
+    // The page confirmed the result before the tool failed: nothing is unknown.
+    const v = journeys([{ steps: good }, { steps: good, tool: "tooling: browser_batch timed out" }]).verdict_proposal;
+    expect(v.verdict).toBe("PASS");
+    expect(v.reasons.join()).not.toContain("all browser observations complete");
+  });
+  it("a step timeout the page recorded is a FAIL, even when the tool fails afterwards", () => {
+    const stuck = { steps: [{ id: "fill" }, { id: "save", result: "timeout", error: "expected result not visible within 30s" }], tool: "tooling: browser_batch timed out" };
+    const d = journeys([stuck, { steps: good }]);
+    expect(d.verdict_proposal.verdict).toBe("FAIL");
+    expect(d.verdict_proposal.reasons.join()).toContain("expected result not visible within 30s; after that the browser tool failed too");
+    expect(d.customer_statement).toContain("Save did not show its result");
+  });
+  it("pass table: a range is shown as a range, and passes only when all of it is under the limit", () => {
+    const row = (range: [number, number], limit: number) => {
+      const d = journeys([{ steps: [{ id: "fill", duration_ms: 1, duration_range_ms: range, t_end_source: "range", nav: { first_paint_ms: range[0] } }, { id: "save", duration_ms: 0, success: true }] }], limit);
+      return [d.verdict_proposal.verdict, renderSummaryHtml(d).match(/Real-user journey time.*?<\/tr>/)![0].replace(/<[^>]*>/g, "|")];
+    };
+    expect(row([1200, 3400], 5)).toEqual(["PASS", expect.stringMatching(/1\.2 s to 3\.4 s\|+✔ Pass/)]);
+    expect(row([1200, 3400], 2)).toEqual(["INCONCLUSIVE", expect.stringMatching(/1\.2 s to 3\.4 s\|+Not known/)]);
+    expect(row([1200, 3400], 1)).toEqual(["FAIL", expect.stringMatching(/1\.2 s to 3\.4 s\|+✘ Fail/)]);
+    const none = journeys([{ steps: [{ id: "fill" }], tool: "tooling: x" }], 5);
+    expect(renderSummaryHtml(none)).toMatch(/no finished journey<\/td><td class="no">Not measured/);
+  });
+  it("a lost tool output is not a failure of the app", () => {
+    for (const steps of [[{ id: "fill" }], [{ id: "save", success: true }]]) {
+      const d = journeys([{ steps }]), o = d.observations.list[0];
+      expect(o).toMatchObject({ status: "incomplete", failure_cause: "tooling", error: expect.stringMatching(/not run \(no record returned\)/) });
+      expect(d.verdict_proposal.verdict).not.toBe("FAIL");
+      expect(d.customer_statement).not.toContain("could not finish");
+    }
+    expect(journeys([{ steps: [{ id: "fill" }] }]).verdict_proposal.verdict).toBe("INCONCLUSIVE");
+  });
+  it("a final result nobody could look at is not reported as missing", () => {
+    const d = journeys([{ steps: [{ id: "fill" }], tool: "tooling: browser_batch timed out" }]);
+    expect(renderSummaryHtml(d)).toContain("It could not be checked whether the expected result appeared");
+    expect(renderSummaryHtml(d)).not.toContain("The expected result did not appear");
+    for (const t of [renderMarkdown(d), renderTechnicalHtml(d)]) { expect(t).toContain("could not be checked"); expect(t).not.toMatch(/(\*\*|<b>)not met/); }
+    expect(renderSummaryHtml(journeys([{ steps: [{ id: "fill" }, { id: "save", success: false }] }]))).toContain("The expected result did not appear");
+  });
+  it("a stuck step is a FAIL although another phase missed its load, but not when its own phase did", () => {
+    const d = journeys([{ steps: [{ id: "fill" }, { id: "save", result: "timeout", error: "expected result not visible within 30s" }] }]);
+    const own = d.load.phases.find((p) => p.name === "steady")!;
+    d.load.phases.push({ ...own, name: "recovery", reached: false, achieved_percent: 50 });
+    expect(proposeVerdict(d)).toMatchObject({ verdict: "FAIL", reasons: expect.arrayContaining([expect.stringContaining("target load not reached in: recovery")]) });
+    own.reached = false;
+    expect(proposeVerdict(d).verdict).toBe("INCONCLUSIVE");
+  });
+  it("a journey whose tool failed after the result was confirmed still has to keep the time limit", () => {
+    const slow = { steps: [{ id: "fill", duration_ms: 20_000 }, { id: "save", success: true }], tool: "tooling: browser_batch timed out" };
+    const d = journeys([{ steps: good }, slow], 5);
+    expect(d.verdict_proposal.verdict).toBe("FAIL");
+    expect(renderSummaryHtml(d)).toMatch(/>20(\.1)? s<\/td><td class="no">✘ Fail/);
+    expect(d.customer_statement).toContain("Fill with 20 s");
+  });
+  it("a limit a few milliseconds under the range is broken, not kept", () => {
+    const d = journeys([{ steps: [{ id: "fill", duration_ms: null, duration_range_ms: [5004, 9000], t_end_source: "late" }, { id: "save", duration_ms: 0, success: true }] }], 5);
+    expect(d.verdict_proposal.verdict).toBe("FAIL");
+  });
+  it("the reason of a lowered verdict is not cut at a line break, and the banner does not call a failure missing evidence", () => {
+    const d = journeys([{ steps: good }]);
+    put(paths.runFile(d.run_id, "analysis.md"), "### Verdict\nFAIL, the order page showed the wrong\nprice for 3 of 5 orders.\n\n### Next\nx\n");
+    expect(renderMarkdown(d)).toContain("the order page showed the wrong price for 3 of 5 orders.)");
+    expect(renderSummaryHtml(d)).toContain("the investigation found a failure");
+    expect(renderSummaryHtml(d)).not.toContain("did not collect enough evidence");
+  });
+  it("every report file shows the final verdict, and why the investigation lowered it", () => {
+    const d = journeys([{ steps: good }]);
+    expect(d.verdict_proposal.verdict).toBe("PASS");
+    expect(renderMarkdown(d)).toContain("> **Proposed verdict: PASS**\n");
+    put(paths.runFile(d.run_id, "analysis.md"), "### Verdict\nFAIL, the wrong price was shown.\n");
+    const [md, html, tech] = [renderMarkdown(d), renderSummaryHtml(d), renderTechnicalHtml(d)];
+    expect(md).toContain("> **Proposed verdict: FAIL** (the automatic checks gave PASS; the investigation lowered it: FAIL, the wrong price was shown.)");
+    expect(md).not.toContain("Proposed verdict: PASS");
+    expect(html).toContain("Result: FAILED");
+    expect(tech).toContain("Proposed verdict: FAILED");
+    for (const t of [md, html, tech]) expect(t).toContain("the wrong price was shown");
+  });
   it("the customer statement is under the verdict in all three files, with its limits in technical.html, and never changes the verdict", () => {
     const s = setup();
     s.prepare();
@@ -1636,6 +1853,11 @@ describe("baseline without load", () => {
     hide(`${s.id}-baseline`, "baseline-1");
     expect(baselineCells(baselineGroups(summarize(s.id))[0].rows[1])[0]).toContain("not reliable");
   });
+  it("the README does not promise a test without the human", () => {
+    const start = readFileSync("README.md", "utf8").split("## 11. Step 5")[1].split("### 11.1")[0];
+    expect(start).not.toContain("everything runs automatically");
+    expect(start).toMatch(/Click Claude's new Chrome tab once[\s\S]*Decide if the baseline fails/);
+  });
   it("the plan shown before the test asks the human to put Claude's tab in front, only when Chrome is on", () => {
     expect(setup().b.warnings.join("\n")).toMatch(/Chrome tab: .*click that tab once/);
     expect(setup((y) => y.replace("enabled: true", "enabled: false")).b.warnings.join("\n")).not.toContain("Chrome tab:");
@@ -1680,7 +1902,8 @@ describe("baseline without load", () => {
   const compare = (base: any[][], load: { phase: string; steps: any[] }[]) =>
     baselineGroups({ baseline: { taken_at: null, problem: null, incomplete: null, list: base.map((steps) => ({ steps })) }, observations: { list: load.map((l) => ({ phase_requested: l.phase, steps: l.steps })) } } as any);
   it("several journeys use the median, and phases are not mixed", () => {
-    const g = compare([[step("a", 100)], [step("a", 900)], [step("a", 200)]], [{ phase: "peak", steps: [step("a", 1000)] }, { phase: "peak", steps: [step("a", 2000)] }, { phase: "recovery", steps: [step("a", 210)] }]);
+    const at = (phase: string, ms: number) => ({ phase, steps: [step("a", ms, { start_phase: phase, end_phase: phase })] });
+    const g = compare([[step("a", 100)], [step("a", 900)], [step("a", 200)]], [at("peak", 1000), at("peak", 2000), at("recovery", 210)]);
     expect(g.map((x) => [x.phase, x.samples, x.rows[0].base.ms, x.rows[0].load.ms, x.rows[0].ratio])).toEqual([["peak", 2, 200, 1500, 7.5], ["recovery", 1, 200, 210, null]]);
   });
   it("a ratio needs a change of at least 100 ms, faster steps included", () => {
@@ -1691,7 +1914,7 @@ describe("baseline without load", () => {
     expect(r(0, 300)[1]).toBe("-");
   });
   it("a range on either side, or in one of several journeys, never gets a difference or ratio", () => {
-    const range = step("a", 0, { duration_ms: null, duration_range_ms: [900, 3400] });
+    const range = step("a", 0, { duration_ms: null, duration_range_ms: [900, 3400], nav: { first_paint_ms: 900 } });
     for (const [b, l] of [[[[range]], [step("a", 5000)]], [[[step("a", 100)]], [range]], [[[step("a", 100)], [range]], [step("a", 5000)]]] as [any[][], any[]][]) {
       const row = compare(b, [{ phase: "steady", steps: l }])[0].rows[0];
       expect(row).toMatchObject({ diff_ms: null, ratio: null });

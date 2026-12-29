@@ -11,7 +11,7 @@
 | k6 state | {{state}} (exit code {{k6_exit_code}}) |
 | Report generated | {{generated_at}} |
 
-> **Proposed verdict: {{verdict}}**
+> **Proposed verdict: {{verdict}}**{{verdict_note}}
 >
 > {{customer_statement}}
 >

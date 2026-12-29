@@ -24,7 +24,7 @@ You write the investigation part of the report for `run_id` in project `<project
       In a step, "app API" or "third party" time means such a call was running, not that the user waited for it. Name
       no cause for a step under 100 ms or with an unknown split. A step or journey time given as a range
       (`duration_range_ms`, `measured_max_ms`, or `t_end_source: navigation_timing` in older runs) is never one
-      number: do not compare it, and do not put it in a ratio. `tab_visible: false` means the tab was in the background:
+      number, and "at least" or "not known" is not a time either: do not compare it, and do not put it in a ratio. `tab_visible: false` means the tab was in the background:
       say the time is not reliable, name no cause and give no ratio for it. It never changes the verdict.
    5. Baseline (`baseline` in report-data.json: the same Chrome journey without load, before the run). The report shows the
       times side by side; do not repeat the table. It never counts as an observation and never supports or changes the

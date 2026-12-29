@@ -107,9 +107,11 @@ if (v !== undefined) return v; } };
 // Was the page hidden at any time between a and b? Chrome keeps the history, so a short change is not missed.
 const hiddenIn = (a, b) => { const off = Date.now() - performance.now(), es = performance.getEntriesByType('visibility-state');
 return document.visibilityState === 'hidden' || es.some((e, i) => e.name === 'hidden' && e.startTime + off < b && (es[i + 1] ? es[i + 1].startTime + off : Infinity) > a + 2); };`;
-/** The expected result is looked for again after at least this many times the cost of one look, so looking stays cheap. */
-const CHECK_REST = 10;
-const FALLBACK_MS = 100;
+/** The expected result is looked for again after this many times the cost of one look: looking takes at most 10% of the time. */
+const CHECK_REST = 9;
+const FALLBACK_MS = 50;
+/** When the result may have been there longer than this before the script looked, the step's time is a range. */
+const LATE_MS = 100;
 const CLICKABLE = "button, a, [role=button], [role=option], [role=menuitem], [role=tab], [role=combobox], input[type=submit], input[type=button], label";
 
 /**
@@ -169,31 +171,34 @@ const t0 = ${o.tStart};
 let actionError = ${o.readClickError ? `S.getItem(${q(KEY.clickErr)}) || null; S.removeItem(${q(KEY.clickErr)});` : "null;"}
 try { ${o.action} } catch (e) { actionError = String(e && e.message || e); }
 const ok = () => { try { return ${o.cond}; } catch (e) { return false; } };
-let tEnd = Date.now(), byTimer = false, range = null;
-const firstCheck = !actionError && ok();
+let tEnd = Date.now(), byTimer = false, range = null, late = 0;
+const look = performance.now(), firstCheck = !actionError && ok(), firstRest = performance.now() + (performance.now() - look) * ${CHECK_REST};
 // Look when the page changes: Chrome slows timers to about 1 s in a hidden tab, but not this. The timer finds what is
 // no page change (a stylesheet, a typed value) and ends the wait.
 const found = firstCheck || !actionError && await new Promise((done) => {
-  let next = 0, later = 0;
+  let next = firstRest, later = 0, lastLook = Date.now();
   const end = (v) => { seen.disconnect(); clearInterval(timer); clearTimeout(later); done(v); };
   const watch = () => seen.observe(document, { subtree: true, childList: true, characterData: true, attributes: true });
-  const check = (t) => { if (later) { clearTimeout(later); later = 0; watch(); } const s = performance.now(); tEnd = Date.now(); if (ok()) { byTimer = t; end(true); return true; }
-    next = performance.now() + Math.min((performance.now() - s) * ${CHECK_REST}, ${FALLBACK_MS}); };
+  // atOnce: called by the first page change since the last look, so the result cannot have been there before.
+  const check = (t, atOnce) => { if (later) { clearTimeout(later); later = 0; watch(); } const s = performance.now(); tEnd = Date.now(); if (ok()) { byTimer = t; late = atOnce ? 0 : tEnd - lastLook; if (late > ${LATE_MS}) range = [Math.round(lastLook - t0), Math.round(tEnd - t0)]; end(true); return true; }
+    lastLook = Date.now(); next = performance.now() + (performance.now() - s) * ${CHECK_REST}; };
   // Many changes in a row: stop watching for the rest, because Chrome's note of every change costs the page time too.
-  const seen = new MutationObserver(() => { const wait = next - performance.now(); if (wait <= 0) return check(false); seen.disconnect(); later = setTimeout(() => check(false), wait); });
+  const seen = new MutationObserver(() => { const wait = next - performance.now(); if (wait <= 0) return check(false, true); seen.disconnect(); later = setTimeout(() => check(false), wait); });
   watch();
-  const timer = setInterval(() => { if (!check(true) && Date.now() - t0 >= ${o.maxMs}) end(false); }, ${FALLBACK_MS});
+  const timer = setInterval(() => { const over = Date.now() - t0 >= ${o.maxMs}; if ((over || performance.now() >= next) && !check(true) && over) end(false); }, ${FALLBACK_MS});
 });
 ${o.nav ? `// This script starts some seconds after the page opened. If the result was already visible, when it appeared is not
-// known: record a range from the page load to now, never one number.
-if (firstCheck) { const n = performance.getEntriesByType('navigation')[0]; if (n) range = [Math.round(n.loadEventEnd || n.domContentLoadedEventEnd || 0), tEnd - Math.round(t0)]; }` : ""}
+// known: record a range from the first moment the page could show anything to now, never one number.
+const opened = performance.getEntriesByType('navigation')[0], paints = performance.getEntriesByType('paint').map((e) => e.startTime);
+const firstPaint = Math.round(paints.length ? Math.min(...paints) : opened ? opened.responseStart : 0);
+if (firstCheck) range = [Math.min(firstPaint, tEnd - Math.round(t0)), tEnd - Math.round(t0)];` : ""}
 const error = actionError || (found ? null : 'expected result not visible within ${Math.round(o.maxMs / 1000)}s');
-const r = { ...meta, started_at_ms: Math.round(t0), ended_at_ms: tEnd, ...(range ? { duration_ms: null, duration_range_ms: range, t_end_source: 'range' } : { duration_ms: tEnd - Math.round(t0), t_end_source: byTimer ? 'poll' : 'change' }),
-  result: found ? 'ok' : (actionError ? 'failed' : 'timeout'), error, path: location.pathname.slice(0, 80) };
+const r = { ...meta, started_at_ms: Math.round(t0), ended_at_ms: tEnd, ...(range ? { duration_ms: null, duration_range_ms: range, t_end_source: late ? 'late' : 'range' } : { duration_ms: tEnd - Math.round(t0), t_end_source: byTimer ? 'poll' : 'change' }),
+  ...(found && !(range && !late) ? { late_ms: late } : {}), result: found ? 'ok' : (actionError ? 'failed' : 'timeout'), error, path: location.pathname.slice(0, 80) };
 ${o.capture ? `if (found) { try { r.capture = String(${o.capture}); } catch (e) { r.capture = null; } }` : ""}
 ${o.success ? `r.success = found && (() => { try { return ${o.success.cond}; } catch (e) { return false; } })();${o.success.capture ? ` if (r.success) { try { r.business_result = String(${o.success.capture}); } catch (e) { r.business_result = null; } }` : ""}` : ""}
 if (!found) r.evidence = (document.body?.innerText || '').replace(/\\s+/g, ' ').slice(0, 300);
-${o.nav ? `const n = performance.getEntriesByType('navigation')[0]; if (n) r.nav = { ttfb_ms: Math.round(n.responseStart), dom_ms: Math.round(n.domContentLoadedEventEnd), load_ms: Math.round(n.loadEventEnd) };` : ""}
+${o.nav ? `const n = opened; if (n) r.nav = { ttfb_ms: Math.round(n.responseStart), first_paint_ms: firstPaint, dom_ms: Math.round(n.domContentLoadedEventEnd), load_ms: Math.round(n.loadEventEnd) };` : ""}
 const drawnAfter = await drawn(), states = [${o.nav ? "" : "drawnBefore, "}drawnAfter];
 if (hiddenIn(t0, tEnd) || states.includes(false)) r.tab_visible = false; else if (!states.includes(undefined)) r.tab_visible = true;
 ${o.continueOnFailure ? "" : `if (!found) S.setItem(${q(KEY.abort)}, '1');`}

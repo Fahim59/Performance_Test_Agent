@@ -1,7 +1,7 @@
 import { readObservations } from "../chrome/observation.js";
 import { readBaseline } from "../baseline.js";
 import type { StepSplit } from "../chrome/split.js";
-import { BACKGROUND, inBackground, leastMs, measuredTime, timeText, type MeasuredTime, type StepTime } from "../chrome/duration.js";
+import { BACKGROUND, inBackground, leastMs, measuredText, measuredTime, stepRange, type MeasuredTime, type StepTime } from "../chrome/duration.js";
 import { customerStatement } from "./statement.js";
 import { existsSync, readFileSync } from "node:fs";
 import { paths, readJson, writeJson } from "../util/paths.js";
@@ -26,6 +26,10 @@ export interface ObservationStep extends StepSplit, StepTime {
   evidence?: string | null;
   start_phase?: string | null;
   end_phase?: string | null;
+  /** Every phase the step ran in, when there are more than its first and last. */
+  phases?: string[];
+  /** Last step only: was the journey's final result there? */
+  success?: boolean;
 }
 
 export interface Observation extends Partial<MeasuredTime> {
@@ -128,11 +132,12 @@ export function summarize(runId: string): ReportData {
       for (const s of o.steps ?? []) {
         if (t0 && s.started_at_ms) s.start_phase = phaseOf(s.started_at_ms);
         if (t0 && s.ended_at_ms) s.end_phase = phaseOf(s.ended_at_ms);
+        const [from, to] = [s.start_phase, s.end_phase].map((p) => tl.phases.findIndex((x) => x.name === p));
+        if (from >= 0 && to > from + 1) s.phases = tl.phases.slice(from, to + 1).map((p) => p.name);
       }
-      o.phases_spanned = [...new Set((o.steps ?? []).flatMap((s) => [s.start_phase, s.end_phase]).filter(Boolean) as string[])];
+      o.phases_spanned = [...new Set((o.steps ?? []).flatMap((s) => s.phases ?? [s.start_phase, s.end_phase]).filter(Boolean) as string[])];
       Object.assign(o, measuredTime(o.steps ?? []));
-      const bad = (o.steps ?? []).find((s) => s.result !== "ok" && s.result !== "not_run");
-      o.failure_cause = o.status === "complete" ? null : [bad?.error, o.error].some((e) => TOOLING.test(e ?? "")) ? "tooling" : "app";
+      judge(o);
       list.push(o);
     }
   }
@@ -140,7 +145,7 @@ export function summarize(runId: string): ReportData {
     .filter((e) => e.event === "observation_skipped")
     .map((e) => ({ phase: e.phase, reason: e.reason, achieved_percent: e.achieved_percent }));
   const browserLimit = profile.thresholds?.browser_journey_max_seconds ?? null;
-  const worst = list.filter((o) => o.status === "complete").reduce<number | null>((w, o) => Math.max(w ?? 0, (o.measured_ms ?? 0) / 1000), null);
+  const worst = list.filter(finished).reduce<number | null>((w, o) => Math.max(w ?? 0, (o.measured_ms ?? 0) / 1000), null);
 
   // Group failed k6 journey samples by check name for evidence.
   const samples = readJson<any[]>(paths.runFile(runId, "failed-samples.json")) ?? [];
@@ -191,7 +196,7 @@ export function summarize(runId: string): ReportData {
       incomplete: list.filter((o) => o.status !== "complete").length,
       skipped,
       browser_limit_s: browserLimit,
-      worst_measured_s: worst === null ? null : Math.round(worst * 100) / 100,
+      worst_measured_s: worst === null ? null : Math.round(worst * 1000) / 1000,
       list,
     },
     baseline: baselineOf(runId, profile),
@@ -222,6 +227,44 @@ function baselineOf(runId: string, profile: any): ReportData["baseline"] {
   };
 }
 
+/** The load phases a step ran in, in order. */
+export const phasesOf = (s: ObservationStep): string[] => s.phases ?? [...new Set([s.start_phase, s.end_phase])].filter((p): p is string => !!p && p !== "after_test");
+
+export const NO_RESULT = "the expected final result did not appear";
+
+/** Every step worked, but the page itself recorded that the journey's final result was not there. */
+export function resultMissing(o: Pick<Observation, "status" | "success_condition_met"> & { steps?: ObservationStep[] }): boolean {
+  const last = o.steps?.at(-1);
+  return last?.success !== undefined ? last.result === "ok" && !last.success : o.status === "complete" && o.success_condition_met === false;
+}
+
+/** The step where the customer got stuck, as the page recorded it. A browser tooling error says nothing about the app. */
+export function stuckAt(o: Pick<Observation, "status" | "success_condition_met"> & { steps?: ObservationStep[] }): ObservationStep | undefined {
+  const bad = o.steps?.find((s) => s.result === "failed" || s.result === "timeout");
+  if (bad) return TOOLING.test(bad.error ?? "") ? undefined : bad;
+  return resultMissing(o) ? o.steps?.at(-1) : undefined;
+}
+
+/** The journey ran to its end and the page confirmed the result, so its time counts, also when the tool failed after that. */
+export const finished = (o: Observation): boolean => o.status === "complete" || (o.failure_cause === "tooling" && o.success_condition_met && o.steps.every((s) => s.result === "ok"));
+
+/** The final result in words. After a tool error nobody looked, which is not the same as "not there". */
+export const resultText = (o: Observation): "met" | "not met" | "could not be checked" => (o.success_condition_met ? "met" : o.failure_cause === "tooling" ? "could not be checked" : "not met");
+
+/** Status, cause and error of one journey. What the page recorded about the app counts, also when the tool failed later. */
+function judge(o: Observation): void {
+  const stuck = stuckAt(o);
+  if (!stuck && !resultMissing(o)) {
+    // Nothing the page recorded says the app failed: the tool failed, or an output was lost on the way.
+    o.failure_cause = o.status === "complete" ? null : "tooling";
+    return;
+  }
+  const own = stuck && stuck.result !== "ok" ? (stuck.error ?? stuck.result) : NO_RESULT;
+  o.error = o.error && TOOLING.test(o.error) ? `${own}; after that the browser tool failed too (${o.error})` : own;
+  o.status = "incomplete";
+  o.failure_cause = "app";
+}
+
 /**
  * Verdict shown in report banners. Starts from the runner's mechanical proposal; the investigation
  * (runs/<id>/analysis.md, first words under "### Verdict") may DOWNGRADE a mechanical PASS to FAIL or
@@ -233,7 +276,7 @@ export function finalVerdict(d: ReportData): { verdict: Verdict; mechanical: Ver
   if (mechanical !== "PASS" || !existsSync(f)) return { verdict: mechanical, mechanical, downgraded: false, why: "" };
   const m = readFileSync(f, "utf8").match(/^#{2,4}\s*Verdict\s*\r?\n+\s*(?:\*\*)?(?:Proposed verdict:|Verdict:)?\s*(?:\*\*)?\s*(PASS|FAIL|INCONCLUSIVE)\b/im);
   const v = (m?.[1]?.toUpperCase() as Verdict | undefined) ?? mechanical;
-  const para = readFileSync(f, "utf8").match(/^#{2,4}\s*Verdict\s*\r?\n+([\s\S]*?)(?:\r?\n\s*\r?\n|$)/im)?.[1]?.replace(/\s+/g, " ").trim() ?? "";
+  const para = readFileSync(f, "utf8").match(/^#{2,4}\s*Verdict\s*\r?\n+([\s\S]*?)(?:\r?\n\s*\r?\n|(?![\s\S]))/im)?.[1]?.replace(/\s+/g, " ").trim() ?? "";
   return { verdict: v, mechanical, downgraded: v !== mechanical, why: v !== mechanical ? para.slice(0, 500) : "" };
 }
 
@@ -254,21 +297,21 @@ export function browserPhaseNotes(d: ReportData): string[] {
 }
 
 /**
- * Steps that succeeded but took longer than their own max wait. This happens on page loads: the browser tool returns
- * after the page's load event, and the expected content may have been visible earlier. So it is a note, not a FAIL.
+ * Steps that succeeded but took longer than their own max wait. This happens on page loads: the script gets into the
+ * page late and still finds the result. So it is a note, not a FAIL.
  */
 export function browserSlowSteps(d: ReportData): string[] {
   return d.observations.list.flatMap((o) =>
     (o.steps ?? [])
       .filter((s) => s.result === "ok" && s.max_wait_ms && leastMs(s) > s.max_wait_ms)
-      .map((s) => `browser step ${s.id} in ${o.obs_id} took ${Math.round(leastMs(s) / 100) / 10}s, over its ${s.max_wait_ms! / 1000}s max wait (full page load; the content may have been visible earlier)${inBackground(s) ? `; ${BACKGROUND}` : ""}`),
+      .map((s) => `browser step ${s.id} in ${o.obs_id} took ${stepRange(s) ? "at least " : ""}${Math.round(leastMs(s) / 100) / 10}s, over its ${s.max_wait_ms! / 1000}s max wait${inBackground(s) ? `; ${BACKGROUND}` : ""}`),
   );
 }
 
-/** Finished browser journeys that may or may not have kept the human's time limit: it lies inside their range. */
+/** Finished browser journeys that may or may not have kept the human's time limit: it lies inside their range, or the range has no known end. */
 export function browserLimitUnsure(d: ReportData): Observation[] {
   const limit = d.observations.browser_limit_s;
-  return limit === null ? [] : d.observations.list.filter((o) => o.status === "complete" && (o.measured_ms ?? 0) / 1000 <= limit && (o.measured_max_ms ?? 0) / 1000 > limit);
+  return limit === null ? [] : d.observations.list.filter((o) => finished(o) && (o.measured_ms ?? 0) / 1000 <= limit && (o.measured_max_ms === null || (o.measured_max_ms ?? 0) / 1000 > limit));
 }
 
 /** The whole browser journey ran before or after the load, so it shows nothing about the system under load. */
@@ -341,7 +384,8 @@ function stressCapacity(d: ReportData, broken: Set<string>): string | null {
 
 /**
  * Mechanical verdict. A broken limit is a FAIL even when the target load was not reached: a system too slow to
- * take the load is worse, not unknown. Load not reached with every limit held is INCONCLUSIVE.
+ * take the load is worse, not unknown. So is a Chrome step that got stuck in a phase that did reach its load.
+ * Otherwise load not reached with every limit held is INCONCLUSIVE.
  * The reporting agent explains it; it may not turn a FAIL or INCONCLUSIVE into a PASS.
  */
 export function proposeVerdict(d: ReportData): { verdict: Verdict; reasons: string[] } {
@@ -358,7 +402,7 @@ export function proposeVerdict(d: ReportData): { verdict: Verdict; reasons: stri
   const failedThresholds = d.thresholds.filter((t) => !t.ok);
   const phaseFailures = phaseLimitFailures(d);
   const limitBroken = failedThresholds.length > 0 || phaseFailures.length > 0;
-  const incomplete = d.observations.list.filter((o) => o.status !== "complete" && o.failure_cause !== "tooling");
+  const incomplete = d.observations.list.filter((o) => (o.status !== "complete" || resultMissing(o)) && o.failure_cause !== "tooling");
   const toolingFailed = d.observations.list.filter((o) => o.status !== "complete" && o.failure_cause === "tooling");
   const usable = d.observations.list.filter((o) => o.status === "complete" || o.failure_cause !== "tooling");
   const slow = d.observations.browser_limit_s !== null && d.observations.worst_measured_s !== null && d.observations.worst_measured_s > d.observations.browser_limit_s;
@@ -371,26 +415,29 @@ export function proposeVerdict(d: ReportData): { verdict: Verdict; reasons: stri
   const capacity = stressCapacity(d, new Set(phaseFailures.map((f) => f.phase)));
   if (capacity) reasons.push(capacity);
   const where = (o: Pick<Observation, "phases_spanned">) => (ranOutsideLoad(o) ? " (outside the load)" : "");
-  for (const o of incomplete) reasons.push(`browser observation ${o.obs_id} incomplete (app did not show the expected result): ${o.error ?? "a step failed"}${where(o)}`);
+  for (const o of incomplete) reasons.push(`browser observation ${o.obs_id} incomplete (app did not show the expected result): ${o.error ?? (resultMissing(o) ? NO_RESULT : "a step failed")}${where(o)}`);
   for (const o of toolingFailed) reasons.push(`browser observation ${o.obs_id} incomplete because of a browser tooling error, says nothing about the app: ${o.error ?? ""}${where(o)}`);
   reasons.push(...browserSlowSteps(d));
   if (slow) {
     // Name the slowest journey under load; one outside the load only when no other broke the limit.
-    const over = d.observations.list.filter((o) => o.status === "complete" && (o.measured_ms ?? 0) / 1000 > d.observations.browser_limit_s!).sort((a, b) => b.measured_ms! - a.measured_ms!);
+    const over = d.observations.list.filter((o) => finished(o) && (o.measured_ms ?? 0) / 1000 > d.observations.browser_limit_s!).sort((a, b) => b.measured_ms! - a.measured_ms!);
     const worst = over.find((o) => !ranOutsideLoad(o)) ?? over[0];
     const s = worst ? Math.round(worst.measured_ms! / 10) / 100 : d.observations.worst_measured_s;
     reasons.push(`browser measured journey ${s}s > limit ${d.observations.browser_limit_s}s${worst ? where(worst) : ""}${worst?.measured_in_background ? ` (${BACKGROUND})` : ""}`);
   }
   if (d.observations.planned_phases.length && usable.length === 0) reasons.push("no usable browser observation was recorded");
 
-  if (notReached.length && !limitBroken) {
+  // A step that got stuck in phases that did reach their load is a failure under that load, whatever another phase did.
+  const missed = new Set(notReached.map((p) => p.name));
+  const stuckUnderLoad = incomplete.some((o) => { const s = stuckAt(o), at = s ? phasesOf(s) : []; return at.length > 0 && !at.some((p) => missed.has(p)); });
+  if (notReached.length && !limitBroken && !stuckUnderLoad) {
     if (d.test_type === "stress") reasons.push("stress: the load generator or the system could not sustain the higher steps; capacity limit needs human interpretation");
     return { verdict: "INCONCLUSIVE", reasons };
   }
   if (limitBroken || incomplete.length || slow) return { verdict: "FAIL", reasons };
   const unsure = browserLimitUnsure(d);
   if (unsure.length) {
-    for (const o of unsure) reasons.push(`browser measured journey ${timeText(o.measured_ms!, o.measured_max_ms, (ms) => `${Math.round(ms / 10) / 100}s`)}: not known if it kept the ${d.observations.browser_limit_s}s limit, because a page-open step is only known as a range`);
+    for (const o of unsure) reasons.push(`browser measured journey ${measuredText(o, (ms) => `${Math.round(ms / 10) / 100}s`)}: not known if it kept the ${d.observations.browser_limit_s}s limit, because a step in it is only known as a range`);
     return { verdict: "INCONCLUSIVE", reasons };
   }
   // Such a journey can still show a failure (above), but it is no evidence for a PASS under load.
@@ -399,8 +446,10 @@ export function proposeVerdict(d: ReportData): { verdict: Verdict; reasons: stri
     return { verdict: "INCONCLUSIVE", reasons };
   }
   if (d.observations.planned_phases.length && usable.length === 0) return { verdict: "INCONCLUSIVE", reasons };
+  // A journey whose final result could not be checked is not known to have worked: no PASS.
+  if (toolingFailed.some((o) => o.success_condition_met !== true)) return { verdict: "INCONCLUSIVE", reasons };
   const notes = browserPhaseNotes(d);
-  reasons.push(`load reached in every phase, all thresholds passed, all browser observations complete${notes.length ? ", but not all inside their phase" : ""}`, ...notes);
+  reasons.push(`load reached in every phase, all thresholds passed, ${toolingFailed.length ? "every browser journey reached its result" : "all browser observations complete"}${notes.length ? ", but not all inside their phase" : ""}`, ...notes);
   return { verdict: "PASS", reasons };
 }
 

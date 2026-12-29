@@ -648,7 +648,9 @@ live_summary_every: 30s
 
 ## 11. Step 5: Run the test
 
-After you choose **Start test**, everything runs automatically.
+After you choose **Start test**, Claude runs the steps below. You are needed for two things:
+- **Click Claude's new Chrome tab once** each time it opens: for the baseline, and again during the load (see 11.2).
+- **Decide if the baseline fails.** Claude then stops and asks you; it does not start the load by itself.
 
 ### 11.1 Prechecks
 If any precheck fails, the test stops. **No load is sent and Chrome is not opened.**
@@ -738,10 +740,10 @@ reports/order_creation/order_creation-load-<date>-<time>/technical.html
 ### 12.2 Verdicts
 | Verdict | When |
 |---|---|
-| **PASS** | load reached in every phase, all thresholds passed, every browser observation complete |
+| **PASS** | load reached in every phase, all thresholds passed, every Chrome journey reached its result |
 | **PASS** with a note | as PASS, but Chrome ran partly outside its phase: "browser not fully measured in <phase>". Its timings do not describe that phase. |
-| **FAIL** | a threshold failed over the whole run or in any held phase (each stress step, peak, recovery), even if the load was not reached; the website did not show the expected result in Chrome, or Chrome was slower than `browser_journey_max_seconds` |
-| **INCONCLUSIVE** | load not reached with no threshold broken, k6 did not finish, no usable browser observation, or the browser tool itself failed |
+| **FAIL** | a threshold failed over the whole run or in any held phase (each stress step, peak, recovery), even if the load was not reached; the website did not show the expected result in Chrome, or Chrome was slower than `browser_journey_max_seconds`. A Chrome step that got stuck counts even if another phase missed its load |
+| **INCONCLUSIVE** | load not reached with no threshold broken, k6 did not finish, no usable browser observation, the browser tool failed before the result was checked, or a Chrome time is only known as a range and `browser_journey_max_seconds` lies inside it |
 
 The verdict is a **proposal**. The release decision is always yours.
 

@@ -1,7 +1,7 @@
-import { BACKGROUND, inBackground, leastMs, stepRange, stepTime, timeText } from "../chrome/duration.js";
+import { BACKGROUND, inBackground, leastMs, mostMs, stepRange, stepTime, timeText } from "../chrome/duration.js";
 import { MIN_SPLIT_MS, hasSplit, human } from "./summary.js";
 import { SLOWER_MIN_MS, SLOWER_MIN_PERCENT } from "./statement.js";
-import type { Observation, ObservationStep, ReportData } from "./summarize.js";
+import { phasesOf, type Observation, type ObservationStep, type ReportData } from "./summarize.js";
 
 /**
  * Each browser step without load (the baseline) next to the same step during load. It only informs: nothing here is
@@ -42,6 +42,8 @@ export interface BaselineRow {
 }
 
 export interface BaselineGroup {
+  /** Where the steps really ran, not where the journey was planned. Two when a step began in one phase and ended in the next. */
+  phases: string[];
   phase: string;
   samples: number;
   rows: BaselineRow[];
@@ -54,6 +56,12 @@ const middle = <T>(s: T[]): T[] => s.slice((s.length - 1) >> 1, (s.length >> 1) 
 const mean = (v: number[]) => Math.round(v.reduce((a, b) => a + b, 0) / v.length);
 const median = (v: number[]) => mean(middle([...v].sort((a, b) => a - b)));
 
+/** From the shortest any of them can have taken to the longest. */
+const spread = (ran: ObservationStep[], fmt: Fmt): string => {
+  const most = Math.max(...ran.map(mostMs));
+  return timeText(Math.min(...ran.map(leastMs)), most === Infinity ? null : most, fmt);
+};
+
 function side(steps: ObservationStep[], fmt: Fmt): Side {
   const ran = steps.filter((s) => s.result !== "not_run");
   const none = { ms: null, app: "-", samples: ran.length, parts: null };
@@ -62,16 +70,11 @@ function side(steps: ObservationStep[], fmt: Fmt): Side {
   if (failed) return { ...none, text: ran.length > 1 ? `failed (${failed} of ${ran.length})` : "failed", why: "failed" };
   const hidden = ran.filter(inBackground).length;
   if (hidden) {
-    const text = ran.length === 1 ? stepTime(ran[0], fmt) : `${fmt(median(ran.map(leastMs)))} (${BACKGROUND}, ${hidden} of ${ran.length})`;
-    return { ...none, text, why: "background", background_ms: Math.max(...ran.map(leastMs)) };
+    const text = ran.length === 1 ? stepTime(ran[0], fmt) : `${ran.some(stepRange) ? spread(ran, fmt) : fmt(median(ran.map(leastMs)))} (${BACKGROUND}, ${hidden} of ${ran.length})`;
+    return { ...none, text, why: "background", background_ms: Math.max(...ran.map(mostMs)) };
   }
-  const ranges = ran.map(stepRange);
-  if (ranges.some((r) => r)) {
-    // One sample without an exact time makes the whole set a range: leaving it out would favour the others.
-    const ends = ran.map((s, i) => ranges[i] ?? [s.duration_ms!, s.duration_ms!]);
-    const highs = ends.map((e) => e[1]);
-    return { ...none, why: "range", text: timeText(Math.min(...ends.map((e) => e[0]!)), highs.some((h) => h === null) ? null : Math.max(...(highs as number[])), fmt), app: "unknown" };
-  }
+  // One sample without an exact time makes the whole set a range: leaving it out would favour the others.
+  if (ran.some(stepRange)) return { ...none, why: "range", text: spread(ran, fmt), app: "unknown" };
   const mid = middle([...ran].sort((a, b) => a.duration_ms! - b.duration_ms!));
   const ms = mean(mid.map((s) => s.duration_ms!));
   const parts = ran.some((s) => s.app_api_ms === undefined) ? null : { app: mean(mid.map((s) => s.app_api_ms!)), third: mean(mid.map((s) => s.third_party_ms!)), other: mean(mid.map((s) => s.other_ms!)) };
@@ -81,21 +84,24 @@ function side(steps: ObservationStep[], fmt: Fmt): Side {
 
 const duringLoad = (s: ObservationStep) => !!s.start_phase && !!s.end_phase && s.start_phase !== "after_test" && s.end_phase !== "after_test";
 
-/** One group per observed phase: peak and recovery must not share one median. */
+/** One group per phase the steps ran in: peak and recovery must not share one median. */
 export function baselineGroups(d: ReportData, fmt: Fmt = (ms) => `${ms} ms`): BaselineGroup[] {
   const base = d.baseline?.list ?? [];
   if (!base.length) return [];
-  const inLoad = d.observations.list.map((o) => ({ ...o, steps: (o.steps ?? []).filter(duringLoad) })).filter((o) => o.steps.length);
-  const of = (list: Pick<Observation, "steps">[], id: string) => list.flatMap((o) => o.steps.filter((s) => s.id === id));
-  return [...new Set(inLoad.map((o) => o.phase_requested))].map((phase) => {
-    const obs = inLoad.filter((o) => o.phase_requested === phase);
-    const rows = base[0].steps.map(({ id, kind }): BaselineRow => {
-      const b = side(of(base, id), fmt);
-      const l = side(of(obs, id), fmt);
+  const inLoad = d.observations.list.map((o) => (o.steps ?? []).filter(duringLoad)).filter((s) => s.length);
+  const key = (s: ObservationStep) => phasesOf(s).join(" and ");
+  const ran = inLoad.flat();
+  return [...new Set(ran.map(key))].map((phase, i) => {
+    const here = ran.filter((s) => key(s) === phase);
+    // A step that did not run during the load at all is listed once, in the first group.
+    const ids = base[0].steps.filter(({ id }) => here.some((s) => s.id === id) || (i === 0 && !ran.some((s) => s.id === id)));
+    const rows = ids.map(({ id, kind }): BaselineRow => {
+      const b = side(base.flatMap((o) => o.steps.filter((s) => s.id === id)), fmt);
+      const l = side(here.filter((s) => s.id === id), fmt);
       const diff = b.ms === null || l.ms === null ? null : l.ms - b.ms;
       return { id, kind, base: b, load: l, diff_ms: diff, ratio: diff !== null && Math.abs(diff) >= MIN_CHANGE_MS && b.ms! > 0 ? Math.round((l.ms! / b.ms!) * 10) / 10 : null };
     });
-    return { phase, samples: obs.length, rows };
+    return { phase, phases: phasesOf(here[0]), samples: inLoad.filter((s) => s.some((x) => key(x) === phase)).length, rows };
   });
 }
 
@@ -125,7 +131,11 @@ export function baselineNotes(d: ReportData): string[] {
   const min = d.t0 && b.taken_at ? Math.round((Date.parse(d.t0) - Date.parse(b.taken_at)) / 60000) : null;
   const out = [`Without load: ${samples(b.list.length)}, taken ${b.taken_at ?? "at an unknown time"}${min === null ? "" : `, about ${min} min before the load started`}.`];
   if (b.incomplete) out.push(`The baseline was not complete: ${b.incomplete}.`);
-  for (const g of groups) out.push(`During load (${g.phase}): ${samples(g.samples)}.`);
+  for (const g of groups) {
+    // Journeys can end a step in another phase, so the rows of one table need not have the same number of samples.
+    const n = g.rows.map((r) => r.load.samples).filter((x) => x > 0), [least, most] = [Math.min(...n), Math.max(...n)];
+    out.push(`During load (${g.phase}): ${least === most ? samples(most) : `${least} to ${most} journeys per step${most > 1 ? ", median where there is more than one" : ""}`}.`);
+  }
   if (!groups.length) out.push("Chrome did no step during the load, so there is nothing to compare.");
   else
     out.push(

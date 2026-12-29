@@ -1,6 +1,6 @@
 import { inBackground, leastMs, stepRange } from "../chrome/duration.js";
 import { baselineGroups, type Parts, type Side } from "./baseline.js";
-import { TOOLING, finalVerdict, ranOutsideLoad, type Observation, type ObservationStep, type ReportData } from "./summarize.js";
+import { finalVerdict, finished, phasesOf, ranOutsideLoad, stuckAt, type Observation, type ObservationStep, type ReportData } from "./summarize.js";
 import { MIN_SPLIT_MS, human, secs } from "./summary.js";
 
 /**
@@ -35,20 +35,17 @@ function mainPart(p: Parts, whole: number): [string, number] | null {
   return big.length === 1 ? [big[0][1], p[big[0][0]]] : null;
 }
 
-/** The step where the customer got stuck. A browser tooling error says nothing about the app. */
-function stuckAt(o: Observation): ObservationStep | undefined {
-  const steps = o.steps ?? [];
-  const bad = steps.find((s) => s.result === "failed" || s.result === "timeout");
-  if (bad) return TOOLING.test(bad.error ?? "") ? undefined : bad;
-  return o.status === "complete" && o.success_condition_met === false ? steps.at(-1) : undefined;
-}
+const places = (phases: string[]) => list(phases.map(human));
 
 /** Why no journey can tell what the customer felt during load. */
 function notMeasured(d: ReportData): string {
   const o = d.observations;
   if (!d.observed_journey) return "Chrome was switched off";
   if (!o.list.length) return o.skipped.length ? "Chrome was skipped because the planned load was not reached" : "no Chrome journey was recorded";
-  if (o.list.every(ranOutsideLoad)) return "Chrome ran only outside the load";
+  if (o.list.every(ranOutsideLoad)) {
+    const s = o.list.map(stuckAt).find((x) => x);
+    return `Chrome ran only outside the load${s ? `, and it could not finish there either (${human(s.id)})` : ""}`;
+  }
   if (o.list.some((x) => x.status !== "complete")) return "the browser tool failed before the journey was finished";
   if (o.list.some((x) => (x.steps ?? []).some(inBackground))) return "Chrome's tab was in the background, so its times are not reliable";
   return "no measured Chrome step ran during the load";
@@ -64,36 +61,36 @@ const WHY: Record<NonNullable<Side["why"]>, (many: boolean) => string> = {
 export function customerStatement(d: ReportData): string {
   const all = d.observations.list;
 
-  // 1. The customer got stuck during load.
-  const stuck = all.flatMap((o) => { const s = stuckAt(o); return s && inLoad(s.start_phase) ? [s] : []; });
+  // 1. The customer got stuck, in a journey that ran at least partly during load.
+  const stuck = all.filter((o) => !ranOutsideLoad(o)).flatMap((o) => stuckAt(o) ?? []);
   if (stuck.length) {
     const s = stuck[0];
     const what = s.result === "timeout" ? `${human(s.id)} did not show its result${s.max_wait_ms ? ` within ${secs(s.max_wait_ms)}` : ""}` : s.result === "failed" ? `${human(s.id)} failed` : `the expected result did not appear after ${human(s.id)}`;
     const before = (d.baseline?.list ?? []).some((o) => stuckAt(o)?.id === s.id);
-    return sentences(`The customer could not finish: ${what} during load (${human(s.start_phase!)})`, [
+    return sentences(`The customer could not finish: ${what} ${phasesOf(s).length ? `during load (${places(phasesOf(s))})` : "after the load had ended"}`, [
       `cause not established${before ? ", and this step fails without load too" : ""}`,
       stuck.length > 1 && `${stuck.length} of ${all.length} Chrome journeys got stuck`,
     ]);
   }
 
   // 2. Nothing reliable was measured during load.
-  const reliable = (o: Observation) => (o.steps ?? []).some((s) => s.kind === "measured" && s.result === "ok" && inLoad(s.start_phase) && inLoad(s.end_phase) && !inBackground(s));
-  const usable = all.filter((o) => o.status === "complete" && reliable(o));
+  const reliable = (o: Observation) => (o.steps ?? []).filter((s) => s.kind === "measured" && s.result === "ok" && inLoad(s.start_phase) && inLoad(s.end_phase) && !inBackground(s));
+  const usable = all.filter((o) => finished(o) && reliable(o).length);
   if (!usable.length) return sentences(`The customer's experience during load was not measured: ${notMeasured(d)}`, ["the other results come from simulated customers only"]);
 
-  const seen = new Set(usable.map((o) => o.phase_requested));
+  const seen = new Set(usable.flatMap((o) => reliable(o).flatMap(phasesOf)));
   const missed = [...new Set([...all.map((o) => o.phase_requested), ...d.observations.skipped.map((s) => s.phase)])].filter((p) => p && !seen.has(p));
   const missedNote = missed.length > 0 && `${list(missed.map(human))} was not measured`;
 
   // 3. Nothing to compare with.
   if (!d.baseline?.list.length) {
-    const ran = usable.flatMap((o) => o.steps.filter((s) => s.kind === "measured" && s.result === "ok" && inLoad(s.start_phase) && inLoad(s.end_phase) && !inBackground(s)));
+    const ran = usable.flatMap(reliable);
     const exact = ran.filter((s) => !stepRange(s)).sort((a, b) => leastMs(b) - leastMs(a));
     const ranges = ran.filter(stepRange).map((s) => s.id);
     const s = exact[0];
     const split = s && s.app_api_ms !== undefined ? mainPart({ app: s.app_api_ms, third: s.third_party_ms!, other: s.other_ms! }, s.duration_ms!) : undefined;
     const where = !s || s.duration_ms! < MIN_SPLIT_MS ? "" : split ? `, mostly in ${split[0]} (${secs(split[1])})` : split === null ? ", and no single part explains it" : "; where its time went is not known";
-    return sentences(s ? `The slowest measured step during load was ${human(s.id)} with ${secs(s.duration_ms)} (${human(s.start_phase!)})${where}` : "The customer could finish during load, but no step has an exact time", [
+    return sentences(s ? `The slowest measured step during load was ${human(s.id)} with ${secs(s.duration_ms)} (${places(phasesOf(s))})${where}` : "The customer could finish during load, but no step has an exact time", [
       "this was not compared with a run without load",
       s && ranges.length > 0 && `${steps(ranges)} may have been slower, because ${WHY.range(new Set(ranges).size > 1)}`,
       missedNote,
@@ -102,7 +99,7 @@ export function customerStatement(d: ReportData): string {
 
   const verdict = finalVerdict(d).verdict;
   const groups = baselineGroups({ ...d, observations: { ...d.observations, list: usable } });
-  const rows = groups.flatMap((g) => g.rows.filter((r) => r.kind === "measured").map((r) => ({ ...r, phase: g.phase })));
+  const rows = groups.flatMap((g) => g.rows.filter((r) => r.kind === "measured").map((r) => ({ ...r, phases: g.phases })));
   const compared = rows.filter((r) => r.diff_ms !== null);
   const notes: (string | false)[] = (["range", "background", "failed", "not run"] as const).map((why) => {
     const ids = rows.filter((r) => r.diff_ms === null && (r.load.why ?? r.base.why) === why).map((r) => r.id);
@@ -117,7 +114,7 @@ export function customerStatement(d: ReportData): string {
   if (slower) {
     const { base, load, diff_ms } = slower;
     const grew = base.parts && load.parts ? mainPart({ app: load.parts.app - base.parts.app, third: load.parts.third - base.parts.third, other: load.parts.other - base.parts.other }, diff_ms!) : undefined;
-    return sentences(`${human(slower.id)} was slower during load: ${secs(load.ms)} in ${human(slower.phase)}, ${secs(base.ms)} without load${chance([slower])}`, [
+    return sentences(`${human(slower.id)} was slower during load: ${secs(load.ms)} in ${places(slower.phases)}, ${secs(base.ms)} without load${chance([slower])}`, [
       grew ? `the extra time went mainly to ${grew[0]} (+${secs(grew[1])}${grew[1] > diff_ms! ? ", while the rest got shorter" : ""})` : grew === null ? "no single part explains it" : "where the extra time went is not known",
       verdict === "PASS" && "the agreed limits were still met",
       ...notes,

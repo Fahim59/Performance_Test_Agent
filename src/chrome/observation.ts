@@ -2,6 +2,7 @@ import { copyFileSync, existsSync, readdirSync } from "node:fs";
 import { extname } from "node:path";
 import { paths, readJson } from "../util/paths.js";
 import type { ChromePlan } from "./plan.js";
+import { boundRanges } from "./duration.js";
 import { parseSplits } from "./split.js";
 
 /**
@@ -84,7 +85,7 @@ export function assembleObservation(raw: RawObservation, plan: Pick<ChromePlan, 
     steps,
     success_condition_met: !dry && !!last && last.success === true,
     business_result: last?.business_result ?? null,
-    error: toolingError ?? (bad ? (bad.error ?? (bad.result === "not_run" ? "step not run (no record returned)" : bad.result)) : null),
+    error: toolingError ?? (bad ? (bad.error ?? (bad.result === "not_run" ? `step ${bad.id} not run (no record returned)` : bad.result)) : null),
     screenshot: raw.screenshot ?? null,
     tool_calls: raw.tool_calls,
     ...(dry
@@ -115,5 +116,6 @@ export function readObservations(runId: string): AssembledObservation[] {
       const r = readJson<RawObservation>(`${dir}/${f}`);
       return r ? [{ ...r, screenshot: keepScreenshot(r.screenshot, `${dir}/${f.slice(0, -".json".length)}`) }] : [];
     })
-    .map((r) => assembleObservation(r, plan));
+    .map((r) => assembleObservation(r, plan))
+    .map((o) => ({ ...o, steps: boundRanges(o.steps ?? []) }));
 }
