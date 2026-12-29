@@ -37,36 +37,31 @@ load:
 # Options B, C, D: "load reached" means the planned users were really active (C, D: and all journeys started).
 # The environment cap still applies: users x 60 / expected_journey_seconds must stay under max_journeys_per_minute.
 # ---------------------------------------------------------------------------
-# Who: a load generator (k6) sends many API journeys; ONE real user is watched
-# in Chrome. These settings control the Chrome part. Keep them small: every
-# observation costs AI tokens.
+# Who: a load generator (k6) sends many API journeys; at the same time a few hidden browsers do the saved steps
+# like real users, first without load and then during it. Each browser journey creates one more real record.
 # ---------------------------------------------------------------------------
 browser_observation:
   enabled: true
   # Who plays the real user:
-  #   claude_in_chrome  Claude does the saved steps once in your Chrome (default).
-  #   k6_browser        hidden Chromes driven by k6, started by the runner; no clicking, no AI tokens. Load tests with
-  #                     a duration only. Needs an approved journeys/<journey>/browser-login.js.
-  #                     Each user starts one journey per minute, on top of the load, and each journey creates a record.
-  # driver: k6_browser
-  # browser_users: 3         # 1-5, k6_browser only; every user is a whole Chrome on this machine
-  # With k6_browser: remove the lines journeys_per_phase and "baseline" below (it then does 3 journeys without load,
-  # which are needed to be sure of a slowdown).
-  # Phases in which Chrome performs the saved steps once. See "Phases" above.
+  #   k6_browser        hidden Chromes driven by k6, started by the runner; no clicking, no AI tokens (default for new
+  #                     load profiles). Needs an approved journeys/<journey>/browser-login.js, and load option A or B.
+  #   claude_in_chrome  Claude does the saved steps once in your Chrome. Use it with load options C and D.
+  driver: k6_browser
+  browser_users: 3             # 1-5; every user is a whole Chrome on this machine and starts one journey per minute
+  # Journeys WITHOUT load, done before the test, so the report can show how much slower each step was during load.
+  # Not set: 3 with k6_browser (needed to be sure of a slowdown), 1 with claude_in_chrome.
+  # baseline_journeys: 3
+  # Phases in which the saved steps are done. See "Phases" above. k6_browser: only steady.
   observe_during: [steady]
-  # How many real-user journeys per observed phase (1-5). Default 1.
-  journeys_per_phase: 1
-  # Real-user journeys WITHOUT load, done once before the test, so the report can
-  # show how much slower each step was during load (0-5, 0 = off). Default 1.
-  # Each one creates one more real record. More than 1 uses the median.
-  baseline_journeys: 1
+  # claude_in_chrome only: real-user journeys per observed phase (1-5). Default 1.
+  # journeys_per_phase: 1
   # Hard cap per step: if the expected text/element is not there in time,
   # the observation ends as "incomplete" with evidence. No retries.
   max_wait_for_result: 30s
   # Hard cap on browser steps per observation.
   max_steps: 20
   # Wait this long after a phase starts (max 20% of the phase) before
-  # checking the target load was reached and opening Chrome.
+  # checking the target load was reached and starting the browser journeys.
   settle: 30s
 
 # ---------------------------------------------------------------------------

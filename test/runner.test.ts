@@ -2,7 +2,7 @@ import { Environment, healthCheckUrl, secretNames } from "../src/schema/environm
 import { validationStatus, precheckInputs, staleInputs } from "../src/precheck.js";
 import type { ValidationVerdict } from "../src/run/smoke.js";
 import { describe, it, expect } from "vitest";
-import { readFileSync, mkdirSync, mkdtempSync, writeFileSync, existsSync, readdirSync, utimesSync } from "node:fs";
+import { readFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync, existsSync, readdirSync, utimesSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { createServer } from "node:http";
 import { EventEmitter } from "node:events";
@@ -22,7 +22,7 @@ import { firstVisitTexts, visitorText, waits } from "../src/report/browser.js";
 import { compareRuns } from "../src/report/compare.js";
 import { loadReached, runTest, summarizeObservation } from "../src/run/runner.js";
 import { baselineStarts, isK6Browser, starts } from "../src/browser/pace.js";
-import { approveBrowserLogin, browserLoginStatus } from "../src/browser/login.js";
+import { approveBrowserLogin, browserLoginMissing, browserLoginStatus } from "../src/browser/login.js";
 import { cleanUp, ourProcesses, type Proc } from "../src/browser/processes.js";
 import { judgeMachine, tooBusy } from "../src/browser/machine.js";
 import { browserEnv, startBrowserUsers } from "../src/browser/users.js";
@@ -48,6 +48,10 @@ useProject("demo", projectsDir);
 
 const tpl = (t: string) =>
   readFileSync(`templates/profiles/${t}.yaml`, "utf8").replace("journey: CHANGE_ME", "journey: demo").replace("environment: CHANGE_ME", "environment: env");
+
+/** The load template as a human changes it for Claude in Chrome. */
+const inClaude = (y: string) =>
+  y.replace("driver: k6_browser", "driver: claude_in_chrome").replace(/^ *browser_users:.*\n/m, "").replace("  # journeys_per_phase: 1", "  journeys_per_phase: 1").replace("# baseline_journeys: 3", "baseline_journeys: 1");
 
 const mixedTpl = () =>
   readFileSync("templates/profiles/mixed.yaml", "utf8")
@@ -771,7 +775,7 @@ describe("shared page script", () => {
 });
 
 describe("does the Chrome journey fit into its phase", () => {
-  const load = (hold: string, more = "") => { const y = parse(tpl("load").replace(/duration: .*/, `duration: ${hold}`).replace("journeys_per_phase: 1", `journeys_per_phase: 1${more}`)); const timeline = buildTimeline(y); return { profile: y, timeline, observePhases: ["steady"] }; };
+  const load = (hold: string, more = "") => { const y = parse(inClaude(tpl("load")).replace(/duration: .*/, `duration: ${hold}`).replace("journeys_per_phase: 1", `journeys_per_phase: 1${more}`)); const timeline = buildTimeline(y); return { profile: y, timeline, observePhases: ["steady"] }; };
   const time = (journey_s: number) => ({ setup_s: 60, journey_s, source: "baseline" as const });
   it("must end 30 s before the phase does, and says how long the phase needs to be", () => {
     const b = load("5m"), settle = b.profile.browser_observation.settle; // go-ahead after settle + 3 s
@@ -1696,7 +1700,7 @@ describe("baseline without load", () => {
     put(paths.journeyChrome("bl"), chrome());
     put(paths.journeyRecord("bl"), record);
     const file = paths.profile("bl", "load");
-    put(file, bo(readFileSync("templates/profiles/load.yaml", "utf8").replace("journey: CHANGE_ME", "journey: bl").replace("environment: CHANGE_ME", "environment: blenv")));
+    put(file, bo(inClaude(readFileSync("templates/profiles/load.yaml", "utf8")).replace("journey: CHANGE_ME", "journey: bl").replace("environment: CHANGE_ME", "environment: blenv")));
     const b = bundle(file);
     const id = `bl-load-${++seq}`;
     const precheck = (at: string) => put(paths.runFile(id, "precheck.json"), JSON.stringify({ passed: true, checked_at: at, inputs: precheckInputs(file, b) }));
@@ -1719,7 +1723,7 @@ describe("baseline without load", () => {
 
   it("is on with one journey for profiles that do not name it; 0 turns it off; at most 5", () => {
     const n = (y: string) => validateYamlText(y, Profile);
-    const y = tpl("load").replace(/^ *baseline_journeys:.*\n/m, "");
+    const y = inClaude(tpl("load")).replace(/^ *baseline_journeys:.*\n/m, "");
     expect(y).not.toContain("baseline_journeys");
     expect(baselineJourneys(parse(y))).toBe(1);
     expect(baselineJourneys(parse(y.replace("journeys_per_phase: 1", "journeys_per_phase: 1\n  baseline_journeys: 0")))).toBe(0);
@@ -2081,7 +2085,7 @@ describe("baseline without load", () => {
   it("the README does not promise a test without the human", () => {
     const start = readFileSync("README.md", "utf8").split("## 11. Step 5")[1].split("### 11.1")[0];
     expect(start).not.toContain("everything runs automatically");
-    expect(start).toMatch(/Click Claude's new Chrome tab once[\s\S]*Decide if the baseline fails/);
+    expect(start).toMatch(/click Claude's new Chrome tab once[\s\S]*Decide if the baseline fails/);
   });
   it("the plan shown before the test asks the human to put Claude's tab in front, only when Chrome is on", () => {
     expect(setup().b.warnings.join("\n")).toMatch(/Chrome tab: .*click that tab once/);
@@ -2182,7 +2186,7 @@ describe("k6 browser users", () => {
   it("is off unless a profile asks for it; then 3 users and 3 journeys without load", () => {
     const p = (bo: string) => parse(`test_type: load\njourney: demo\nenvironment: env\nload: { journeys_per_minute: 10, duration: 5m }\nbrowser_observation: ${bo}\nthresholds: { response_time: { p95_ms: 800 }, business_success_rate_percent: 99 }`).browser_observation;
     expect(p("{ enabled: true }")).toMatchObject({ driver: "claude_in_chrome", baseline_journeys: 1 });
-    for (const t of ["load", "stress", "spike", "custom"]) expect(parse(tpl(t)).browser_observation.driver).toBe("claude_in_chrome");
+    for (const t of ["stress", "spike", "custom"]) expect(parse(tpl(t)).browser_observation.driver).toBe("claude_in_chrome");
     expect(p("{ driver: k6_browser }")).toMatchObject({ browser_users: 3, baseline_journeys: 3 });
     expect(p("{ driver: k6_browser, baseline_journeys: 0 }").baseline_journeys).toBe(0);
     expect(isK6Browser({ browser_observation: p("{ driver: k6_browser, enabled: false }") })).toBe(false);
@@ -2211,6 +2215,24 @@ describe("k6 browser users", () => {
     const small = bundle({ load: "{ journeys_per_minute: 30, duration: 2m }", bo: "{ driver: k6_browser, browser_users: 1, baseline_journeys: 1 }" }).b.warnings.join("\n");
     expect(small).toContain("could be chance");
     expect(small).toContain("extra third-party calls: not known");
+  });
+  it("a new load profile uses 3 k6 browser users; the other types and a profile without the line stay on Claude in Chrome", () => {
+    const of = (t: string) => parse(t === "mixed" ? mixedTpl() : tpl(t)).browser_observation;
+    expect(of("load")).toMatchObject({ driver: "k6_browser", browser_users: 3, baseline_journeys: 3, observe_during: ["steady"] });
+    for (const t of ["stress", "spike", "custom", "mixed"]) expect(of(t)).toMatchObject({ driver: "claude_in_chrome", baseline_journeys: 1 });
+    expect(bundle({ bo: "{ enabled: true }" }).b.profile.browser_observation.driver).toBe("claude_in_chrome");
+  });
+  it("without an approved sign-in the plan says what is missing and how to create it, and keeps the driver", () => {
+    rmSync(paths.journeyLoginApproval("bu"), { force: true });
+    const plan = () => { const { b } = bundle(); expect(b.profile.browser_observation.driver).toBe("k6_browser"); return b.warnings.join("\n"); };
+    expect(plan()).toMatch(/browser sign-in NOT READY.*not approved yet: .*approve-browser-login bu --by <name> --project demo.*does not take over by itself/);
+    rmSync(paths.journeyLogin("bu"));
+    expect(browserLoginMissing("bu")).toMatch(/NOT READY.*missing .*browser-login\.js.*\/prepare_journey bu --project demo.*approve-browser-login bu/);
+    put(paths.journeyLogin("bu"), LOGIN);
+    approveBrowserLogin("bu", "Ann");
+    expect(plan()).not.toContain("NOT READY");
+    expect(bundle({ bo: "{ enabled: true }" }).b.warnings.join()).not.toContain("NOT READY");
+    rmSync(paths.journeyLoginApproval("bu"));
   });
   it("the sign-in file must be clean, approved, and unchanged since the approval and the precheck", () => {
     const { file, b } = bundle();

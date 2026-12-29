@@ -9,6 +9,7 @@ import { paths, readJson } from "./util/paths.js";
 import { buildChromePlan, firstDataRow } from "./chrome/plan.js";
 import { appHosts } from "./chrome/split.js";
 import { MIN_BASELINE, MIN_LOAD, isK6Browser, plannedJourneys, BASELINE_WAIT_S, PACE_S } from "./browser/pace.js";
+import { browserLoginMissing } from "./browser/login.js";
 import { readObservations } from "./chrome/observation.js";
 import { estimateChromeTime, fitProblems, type ChromeTime } from "./chrome/fit.js";
 
@@ -84,7 +85,11 @@ export function loadBundle(profileFile: string): Checked<Bundle> {
     if (k6Browser) {
       if (profile.test_type !== "load" || timeline.iterations) errs.push("browser_observation.driver k6_browser works only in load tests with a duration so far; use claude_in_chrome here");
       else if (observePhases.join() !== "steady") errs.push("browser_observation.driver k6_browser observes the steady phase: set observe_during: [steady]");
-      else warnings.push(...browserUserPlan({ profile, timeline, observePhases }, cs.ok ? cs.value.steps.find((s) => s.commits)?.id : undefined));
+      else {
+        const missing = browserLoginMissing(observedJourney(profile));
+        if (missing) warnings.push(missing);
+        warnings.push(...browserUserPlan({ profile, timeline, observePhases }, cs.ok ? cs.value.steps.find((s) => s.commits)?.id : undefined));
+      }
       if (bo.journeys_per_phase !== 1) errs.push("browser_observation.journeys_per_phase is not used with k6_browser: remove it, and set browser_users");
     }
     if (n && !k6Browser)

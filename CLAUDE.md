@@ -1,7 +1,9 @@
 # Performance Test Agent: rules for Claude
 
-This repo is a human-in-the-loop performance testing tool. k6 applies load; Claude in Chrome observes one
-real user, or k6 drives a few hidden browser users (`browser_observation.driver: k6_browser`, load tests only); a TypeScript runner (`npm run -s perf -- <command>`) owns all YAML validation and k6 mapping.
+This repo is a human-in-the-loop performance testing tool. k6 applies load. Claude in Chrome discovers, prepares, validates and
+investigates journeys. In load tests the k6 browser measures: a few hidden browser users during baseline and load
+(`browser_observation.driver: k6_browser`, the default in new load profiles). In stress, spike, custom and mixed tests, and in profiles
+without that line, Claude in Chrome observes one real user. A TypeScript runner (`npm run -s perf -- <command>`) owns all YAML validation and k6 mapping.
 
 ## Projects
 - Tool and project data are separate. Everything about one system under test is in `projects/<project>/`.
@@ -19,7 +21,8 @@ real user, or k6 drives a few hidden browser users (`browser_observation.driver:
    (draft profiles and/or critical-flows.md in `recommendations/`, proposals only; the human may skip this step)
 4. `/load_test <j>` | `/stress_test <j>` | `/spike_test <j>` | `/custom_test <j>` | `/mixed_test <mix>`
    -> human edits the YAML profile
-5. execution: precheck, Chrome baseline without load, k6 in background, phase events, Chrome observation subagent
+5. execution: precheck, baseline without load, k6 in background, phase events. The browser journeys are done by the k6 browser
+   users (the runner starts them) or by the Chrome observation subagent, as the profile's `driver` says
 6. `/perf_report <run-id>` -> investigation-report
 7. optional: `/compare_runs <baseline-id> <new-id>` -> did a new build get slower (runner `compare`)
 
@@ -27,7 +30,8 @@ real user, or k6 drives a few hidden browser users (`browser_observation.driver:
 - Never use Playwright, Puppeteer or Selenium. The human's Chrome is driven only by Claude in Chrome tools. The runner's
   k6 browser users may drive their own Chrome (hidden, temporary profile) during baseline and load, never the human's.
   Discovery, preparation and validation always use Claude in Chrome.
-- `driver: k6_browser` is the human's choice: never switch a profile to it yourself. Only the human approves
+- The `driver` of a profile is the human's choice: never switch an existing profile, and never fall back to Claude in Chrome when
+  `browser-login.js` is missing or not approved. Say what is missing and how to create it, then stop. Only the human approves
   `browser-login.js` (`approve-browser-login` needs their name and an explicit yes in this conversation).
 - Never map YAML to k6 options by hand. Use the runner (`validate`, `plan`, `run`).
 - Never choose or change load rates, durations, thresholds or observation settings: the human sets them.

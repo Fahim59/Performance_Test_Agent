@@ -13,7 +13,7 @@ import { watch, statusLine } from "./run/watch.js";
 import { runSmoke, validationVerdict, type SmokeResult, type ValidationVerdict } from "./run/smoke.js";
 import { precheck, precheckInputs, journeyValidationStatus } from "./precheck.js";
 import { baselineId, baselineJourneys, baselineTime, doesNotFit, notARun, prepareBaseline, readBaseline, runBlocked, takeBaseline } from "./baseline.js";
-import { approveBrowserLogin, browserLoginStatus } from "./browser/login.js";
+import { approveBrowserLogin, browserLoginMissing, browserLoginStatus } from "./browser/login.js";
 import { isK6Browser, plannedJourneys } from "./browser/pace.js";
 import { visitText } from "./browser/users.js";
 import { summarize, describeLoad } from "./report/summarize.js";
@@ -171,6 +171,8 @@ async function main() {
         .replace(/^environment: .*$/m, `environment: ${env}`);
       writeFileSync(target, text, "utf8");
       console.log(`created: ${target}`);
+      const missing = type === "load" ? browserLoginMissing(journey) : null;
+      if (missing) console.log(`WARN ${missing}`);
       return;
     }
     case "validate": {

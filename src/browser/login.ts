@@ -1,5 +1,6 @@
 import { existsSync, readFileSync } from "node:fs";
-import { paths, readJson, sha256File, writeJson } from "../util/paths.js";
+import { basename } from "node:path";
+import { paths, projectRoot, readJson, sha256File, writeJson } from "../util/paths.js";
 
 /** journeys/<name>/browser-login.js: how a browser user gets signed in. Used only after a human approved this exact file. */
 interface LoginApproval {
@@ -8,9 +9,11 @@ interface LoginApproval {
   sha256: string;
 }
 
+const approveHow = (j: string) => `a human must read ${paths.journeyLogin(j)} and approve it: npm run -s perf -- approve-browser-login ${j} --by <name> --project ${basename(projectRoot())}`;
+
 export function lintBrowserLogin(j: string): string[] {
   const f = paths.journeyLogin(j);
-  if (!existsSync(f)) return [`missing ${f}: the k6 browser users do not have your signed-in session. The preparation agent writes this file (without a sign-in: export const login = () => ({});)`];
+  if (!existsSync(f)) return [`missing ${f}: it tells the k6 browser users how to sign in, because they do not have your signed-in session. To create it, type: /prepare_journey ${j} --project ${basename(projectRoot())} (only this file is written when the journey is already validated; without a sign-in it is one line: export const login = () => ({});). Then ${approveHow(j)}`];
   const src = readFileSync(f, "utf8").replace(/\/\*[\s\S]*?\*\/|(^|\s)\/\/.*$/gm, "$1");
   const out: string[] = [];
   if (!/export\s+(function\s+login\b|const\s+login\s*=)/.test(src)) out.push("must export `login`");
@@ -24,10 +27,15 @@ export function browserLoginStatus(j: string): { ok: boolean; detail: string } {
   const lint = lintBrowserLogin(j);
   if (lint.length) return { ok: false, detail: lint.join("; ") };
   const a = readJson<LoginApproval>(paths.journeyLoginApproval(j));
-  const how = `a human must read ${paths.journeyLogin(j)} and approve it (approve-browser-login ${j} --by <name>)`;
-  if (!a) return { ok: false, detail: `not approved yet: ${how}` };
-  if (a.sha256 !== sha256File(paths.journeyLogin(j))) return { ok: false, detail: `changed since it was approved: ${how}` };
+  if (!a) return { ok: false, detail: `not approved yet: ${approveHow(j)}` };
+  if (a.sha256 !== sha256File(paths.journeyLogin(j))) return { ok: false, detail: `changed since it was approved: ${approveHow(j)}` };
   return { ok: true, detail: `approved by ${a.approved_by}` };
+}
+
+/** For the plan and a new profile: null when the browser users can sign in. The driver is never switched for the human. */
+export function browserLoginMissing(j: string): string | null {
+  const s = browserLoginStatus(j);
+  return s.ok ? null : `browser sign-in NOT READY, so this test cannot start: ${s.detail}. Claude in Chrome does not take over by itself; to use it, set driver: claude_in_chrome in the profile.`;
 }
 
 export function approveBrowserLogin(j: string, by: string): void {

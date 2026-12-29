@@ -34,7 +34,11 @@ Small problems that are known and not fixed. As far as we know, none of them giv
   open, and a file that another file asks for, is not in it. Low.
 - During load a user's first journey comes later than a minute after its first visit (warm-up and settling). Later ones have the same wait as without
   load, and the report compares medians. With very few journeys during load the waits can differ; the report then warns.
-- When the waits differ, only third-party time is set apart. Time of the app itself is still compared, although its connections can be closed too. Low.
+- Slow first visits can make the baseline wait longer. No baseline journey starts before all first visits are over, so when a later user's visit is
+  slow, an earlier user waits longer than the planned minute (seen once: 75 s instead of about 60 s). It cannot wait clearly shorter. The report
+  warns when the typical wait then differs by more than 5 s from the wait during load. Low.
+- When the waits differ, only third-party time is set apart. Time of the app itself is still compared, although a server can close an idle
+  connection to the app too. Opening it again could then look like a slowdown of the app. The report does warn that the waits differed. Low.
 - The first visits call third-party services too, as far as their steps do. Low.
 - The downloaded size counts only hosts that tell the page about it: the site itself always does, an API or a map on another host often does not. Low.
 - Cookies, localStorage, sessionStorage and IndexedDB are removed between the journeys of a user. Not removed: service workers and their
@@ -65,8 +69,8 @@ Small problems that are known and not fixed. As far as we know, none of them giv
 
 ## Not yet proven
 
-- The k6 browser users have only run against local pages: the sign-in of a real app, its real pages, and the comparison with the times
-  of Claude in Chrome are not proven yet. That is why Claude in Chrome stays the default.
+- The k6 browser users have run against one real app so far (sign-in, first visits, baseline and load). Other kinds of sign-in, and how their
+  times compare with those of Claude in Chrome, are not proven yet.
 
 - A comparison of the baseline with the load, made with the shared page script (one script per page, short steps), has not
   been seen on a real site yet. In the one real load run with it, the site stopped answering in time and the browser

@@ -13,7 +13,9 @@ All runner output is compact; do not re-read files the runner already summarised
    is there: each baseline journey creates one more real record, on top of the load, the precheck and the observations.
    Always repeat the `Chrome tab:` warning too: only the human can put Claude's tab in front.
    With `driver: k6_browser` there is no such warning. Repeat the lines `browser users:`, `first visits:`, `extra records:`,
-   `extra third-party calls:` and `extra sign-ins:` instead, before you ask for "Start test".
+   `baseline time:`, `extra third-party calls:` and `extra sign-ins:` instead, before you ask for "Start test".
+   `browser sign-in NOT READY`: show that line, say what is missing and how to create it, and stop. Do not ask for "Start test" and
+   do not change the `driver`; that is the human's choice.
 4. Ask the human with AskUserQuestion: "Start <type> test for <j> (project <project>) with this plan against <base_url>?"
    Options: "Start test", "I will edit the profile first", "Cancel".
    - Never pick or change load, thresholds or observation settings yourself. If the human tells you values
@@ -27,11 +29,11 @@ All runner output is compact; do not re-read files the runner already summarised
   environment or the journey.
 - `FAIL browser sign-in` (only `driver: k6_browser`): show the human `projects/<project>/journeys/<j>/browser-login.js` and what the line says.
   Only after their explicit yes to this file: `npm run -s perf -- approve-browser-login <j> --by <their name> --project <project>`,
-  then a new precheck. A missing file is written by the journey-preparation agent.
+  then a new precheck. A missing file: `/prepare_journey <j> --project <project>` writes it. Never switch the `driver` instead.
 
 The last line says whether a baseline comes next. No `NEXT: baseline` line (Chrome is off, or `baseline_journeys: 0`): go to step 3.
 
-### Baseline: the same Chrome journey without load
+### Baseline: the same browser journey without load
 So the report can say how much slower each step was during load. It never changes the verdict.
 1. `npm run -s perf -- baseline projects/<project>/profiles/<j>/<type>.yaml --run-id <id> --project <project>`
    With `driver: k6_browser` this command does the journeys itself, in hidden browsers (Bash `timeout: 600000`). It looks idle for
