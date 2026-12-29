@@ -2557,13 +2557,14 @@ describe("k6 browser users", () => {
     expect(all + JSON.stringify(r)).not.toMatch(/opaque|tok_77|k9k9|PERF_SECRET|pw-of/);
     expect(obs()[0].error).toBe("tooling: got [secret]");
   });
-  it("the password never reaches k6.log or the events of the load", () => {
+  it("the password never reaches k6.log or the events of the load", async () => {
     process.env.BU_PASSWORD = "pw-of-the-test";
     const dir = mkdtempSync(join(tmpdir(), "perf-k6-"));
     mkdirSync(join(dir, "j"));
+    const apiPort = await freePort(); // a fixed port below 1024 is refused on Linux
     const seen: any[] = [];
     return new Promise<void>((done) => {
-      const c = startK6({ script: join(dir, "j", "k6.js"), options: {} as any, env: env(), runDir: dir, mode: "smoke", runId: "x", apiPort: 1, command: fake("log-password") }, (e) => seen.push(e));
+      const c = startK6({ script: join(dir, "j", "k6.js"), options: {} as any, env: env(), runDir: dir, mode: "smoke", runId: "x", apiPort, command: fake("log-password") }, (e) => seen.push(e));
       c.on("close", () => setTimeout(() => {
         expect(readFileSync(join(dir, "k6.log"), "utf8")).toContain("[secret]");
         expect(readFileSync(join(dir, "k6.log"), "utf8") + JSON.stringify(seen)).not.toContain("pw-of");
