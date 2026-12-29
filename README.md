@@ -373,6 +373,36 @@ npm run -s perf -- validate-journey item_creation --chrome-only --project acme
 ```
 `--chrome-only` reuses the last passed API result as long as the `.k6.js` file is unchanged.
 
+### 6.1 Which form controls work
+
+The AI writes the steps; this table is for checking them, or for editing `chrome.md` by hand. Claude in Chrome and the k6 browser
+users do the same.
+
+| Control | Step in `chrome.md` |
+|---|---|
+| text, number, email, password, text area | `action: type` with `value` |
+| date | `action: type`, `value: "2027-01-15"` (always year-month-day) |
+| time | `action: type`, `value: "09:30"` |
+| normal select box | `action: select` with `text`, the option as you see it |
+| checkbox | `action: check`; `checked: false` unticks it |
+| radio button | `action: check` |
+| search box that needs Enter | `action: type`, then `action: press_enter` |
+| custom dropdown | `action: click` to open it, then `action: click` with the `text` of the option |
+
+```yaml
+  - id: choose_category
+    kind: measured
+    do: Choose the category Toys
+    action: select
+    selector: "#category"
+    text: Toys
+    expect_selector: "#category"
+```
+`select`, `check`, dates and times also check that the page kept the value. If not, the step fails and says why.
+
+**Not supported:** multi-select boxes, file upload, and fields inside an iframe or a shadow root. A step on one of these fails with
+"... is not supported". A closed shadow root, or an iframe of another website, cannot be looked into: then the message says "not found".
+
 ---
 
 ## 7. Step 3 (optional): Recommendations
@@ -462,10 +492,10 @@ Load model: 30 journeys/min for 300s after 30s warmup (k6 constant-arrival-rate)
 Total 5m30s, peak 30 journeys/min (env cap 100)
 Phases:
   warmup               0s - 30s    0->30/min
-  steady              30s - 5m30s  30/min  <- 3 k6 browser users, about 12 journeys
+  steady              30s - 5m30s  30/min  <- 3 k6 browser users, about 13 journeys
 Thresholds: response_time {"p95_ms":800,"p99_ms":1500}, business_success >= 99%, http errors <= 1%
 Load counted as reached when >= 90% of target and <= 5% dropped.
-NOTE  extra records: about 15 more real records (3 without load + 12 during it), on top of about 158 from the load and 1 from the precheck.
+NOTE  extra records: about 16 more real records (3 without load + 13 during it), on top of about 158 from the load and 1 from the precheck.
 ```
 Lines with `NOTE` are normal facts about this test. Lines with `WARN` need your attention.
 
@@ -924,7 +954,9 @@ The repository forces LF line endings (`.gitattributes`). Do not change this. On
 | `browser_observation.observe_during has unknown phase(s)` | wrong phase name | use a name listed in the plan |
 | `OBSERVATION_SKIPPED ... load_not_reached` | k6 could not reach the target | see report section 1; often too few k6 users (`virtual_users.max`) or a slow site |
 | `run ... has no usable baseline: ...` | the Chrome journey without load is missing, failed, or belongs to another precheck | take it with `baseline`, or tell Claude to start without one |
-| `... is a normal select box, which type cannot fill` | the saved browser steps cannot type into a normal HTML select box | run `/prepare_journey` again and show the AI this message: `.claude/agents/journey-preparation.md` has the step to use |
+| `... is not supported` in a browser step | the form has a control the saved steps cannot use | see [6.1](#61-which-form-controls-work); change the journey, or ask a developer |
+| `... did not keep ...` / `... did not stay ticked` | the page put its own value back after the step chose one | check by hand whether the page accepts that value |
+| `... use action select` / `check` / `click` | the saved step uses the wrong action for this control | run `/prepare_journey` again and show the AI this message |
 | `test data exhausted` | not enough CSV rows for unique data | add rows to `data/<journey>.csv` |
 | Chrome observation incomplete, cause "tooling" | the browser extension failed, not the website | reconnect Claude in Chrome; rerun if you decide to |
 
@@ -1052,6 +1084,7 @@ If you change files in `.claude/agents/`, restart Claude Code: agents load at se
   machine's network.
 - Chrome clicks are done by page JavaScript (`element.click()`), which fires the same handlers as a user
   click. Typed input uses native value setters plus input/change events.
+  Enter is sent as key events; if the page does not handle them, the script submits the form as a browser would.
 - Phase boundaries use the k6 setup timestamp (±1s).
 - The live monitor keeps the metric points it needs in memory. For very long, high-rate runs, prefer
   shorter phases or raise `live_summary_every`.

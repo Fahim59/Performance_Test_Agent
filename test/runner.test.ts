@@ -5,6 +5,8 @@ import { describe, it, expect } from "vitest";
 import { readFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync, existsSync, readdirSync, utimesSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
+import { spawn } from "node:child_process";
 import { EventEmitter } from "node:events";
 import { join, resolve } from "node:path";
 import { paths, useProject, initProject, projectContents, removeProject, projectFile, projectRoot, readJson } from "../src/util/paths.js";
@@ -29,10 +31,10 @@ import { browserEnv, startBrowserUsers } from "../src/browser/users.js";
 import { cleanOutput, firstVisit, firstVisitPlan, isGone, FILES_JS, PAGE_TEXT_JS, keepEvidence, redactor, runJourney, secretValues, signIn, signedInJs } from "../lib/browser-core.js";
 import { formatEvent, silenceMs, statusLine } from "../src/run/watch.js";
 import { customerStatement, PART_MIN_PERCENT, SLOWER_MIN_MS, SLOWER_MIN_PERCENT, STATEMENT_TITLE } from "../src/report/statement.js";
-import { secs, thresholdRow, renderSummaryHtml, splitCells, callCells, hasSplit } from "../src/report/summary.js";
+import { latencies, secs, thresholdRow, renderSummaryHtml, splitCells, callCells, hasSplit } from "../src/report/summary.js";
 import { renderTechnicalHtml } from "../src/report/technical.js";
 import { observationSentence, renderMarkdown } from "../src/report/render.js";
-import { parseLogLine, startK6, stopK6, freePort } from "../src/run/k6.js";
+import { k6Available, parseLogLine, startK6, stopK6, freePort } from "../src/run/k6.js";
 import { buildChromePlan } from "../src/chrome/plan.js";
 import { appHosts } from "../src/chrome/split.js";
 import { PAGE_PROPERTY, installJs } from "../src/chrome/page.js";
@@ -356,6 +358,9 @@ describe("verdict proposal", () => {
     expect(thresholdRow({ metric: "business_success", rule: "rate>=1", ok: true, actual: "" })[0]).toBe("Journeys completed correctly");
     expect([0, 0.04, 1.46, 9.96, 10, 800].map(secs)).toEqual(["0 s", "under 0.1 ms", "1.5 ms", "10 ms", "0.01 s", "0.8 s"]);
   });
+  it("latencies have one decimal at most", () => {
+    expect(latencies({ avg_ms: 0.2721, p95_ms: 1.0083, p99_ms: null } as any)).toBe("0.3 / 1 / -");
+  });
   it("live lines use the local time of the run id", () => {
     expect(formatEvent({ event: "k6_error", at: new Date(2026, 0, 2, 3, 4, 5).toISOString(), message: "x" })).toBe("03:04:05 K6_ERROR x");
   });
@@ -545,6 +550,8 @@ function fakePage(els: Record<string, FakeEl>, bodyText: () => string) {
   g.MutationObserver = class { constructor(public cb: () => void) {} observe() { g.__changed = this.cb; } disconnect() { g.__changed = undefined; } };
   return store;
 }
+const controlSteps = (steps: object[]) => ({ journey: "c", start_url: "{{base_url}}/controls.html", stop_rule: "stop", success: { selector: "h1" }, steps: steps.map((s) => ({ kind: "measured", do: "x", max_wait: "3s", ...s })) });
+const controls = (steps: object[], base = "https://x.test") => buildChromePlan(ChromeSteps.parse(controlSteps(steps)), base, 3, 50);
 /** Run the plan like the observer (every javascript item, in order), keep the outputs verbatim, assemble like the runner. */
 async function runOutputs(plan: ReturnType<typeof buildChromePlan>): Promise<string[]> {
   const outputs: string[] = [];
@@ -1094,8 +1101,20 @@ describe("end of a step and tab state", () => {
   });
   it("typing into a normal select box says what to do instead", async () => {
     fakePage({ "#category": { tag: "SELECT" } }, () => "");
-    const o = await runChunks(buildChromePlan(ChromeSteps.parse({ journey: "demo", start_url: "{{base_url}}/create", stop_rule: "stop", success: { text: "x" }, steps: [{ id: "a", kind: "measured", do: "a", action: "type", selector: "#category", value: "Toys", expect_text: "x" }] }), "https://x.test", 2, 50));
-    expect(o.steps[0].error).toBe("#category is a normal select box, which type cannot fill: use action none with capture_js, see Widget patterns in .claude/agents/journey-preparation.md");
+    const o = await runChunks(controls([{ id: "a", action: "type", selector: "#category", value: "Toys", expect_text: "x" }]));
+    expect(o.steps[0].error).toBe("#category is a select box: use action select with the visible text of the option");
+  });
+  it("select, check and press_enter need what they work with; the script holds only the actions a plan uses", () => {
+    const bad = (s: object) => { const r = ChromeSteps.safeParse(controlSteps([{ id: "a", expect_text: "x", ...s }])); return r.success ? "" : r.error.issues.map((i) => i.message).join(); };
+    expect(bad({ action: "select", selector: "#c" })).toContain("select needs selector and text");
+    expect(bad({ action: "check" })).toContain("check and press_enter need selector");
+    expect(bad({ action: "press_enter" })).toContain("check and press_enter need selector");
+    expect(bad({ action: "click", selector: "#c", checked: false })).toContain("checked is only for action check");
+    expect(bad({ action: "select", selector: "#c", text: "T", navigates: true })).toContain("navigates works only with click and press_enter");
+    expect(bad({ action: "press_enter", selector: "#c", navigates: true })).toBe("");
+    const script = (s: object) => JSON.stringify(controls([{ id: "a", expect_text: "x", selector: "#c", ...s }]).chunks);
+    expect(script({ action: "click" })).not.toMatch(/const (select = async|check = \(\[|enter = )/);
+    expect(script({ action: "check" })).toContain("const check = ([sel, on])");
   });
   it("the last step ends when the final result is there, so a wait for it is in the step's time", async () => {
     const final = (max: string) => buildChromePlan(ChromeSteps.parse({ journey: "demo", start_url: "{{base_url}}/create", stop_rule: "stop", success: { text: "Order saved" }, steps: [{ id: "a", kind: "measured", do: "a", action: "click", selector: "#a", expect_text: "Done", max_wait: max }] }), "https://x.test", 2, 50);
@@ -2219,13 +2238,14 @@ describe("k6 browser users", () => {
     put(paths.runFile("v-bu", "chrome-plan.json"), "{}");
     const st = (id: string, n: number) => JSON.stringify({ id, result: "ok", duration_ms: 5, third_party_calls: n });
     put(paths.runFile("v-bu", "observations/validate-1.json"), JSON.stringify({ obs_id: "validate-1", outputs: [st("fill", 2), st("save", 1)] }));
+    // The validated journey takes about a second, so one more fits than with the 30 s assumed without a validation.
     const w = bundle().b.warnings.join("\n");
-    expect(w).toMatch(/3 hidden Chromes driven by k6.*about 12 during the load, after 3 without load/);
+    expect(w).toMatch(/3 hidden Chromes driven by k6.*about 13 during the load, after 3 without load/);
     expect(w).toContain("baseline time: up to 55s longer");
-    expect(w).toContain("extra records: about 15 more real records (3 without load + 12 during it), on top of about ");
+    expect(w).toContain("extra records: about 16 more real records (3 without load + 13 during it), on top of about ");
     // Only the sign-in nobody approved yet needs attention; the other six lines are normal facts.
     expect(bundle().b.warnings.map(planLine).filter((x) => !x.startsWith("NOTE"))).toEqual([expect.stringMatching(/^WARN  browser sign-in NOT READY/)]);
-    expect(w).toContain("extra third-party calls: about 45 (3 per browser journey");
+    expect(w).toContain("extra third-party calls: about 48 (3 per browser journey");
     expect(w).toContain("extra sign-ins: 3 before the load and 3 during it, one per browser user, again after 10 minutes");
     expect(w).not.toMatch(/Chrome tab:|could be chance/);
     put(paths.journeyValidation("bu"), "{}");
@@ -2831,4 +2851,76 @@ describe("k6 browser users", () => {
     }
     expect(data(many(5, 1500), [], { machine: M(92) }).verdict_proposal.reasons.join()).toContain("too busy");
   });
+});
+
+// ---- every form control, in a real page (test/fixtures/controls.html) with a real k6 browser ---------------
+// Claude in Chrome runs the same page script, but only a person can start it: open the page there to try it.
+const T = (id: string, action: string, selector: string, more: object, expected: string) => ({ id, action, selector, ...more, ...(expected.startsWith("#") ? { expect_selector: expected } : { expect_text: expected }) });
+const WORKS = [
+  T("text", "type", "#text", { value: "abc" }, "[text=abc]"),
+  T("number", "type", "#number", { value: "12.5" }, "[number=12.5]"),
+  T("email", "type", "#email", { value: "a@b.co" }, "[email=a@b.co]"),
+  T("password", "type", "#password", { value: "pw1" }, "[password=pw1]"),
+  T("textarea", "type", "#textarea", { value: "abc" }, "[textarea=abc]"),
+  T("date", "type", "#date", { value: "2027-01-15" }, "[date=2027-01-15]"),
+  T("time", "type", "#time", { value: "09:30" }, "[time=09:30]"),
+  T("select", "select", "#select", { text: "Toys" }, "[select=c2]"),
+  T("select_loading", "select", "#late", { text: "Rome" }, "[late=r]"),
+  T("checkbox", "check", "#checkbox", {}, "[checkbox=true]"),
+  T("checkbox_ticked", "check", "#ticked", {}, "#ticked:checked"),
+  T("checkbox_untick", "check", "#ticked", { checked: false }, "[ticked=false]"),
+  T("radio", "check", "#radio_b", {}, "[radio=b]"),
+  T("radio_click", "click", "#radio_a", {}, "[radio=a]"),
+  T("dropdown_open", "click", "#custom", {}, "Green"),
+  T("dropdown_pick", "click", "[role=option]", { text: "Green" }, "[custom=Green]"),
+  T("search_text", "type", "#search", { value: "kite" }, "#search"),
+  T("search_enter", "press_enter", "#search", {}, "[search=kite]"),
+  T("key_text", "type", "#key_search", { value: "kite" }, "#key_search"),
+  T("key_enter", "press_enter", "#key_search", {}, "[key_search=kite]"),
+  T("page_text", "type", "#page_search", { value: "kite" }, "#page_search"),
+  T("page_enter", "press_enter", "#page_search", { navigates: true }, "[page_search=kite]"),
+];
+const FAILS: [ReturnType<typeof T>, string][] = [
+  [T("date_form", "type", "#date", { value: "15/01/2027" }, "#date"), '#date did not take "15/01/2027": a date box needs YYYY-MM-DD'],
+  [T("time_form", "type", "#time", { value: "9.30" }, "#time"), '#time did not take "9.30": a time box needs HH:MM'],
+  [T("option", "select", "#select", { text: "Car" }, "#select"), '"Car" is not in #select. It has: Choose..., Books, Toys, Sold out'],
+  [T("option_off", "select", "#select", { text: "Sold out" }, "#select"), '"Sold out" cannot be chosen in #select: it is disabled'],
+  [T("put_back", "select", "#stubborn", { text: "Red" }, "#stubborn"), '#stubborn did not keep "Red": it shows "Choose..."'],
+  [T("refused", "check", "#locked", {}, "#locked"), "#locked did not stay ticked"],
+  [T("type_box", "type", "#checkbox", { value: "on" }, "#checkbox"), "#checkbox is a checkbox or radio button: use action check"],
+  [T("multi", "select", "#multi", { text: "Red" }, "#multi"), "#multi is a multi-select box, which is not supported"],
+  [T("file", "type", "#file", { value: "a.txt" }, "#file"), "file upload is not supported: #file"],
+  [T("iframe", "type", "#in_frame", { value: "abc" }, "h1"), "#in_frame is inside an iframe, which is not supported"],
+  [T("shadow", "type", "#in_shadow", { value: "abc" }, "h1"), "#in_shadow is inside a shadow root, which is not supported"],
+];
+describe.skipIf(!k6Available().ok)("form controls in a real k6 browser", () => {
+  const CONTROLS_S = 90;
+  const run = async (plans: (base: string) => object[]): Promise<any[]> => {
+    const web = createServer((_, r) => r.writeHead(200, { "content-type": "text/html" }).end(readFileSync("test/fixtures/controls.html")));
+    await new Promise<void>((r) => web.listen(0, "127.0.0.1", r));
+    const dir = mkdtempSync(join(tmpdir(), "perf-controls-"));
+    try {
+      const file = join(dir, "plans.json").replace(/\\/g, "/");
+      writeFileSync(file, JSON.stringify(plans(`http://127.0.0.1:${(web.address() as AddressInfo).port}`)));
+      const k6 = spawn("k6", ["run", "--quiet", "--log-format=raw", "--address", `127.0.0.1:${await freePort()}`, "-e", `PLANS=${file}`, "test/fixtures/controls.k6.js"], { env: { ...process.env, K6_BROWSER_HEADLESS: "true", K6_NO_USAGE_REPORT: "true" } });
+      let log = "";
+      k6.stdout.on("data", (d) => (log += d));
+      k6.stderr.on("data", (d) => (log += d));
+      await new Promise((r) => k6.once("close", r));
+      const recs = log.split("\n").filter((l) => l.startsWith("RECORD ")).map((l) => JSON.parse(l.slice(7)));
+      if (!recs.length) throw new Error(log.slice(0, 2000));
+      return recs;
+    } finally {
+      web.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  };
+  it("each supported control takes its value and the page notices", async () => {
+    const recs = await run((base) => [controls(WORKS, base)]);
+    expect(recs.filter((r) => r.id).map((r) => [r.id, r.result, r.error])).toEqual(WORKS.map((s) => [s.id, "ok", null]));
+  }, CONTROLS_S * 1000);
+  it("what does not work fails and says why", async () => {
+    const recs = await run((base) => FAILS.map(([s]) => controls([s], base)));
+    expect(recs.filter((r) => r.id).map((r) => [r.id, r.result, r.error])).toEqual(FAILS.map(([s, why]) => [s.id, "failed", why]));
+  }, CONTROLS_S * 1000);
 });

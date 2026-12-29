@@ -34,10 +34,10 @@ request/response shapes.
   `test_data` as `file: data/<name>.csv`, relative to the project folder (`file:` is required when Chrome steps use `{{data.<column>}}`). `unique_per_iteration: true`
   only when every iteration needs its own CSV row.
 - Chrome steps (`chrome.md` front matter, schema `ChromeSteps` in `src/schema/journey.ts`):
-  - One step per user action, `action` navigate|click|type|none; `expect_text` or `expect_selector` that is
+  - One step per user action, `action` navigate|click|type|select|check|press_enter|none; `expect_text` or `expect_selector` that is
     true ONLY after the action worked (not an element that is always on the page).
   - Mark the step that creates or changes data (Save/Submit/Pay) `commits: true`.
-  - `navigates: true` when a click loads a new document, and only then. Single-page-app route changes: leave it false.
+  - `navigates: true` when a click (or `press_enter`) loads a new document, and only then. Single-page-app route changes: leave it false.
     `tooling: the test script was no longer in the page` in a dry run means such a step is not marked.
   - `with_previous: true` on every step that needs what the step before it left open (an option in a dropdown, a day
     or the next-month arrow in a calendar, a choice in a dialog). Without it a pause between two browser calls can
@@ -50,9 +50,19 @@ request/response shapes.
     with `expect_selector`. Number inputs whose `formcontrolname` is on a wrapper: `<wrapper> input`. Date
     pickers: open, next month, a mid-month day (never a day that may be in the past). Dialog lists: a
     structural selector for the first entry, not its text.
-  - A normal `<select>` box: `type` cannot fill it. Use `action: none` and set it with `capture_js`, then let the next step (or
-    `expect_selector`) prove it. Example, for `#category` and the option value `Toys`:
-    `capture_js: "(() => { const s = document.querySelector('#category'); s.value = 'Toys'; s.dispatchEvent(new Event('change', { bubbles: true })); return s.value; })()"`
+  - Normal form controls: use the action made for them. Each checks that the page really kept the value, and fails with a
+    clear message if not. Never set a value with `capture_js`: it only reads.
+    | Control | Step |
+    |---|---|
+    | text, number, email, password, textarea | `action: type`, `value` |
+    | `<input type=date>` / `time` | `action: type`, `value: "2027-01-15"` / `"09:30"`, always in this form, whatever the page shows |
+    | `<select>` | `action: select`, `selector`, `text`: the option as the user sees it, not its `value`. It waits for options that are still loading |
+    | checkbox | `action: check`, `selector`; `checked: false` unticks. A box that is already right is left alone; `click` would turn it over |
+    | radio button | `action: check`, `selector` of the one to choose |
+    | field that needs Enter | `action: press_enter`, `selector` of the field, after the `type` step; `navigates: true` when it loads a new document |
+    Their `expect_selector` can be the control itself, for example `#category` or `#agree:checked`, when nothing else changes on the page.
+  - Not supported: multi-select, file upload, and anything inside an iframe or a shadow root. The step fails and says so. When the
+    journey needs one, STOP and tell the human; do not work around it.
   - Keep steps minimal: they cost time on every observation.
 
 - Browser sign-in: only when your prompt asks for the k6 browser users, also write `projects/<project>/journeys/<name>/browser-login.js`

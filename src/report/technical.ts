@@ -4,9 +4,9 @@ import { paths, readJson } from "../util/paths.js";
 import { formatDuration } from "../util/duration.js";
 import { BUCKET_S } from "../run/stats.js";
 import { finalVerdict, finished, resultText, cutOffNote, ranOutsideLoad, verdictWhy, isBelowSuccessLimit, type ReportData } from "./summarize.js";
-import { esc, human, pct, thresholdRow, splitCells, callCells, hasBackground, hasSplit, hasRange, BACKGROUND_NOTE, SPLIT_HEAD, STEP_HEAD, SPLIT_NOTE, CALLS_NOTE, RANGE_NOTE } from "./summary.js";
+import { esc, human, latencies, pct, thresholdRow, splitCells, callCells, hasBackground, hasSplit, hasRange, BACKGROUND_NOTE, SPLIT_HEAD, STEP_HEAD, SPLIT_NOTE, CALLS_NOTE, RANGE_NOTE } from "./summary.js";
 import { measuredText, stepTime } from "../chrome/duration.js";
-import { BASELINE_HEAD, baselineCells, baselineGroups, baselineNotes } from "./baseline.js";
+import { BASELINE_HEAD, baselineCells, baselineGroups, baselineNotes, takenAt } from "./baseline.js";
 import { STATEMENT_LIMITS, STATEMENT_TITLE, customerStatement } from "./statement.js";
 import { observationSentence } from "./render.js";
 import { browserUserNotes, firstVisitTexts, machineText, stepRows, visitorText, vitalsText } from "./browser.js";
@@ -80,12 +80,12 @@ export function renderTechnicalHtml(d: ReportData): string {
   const details = tbl(["Item", "Value"], [
     ["Run ID", `<code>${esc(d.run_id)}</code>`],
     ["Environment", `${esc(d.environment)} (<a href="${esc(d.base_url)}">${esc(d.base_url)}</a>)`],
-    ["Started (T0)", esc(d.t0 ?? "-")],
+    ["Started (T0)", esc(d.t0 ? takenAt(d.t0, "medium") : "-")],
     ["Load model", esc(d.load_model)],
     ["Browser follows", esc(d.observed_journey ?? "none (browser observation off)")],
     ["Planned duration", esc(formatDuration(d.duration_s))],
     ["k6 state", `${esc(d.state)} (exit code ${d.k6_exit_code})`],
-    ["Report generated", esc(new Date().toISOString())],
+    ["Report generated", esc(takenAt(new Date().toISOString(), "medium"))],
   ]);
 
   const target = (p: { target_from: number; target_to: number }) => (p.target_from === p.target_to ? String(p.target_to) : `${p.target_from}→${p.target_to}`);
@@ -115,7 +115,7 @@ export function renderTechnicalHtml(d: ReportData): string {
 
   const overall = tbl(["Measure", "Value"], [
     ["Journeys completed (k6 iterations)", String(d.overall.iterations ?? "-")],
-    ["Response time avg / p95 / p99 (ms)", `${d.overall.avg_ms ?? "-"} / ${d.overall.p95_ms ?? "-"} / ${d.overall.p99_ms ?? "-"}`],
+    ["Response time avg / p95 / p99 (ms)", latencies(d.overall)],
     ["Business success rate", pct(d.overall.business_success_rate)],
     ["HTTP error rate", pct(d.overall.http_error_rate)],
     ["Dropped iterations (load generator could not start)", String(dropped)],

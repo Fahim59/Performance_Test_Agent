@@ -65,17 +65,19 @@ const ChromeStep = z
     /** Plain-language description for humans. The observer does not interpret it. */
     do: z.string(),
     /** What the browser does. The runner turns this into page JS; no AI reasoning at run time. */
-    action: z.enum(["navigate", "click", "type", "none"]),
+    action: z.enum(["navigate", "click", "type", "select", "check", "press_enter", "none"]),
     /** navigate: URL, may use {{base_url}} */
     url: z.string().optional(),
-    /** click/type: CSS selector of the element (optional for click when `text` is given). */
+    /** CSS selector of the element the action works on (optional for click when `text` is given). */
     selector: z.string().optional(),
-    /** click: visible text of the element to click (exact match after trim). */
+    /** click: visible text of the element; select: visible text of the option (exact match after trim). */
     text: z.string().optional(),
-    /** type: value to enter. May use {{data.<column>}} for test data. */
+    /** type: value to enter. May use {{data.<column>}} for test data. A date box needs YYYY-MM-DD, a time box HH:MM. */
     value: z.string().optional(),
+    /** check: false to untick the box; without it the box or radio button is ticked. */
+    checked: z.boolean().optional(),
     /**
-     * click: true only when the click loads a NEW DOCUMENT (full page load). Timing then uses the navigation start.
+     * click and press_enter: true only when it loads a NEW DOCUMENT (full page load). Timing then uses the navigation start.
      * Single-page-app route changes (URL changes without a page load) must leave this false.
      */
     navigates: z.boolean().default(false),
@@ -99,7 +101,11 @@ const ChromeStep = z
   .refine((s) => s.expect_text || s.expect_selector, { message: "each step needs expect_text or expect_selector" })
   .refine((s) => s.action !== "navigate" || s.url, { message: "navigate needs url" })
   .refine((s) => s.action !== "click" || s.selector || s.text, { message: "click needs selector or text" })
-  .refine((s) => s.action !== "type" || (s.selector && s.value !== undefined), { message: "type needs selector and value" });
+  .refine((s) => s.action !== "type" || (s.selector && s.value !== undefined), { message: "type needs selector and value" })
+  .refine((s) => s.action !== "select" || (s.selector && s.text), { message: "select needs selector and text (the visible text of the option)" })
+  .refine((s) => (s.action !== "check" && s.action !== "press_enter") || s.selector, { message: "check and press_enter need selector" })
+  .refine((s) => s.checked === undefined || s.action === "check", { message: "checked is only for action check" })
+  .refine((s) => !s.navigates || (s.action !== "select" && s.action !== "check"), { message: "navigates works only with click and press_enter" });
 
 /** Front matter of journeys/<name>/chrome.md */
 export const ChromeSteps = z

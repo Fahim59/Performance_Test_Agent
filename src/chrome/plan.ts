@@ -116,7 +116,7 @@ export function buildChromePlan(cs: ChromeSteps, baseUrl: string, maxWaitCapS: n
   for (const [k, v] of Object.entries(opts.dataRow ?? {})) vars[`data.${k}`] = v;
 
   const startUrl = subst(cs.start_url, vars);
-  const install = installJs(opts.appHosts ?? [new URL(baseUrl).host]);
+  const install = installJs(opts.appHosts ?? [new URL(baseUrl).host], cs.steps.map((s) => s.action));
   // Step records live in the site's sessionStorage: every navigation must stay on the start URL's origin.
   for (const s of cs.steps)
     if (s.action === "navigate" && origin(subst(s.url!, vars)) !== origin(startUrl))
@@ -158,6 +158,10 @@ export function buildChromePlan(cs: ChromeSteps, baseUrl: string, maxWaitCapS: n
     if (s.action === "navigate") return [{ name: "navigate", input: { url: subst(s.url!, vars), tabId: TAB } }, SETTLE, js(stepJs({ ...line, nav: true }, i === 0 && opensStart ? "" : install))];
     if (s.action === "click" && s.navigates) return [js(navClickJs(target, m.id)), SETTLE, js(stepJs({ ...line, nav: true, clicked: true }, install))];
     if (s.action === "click") return [js(stepJs({ ...line, click: target }))];
+    if (s.action === "press_enter" && s.navigates) return [js(navClickJs([s.selector!, null, "enter"], m.id)), SETTLE, js(stepJs({ ...line, nav: true, clicked: true }, install))];
+    if (s.action === "press_enter") return [js(stepJs({ ...line, enter: s.selector! }))];
+    if (s.action === "select") return [js(stepJs({ ...line, select: [s.selector!, text(s.text)!] }))];
+    if (s.action === "check") return [js(stepJs({ ...line, check: [s.selector!, s.checked ?? true] }))];
     if (s.action === "type") return [js(stepJs({ ...line, type: [s.selector!, text(s.value)!] }))];
     return [js(stepJs(line))];
   });

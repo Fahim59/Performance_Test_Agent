@@ -42,6 +42,10 @@ is already logged in, and any answers to earlier questions.
 - Per form field: label, required or not, stable selector, and the widget type, e.g. "PrimeNG p-select:
   open with [aria-label='Select Status'], options [role=option]", "p-inputnumber: formcontrolname on the host,
   type into `host input`, value commits on blur", "datepicker MM/DD/YYYY, past days disabled", "textarea".
+  Name normal controls exactly, because each has its own step: "select" (with the visible text of the option to choose), "checkbox"
+  (ticked at the start or not), "radio", "date", "time", and "search box: needs Enter" when no button does it.
+- Controls the saved steps cannot use: multi-select, file upload, anything inside an iframe or a shadow root. If the journey
+  needs one, say so first in your reply, with the field: the human must know before preparation.
 - Required sections that are easy to miss (e.g. "at least one order item").
 - Dialogs and pickers in the flow (e.g. address suggestion dialog) and how to pick the first entry.
 - Calls to third-party hosts (maps, payment, analytics) with the host name, and whether a UI step needs them.

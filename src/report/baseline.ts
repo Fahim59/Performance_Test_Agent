@@ -158,7 +158,7 @@ export function notableRows(g: BaselineGroup): BaselineRow[] {
 }
 
 /** The tester's own date and time, not UTC. */
-export const takenAt = (iso: string) => new Date(iso).toLocaleString("en-GB", { dateStyle: "long", timeStyle: "short" });
+export const takenAt = (iso: string, timeStyle: "short" | "medium" = "short") => new Date(iso).toLocaleString("en-GB", { dateStyle: "long", timeStyle });
 const samples = (n: number) => (n === 1 ? "single sample" : `median of ${n} journeys`);
 
 /** Plain sentences that belong with the tables, or say why there is no table. Empty for runs that need no baseline. */

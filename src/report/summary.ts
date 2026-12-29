@@ -20,6 +20,8 @@ export const esc = (s: unknown) => String(s ?? "").replace(/&/g, "&amp;").replac
 export const human = (s: string) => s.replace(/_/g, " ").replace(/\b\w/g, (c) => c.toUpperCase());
 /** Below 0.01 s in ms, so that a fast answer does not read as "0 s". */
 export const secs = (ms: number | null | undefined) => (ms === null || ms === undefined ? "-" : ms > 0 && ms < 10 ? `${ms < 0.1 ? "under 0.1" : Math.round(ms * 10) / 10} ms` : ms >= 10000 ? `${Math.round(ms / 1000)} s` : `${(Math.round(ms / 10) / 100).toString()} s`);
+/** Average / p95 / p99 in ms, with one decimal at most. */
+export const latencies = (o: ReportData["overall"]): string => [o.avg_ms, o.p95_ms, o.p99_ms].map((v) => (v === null || v === undefined ? "-" : Math.round(v * 10) / 10)).join(" / ");
 export const pct = (v: number | null) => (v === null ? "-" : `${Math.round(v * 10000) / 100}%`);
 const TEST_NAME: Record<string, string> = { load: "Load", stress: "Stress", spike: "Spike", custom: "Custom stages", mixed: "Mixed" };
 

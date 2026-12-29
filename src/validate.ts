@@ -8,6 +8,7 @@ import { buildTimeline, defaultObservePhases, resolveObservePhases, type Timelin
 import { paths, readJson } from "./util/paths.js";
 import { buildChromePlan, firstDataRow } from "./chrome/plan.js";
 import { appHosts } from "./chrome/split.js";
+import { leastMs, mostMs } from "./chrome/duration.js";
 import { MIN_BASELINE, MIN_LOAD, isK6Browser, plannedJourneys, BASELINE_WAIT_S, PACE_S } from "./browser/pace.js";
 import { browserLoginMissing } from "./browser/login.js";
 import { readObservations } from "./chrome/observation.js";
@@ -120,10 +121,24 @@ export function loadBundle(profileFile: string): Checked<Bundle> {
   return { ok: true, value: { profile, env, timeline, observePhases, warnings, chromeTime } };
 }
 
+/** The steps of the browser journey in the last validation; empty when there is none. */
+function validatedSteps(journey: string) {
+  const run = readJson<{ run_id: string }>(paths.journeyValidation(journey))?.run_id;
+  return run ? (readObservations(run)[0]?.steps ?? []) : [];
+}
+
+/** Between two steps the script looks whether the page is drawn. */
+const BETWEEN_STEPS_MS = 500;
+/** Browser journeys during load, for the plan. Before the baseline has measured a journey, the last validation says how long one takes. */
+export function expectedJourneys(b: Pick<Bundle, "profile" | "timeline" | "observePhases">): number {
+  const steps = validatedSteps(observedJourney(b.profile));
+  const ms = steps.reduce((n, s) => n + (Number.isFinite(mostMs(s)) ? mostMs(s) : leastMs(s)) + BETWEEN_STEPS_MS, 0);
+  return steps.length ? plannedJourneys(b, ms / 1000) : plannedJourneys(b);
+}
+
 /** Third-party calls of one journey, as counted in its last validation; null when that was not recorded. */
 function thirdPartyCalls(journey: string): number | null {
-  const run = readJson<{ run_id: string }>(paths.journeyValidation(journey))?.run_id;
-  const steps = run ? (readObservations(run)[0]?.steps ?? []) : [];
+  const steps = validatedSteps(journey);
   const counted = steps.filter((s) => typeof s.third_party_calls === "number");
   return counted.length ? counted.reduce((a, s) => a + s.third_party_calls, 0) : null;
 }
@@ -134,7 +149,7 @@ export const planLine = (w: string): string => `${/^(browser users|first visits|
 /** What the browser users add to the test, for the plan the human sees before "Start test". */
 function browserUserPlan(b: Pick<Bundle, "profile" | "timeline" | "observePhases">, commits: string | undefined): string[] {
   const bo = b.profile.browser_observation;
-  const load = plannedJourneys(b), base = bo.baseline_journeys, all = load + base;
+  const load = expectedJourneys(b), base = bo.baseline_journeys, all = load + base;
   const visits = Math.min(base, bo.browser_users) + bo.browser_users;
   const calls = thirdPartyCalls(observedJourney(b.profile));
   const ofLoad = Math.round(b.timeline.phases.reduce((n, p) => n + ((p.rate_from + p.rate_to) / 2) * ((p.end_s - p.start_s) / 60), 0));
@@ -196,7 +211,7 @@ export function lintChromeSteps(cs: ChromeSteps, rec: JourneyRecord | null): { e
       );
   }
   for (const s of cs.steps.filter((s) => s.navigates))
-    warnings.push(`step ${s.id} has navigates: true. Use it only when the click loads a new document; single-page-app route changes must leave it false or the timing is wrong.`);
+    warnings.push(`step ${s.id} has navigates: true. Use it only when the step loads a new document; single-page-app route changes must leave it false or the timing is wrong.`);
   const commits = cs.steps.filter((s) => s.commits);
   if (commits.length > 1) warnings.push(`steps ${commits.map((s) => s.id).join(", ")} all have commits: true; a dry run stops before the first one.`);
   const writes = (rec?.actions ?? []).filter((a) => a.kind === "measured").flatMap((a) => a.apis).filter((a) => a.method !== "GET" && a.method !== "HEAD" && a.method !== "OPTIONS");

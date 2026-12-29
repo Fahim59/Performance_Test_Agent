@@ -6,7 +6,7 @@
 | Environment | {{environment}} ({{base_url}}) |
 | Started (T0) | {{t0}} |
 | Load model | {{load_model}} |
-| Chrome follows | {{observed_journey}} |
+| Browser follows | {{observed_journey}} |
 | Planned duration | {{duration}} |
 | k6 state | {{state}} (exit code {{k6_exit_code}}) |
 | Report generated | {{generated_at}} |

@@ -9,7 +9,7 @@ Small problems that are known and not fixed. As far as we know, none of them giv
 | A lowered verdict is shown without its reason, for example only "FAIL". | The investigation (`analysis.md`) writes only the verdict word in the first paragraph under "### Verdict" and the reason in a later one. The reason can still be read in `analysis.md`. | Low: the instructions ask for the reason in the first paragraph. |
 | The browser journey takes up to 5 s longer at its end. | A step's time is only known as a range, and a call that overlaps it never finishes. Step times and the verdict do not change. | Low |
 | A note under the with/without-load table says "Infinity to -Infinity journeys per step". | Observation files in the oldest format, together with a baseline, in a phase whose only step was broken off by the browser tool. | Very low: the tool no longer writes this format. |
-| A saved step with `action: type` cannot fill a normal HTML select box. It fails and says so. | The form has a `<select>`. The step needs `action: none` with `capture_js`, as shown in `.claude/agents/journey-preparation.md`. | High for forms with a normal select box |
+| A saved step cannot use a multi-select box, a file upload, or a field inside an iframe or a shadow root. It fails and says so. | The form has one of these. | Medium |
 
 ## Limits of the browser times
 

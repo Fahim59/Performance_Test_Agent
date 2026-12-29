@@ -2,9 +2,9 @@ import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { paths, ensureDir } from "../util/paths.js";
 import { formatDuration } from "../util/duration.js";
 import { finalVerdict, finished, ranOutsideLoad, resultText, type ReportData } from "./summarize.js";
-import { renderSummaryHtml, splitCells, callCells, hasBackground, hasSplit, hasRange, BACKGROUND_NOTE, SPLIT_HEAD, STEP_HEAD, SPLIT_NOTE, CALLS_NOTE, RANGE_NOTE } from "./summary.js";
+import { latencies, renderSummaryHtml, splitCells, callCells, hasBackground, hasSplit, hasRange, BACKGROUND_NOTE, SPLIT_HEAD, STEP_HEAD, SPLIT_NOTE, CALLS_NOTE, RANGE_NOTE } from "./summary.js";
 import { measuredText, stepTime } from "../chrome/duration.js";
-import { BASELINE_HEAD, baselineCells, baselineGroups, baselineNotes } from "./baseline.js";
+import { BASELINE_HEAD, baselineCells, baselineGroups, baselineNotes, takenAt } from "./baseline.js";
 import { browserUserNotes, firstVisitTexts, machineText, stepRows, visitorText, vitalsText } from "./browser.js";
 import { STATEMENT_TITLE, customerStatement } from "./statement.js";
 import { renderTechnicalHtml } from "./technical.js";
@@ -94,7 +94,7 @@ export function renderMarkdown(d: ReportData): string {
     ["Measure", "Value"],
     [
       ["Journeys completed (k6 iterations)", d.overall.iterations],
-      ["Response time avg / p95 / p99 (ms)", `${d.overall.avg_ms ?? "-"} / ${d.overall.p95_ms ?? "-"} / ${d.overall.p99_ms ?? "-"}`],
+      ["Response time avg / p95 / p99 (ms)", latencies(d.overall)],
       ["Business success rate", pct(d.overall.business_success_rate)],
       ["HTTP error rate", pct(d.overall.http_error_rate)],
       ["Dropped iterations (load generator could not start)", d.load.dropped_total],
@@ -159,11 +159,11 @@ export function renderMarkdown(d: ReportData): string {
     run_id: d.run_id,
     environment: d.environment,
     base_url: d.base_url,
-    t0: d.t0 ?? "-",
+    t0: d.t0 ? takenAt(d.t0, "medium") : "-",
     duration: formatDuration(d.duration_s),
     state: d.state,
     k6_exit_code: String(d.k6_exit_code),
-    generated_at: new Date().toISOString(),
+    generated_at: takenAt(new Date().toISOString(), "medium"),
     verdict: fv.verdict,
     verdict_note: fv.downgraded ? ` (the automatic checks gave ${fv.mechanical}; the investigation lowered it: ${fv.why})` : "",
     customer_statement: `**${STATEMENT_TITLE}** ${customerStatement(d)}`,

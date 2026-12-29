@@ -2,7 +2,7 @@
 import { stepTime } from "./chrome/duration.js";
 import { existsSync, copyFileSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
-import { loadBundle, loadJourneyRecord, loadChromeSteps, lintK6Script, lintK6Warnings, lintChromeSteps, estimatedPeakRate, planLine } from "./validate.js";
+import { loadBundle, loadJourneyRecord, loadChromeSteps, lintK6Script, lintK6Warnings, lintChromeSteps, estimatedPeakRate, expectedJourneys, planLine } from "./validate.js";
 import { TEST_TYPES, profileName, observedJourney } from "./schema/profile.js";
 import { unitLabel } from "./phases.js";
 import { toK6Options } from "./mapping/k6.js";
@@ -14,7 +14,7 @@ import { runSmoke, validationVerdict, type SmokeResult, type ValidationVerdict }
 import { precheck, precheckInputs, journeyValidationStatus } from "./precheck.js";
 import { baselineId, baselineJourneys, baselineTime, doesNotFit, notARun, prepareBaseline, readBaseline, runBlocked, takeBaseline } from "./baseline.js";
 import { approveBrowserLogin, browserLoginMissing, browserLoginStatus } from "./browser/login.js";
-import { isK6Browser, plannedJourneys } from "./browser/pace.js";
+import { isK6Browser } from "./browser/pace.js";
 import { visitText } from "./browser/users.js";
 import { summarize, describeLoad } from "./report/summarize.js";
 import { compareRunIds } from "./report/compare.js";
@@ -191,7 +191,7 @@ async function main() {
       console.log("Phases:");
       for (const ph of tl.phases) {
         const rate = ph.rate_from === ph.rate_to ? `${ph.rate_to}${u}` : `${ph.rate_from}->${ph.rate_to}${u}`;
-        const obs = b.observePhases.includes(ph.name) ? isK6Browser(p) ? `  <- ${p.browser_observation.browser_users} k6 browser user${p.browser_observation.browser_users === 1 ? "" : "s"}, about ${plannedJourneys(b)} journeys` : `  <- Chrome observes ${p.browser_observation.journeys_per_phase}x` : "";
+        const obs = b.observePhases.includes(ph.name) ? isK6Browser(p) ? `  <- ${p.browser_observation.browser_users} k6 browser user${p.browser_observation.browser_users === 1 ? "" : "s"}, about ${expectedJourneys(b)} journeys` : `  <- Chrome observes ${p.browser_observation.journeys_per_phase}x` : "";
         console.log(`  ${ph.name.padEnd(16)} ${formatDuration(ph.start_s).padStart(6)} - ${formatDuration(ph.end_s).padEnd(6)} ${rate}${obs}`);
       }
       const t = p.thresholds;
