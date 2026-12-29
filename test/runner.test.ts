@@ -26,7 +26,7 @@ import { approveBrowserLogin, browserLoginStatus } from "../src/browser/login.js
 import { cleanUp, ourProcesses, type Proc } from "../src/browser/processes.js";
 import { judgeMachine, tooBusy } from "../src/browser/machine.js";
 import { browserEnv, startBrowserUsers } from "../src/browser/users.js";
-import { cleanOutput, firstVisit, firstVisitPlan, isGone, PAGE_TEXT_JS, keepEvidence, redactor, runJourney, secretValues, signIn, signedInJs } from "../lib/browser-core.js";
+import { cleanOutput, firstVisit, firstVisitPlan, isGone, FILES_JS, PAGE_TEXT_JS, keepEvidence, redactor, runJourney, secretValues, signIn, signedInJs } from "../lib/browser-core.js";
 import { silenceMs, statusLine } from "../src/run/watch.js";
 import { customerStatement, PART_MIN_PERCENT, SLOWER_MIN_MS, SLOWER_MIN_PERCENT, STATEMENT_TITLE } from "../src/report/statement.js";
 import { thresholdRow, renderSummaryHtml, splitCells, callCells, hasSplit } from "../src/report/summary.js";
@@ -2339,6 +2339,11 @@ describe("k6 browser users", () => {
       expect(visit.steps.map((x) => x.id)).toEqual(dry.steps.map((x) => x.id));
       expect(JSON.stringify(visit)).not.toMatch(/#s|navClick\(\[|"save"|splits\(\[/);
     }
+    // Only the first page of the visit may take 60 s; the saved plan, which the measured journeys use, stays as it is.
+    const limits = (p: any) => [p.steps.map((x: any) => x.max_wait_ms), p.chunks.flat().flatMap((x: any) => /\bstep\(.*max_ms:(\d+)/.exec(x.input.text ?? "")?.[1] ?? [])];
+    const long = planOf(nav("new") + type + save());
+    expect(limits(long.visit)).toEqual([[60000, 30000], ["60000", "30000"]]);
+    expect(limits(long.dry)).toEqual([[30000, 30000], ["30000", "30000"]]);
     // No step is marked, or the first one creates data: open the start page only.
     expect(ids(planOf(nav("new") + save("")).visit)).toEqual(["open"]);
     for (const steps of [save(), save(""), nav("other") + save("")]) expect(planOf(steps).visit.chunks[0].map((x) => x.name)).toEqual(["navigate", "computer", "javascript_tool"]);
@@ -2350,13 +2355,22 @@ describe("k6 browser users", () => {
     expect(f({ pathname: "/new" }, { body: page, querySelectorAll: (q: string) => { asked.push(q); return [{ id: "name", value: "Ann" }]; } })).toBe("/new\n\nOrder form\n\n--- fields ---\nname: Ann");
     expect(asked[0]).toContain("input:not([type=password])");
     expect(PAGE_TEXT_JS.startsWith("() =>")).toBe(true);
-    const keep = async (evaluate: () => Promise<unknown>, picture = async () => {}) => { const text: string[] = []; let shots = 0; const ok = await keepEvidence({ page: { evaluate }, hide: redactor(["tok-998877"]), text: (t) => void text.push(t), picture: () => { shots++; return picture(); }, timers }); return { ok, shots, text: text.join() }; };
-    expect(await keep(async () => "/orders\n\nReady\n\n--- fields ---\nname: Ann")).toEqual({ ok: true, shots: 1, text: "/orders\n\nReady\n\n--- fields ---\nname: Ann" });
+    // The files: open ones and the slowest finished ones, host and path only.
+    const files = (o: any) => new Function("location", "document", "performance", `return (${FILES_JS})()`)(new URL(o.at ?? "https://x.test/orders?key=q1"), { querySelectorAll: () => o.named ?? [], images: o.images ?? [] }, { now: () => 60000, getEntriesByType: (t: string) => (t === "resource" ? o.ended ?? [] : [{ responseStart: 500, responseEnd: o.half ? 0 : 600 }]) });
+    const f1 = files({ named: [{ src: "https://x.test/main.js?v=q2" }, { href: "https://cdn.test/a.css#h" }], images: [{ complete: false, src: "data:x" }, { complete: false, src: "https://x.test/p.png" }], ended: [{ name: "https://x.test/b.js?t=q3", duration: 100, startTime: 5 }, { name: "https://cdn.test/a.css", duration: 9000, startTime: 1000 }] });
+    expect(f1).toBe("--- files still loading ---\nx.test/main.js: not finished, up to 59.5 s so far\nx.test/p.png: not finished, up to 59.5 s so far\n\n--- slowest finished files (2 of 2) ---\ncdn.test/a.css: 9.0 s, started at 1.0 s\nx.test/b.js: 0.1 s, started at 0.0 s");
+    expect(files({ half: true })).toContain("x.test/orders (the page itself): not finished, 60.0 s so far");
+    expect(files({ at: "about:blank" })).toContain("the page itself: no answer yet");
+    const keep = async (evaluate: (c?: string) => Promise<unknown>, picture = async () => {}, opening = false) => { const text: string[] = []; let shots = 0; const ok = await keepEvidence({ page: { evaluate: async (c: string) => (c === FILES_JS ? "F tok-998877" : evaluate()) }, opening, hide: redactor(["tok-998877"]), text: (t) => void text.push(t), picture: () => { shots++; return picture(); }, timers }); return { ok, shots, text: text.join() }; };
+    expect(await keep(async () => "/orders\n\nReady\n\n--- fields ---\nname: Ann")).toEqual({ ok: true, shots: 1, text: "/orders\n\nReady\n\n--- fields ---\nname: Ann\n\nF [secret]" });
     const secret = await keep(async () => "key tok-998877");
     expect(secret).toMatchObject({ ok: false, shots: 0 });
-    expect(secret.text).toMatch(/^key \[secret\]\n\n\(no picture/);
+    expect(secret.text).toMatch(/^key \[secret\]\n\nF \[secret\]\n\n\(no picture/);
     expect(await keep(async () => { throw new Error("frozen"); })).toMatchObject({ ok: false, shots: 0, text: expect.stringContaining("did not answer") });
     expect((await keep(async () => "x", async () => { throw new Error("no"); })).ok).toBe(false);
+    expect((await keep(async () => { throw new Error("late"); }, undefined, true)).text).toContain("--- files still loading ---\nthe page itself: no answer from the server yet");
+    const lost = await go([{ id: "a", url: "https://x.test/" }], { goto: never });
+    expect(lost).toMatchObject({ out: [{ id: "a", result: "timeout" }], shots: ["a"] });
   });
   it("the first visit gives its times and size, and says which step did not work", async () => {
     const rec = (id: string, x = {}) => JSON.stringify({ id, result: "ok", duration_ms: 900, ...x });
@@ -2702,6 +2716,11 @@ describe("k6 browser users", () => {
     expect(t).toContain("Before the journeys without load: start page 8 s median, slowest 8 s; all steps 9 s median, slowest 9 s; 1 user, about 3.0 MB downloaded each (1 did not work: x)");
     expect(t).toContain("Before the load started: start page at most 9.5 s median, slowest 9.9 s; all steps 11 s median, slowest 11 s; 3 users");
     expect(t).toContain("400 KB without load, 5 KB during load. The journeys without load downloaded clearly more");
+    expect(t).not.toContain("very slow");
+    const slow = data(many(5, 1500), many(3, 400), { first_visits: [visit(20000), visit(32000, { user: 2 })], baseline: { machine: M(20), web_vitals: {}, first_visits: [visit(25000, { at_most: true })] } });
+    expect(firstVisitTexts(slow).filter((x) => x.includes("very slow"))).toEqual(["First visit was very slow: at most 25 s until the start page was ready (user 1, before the journeys without load).", "First visit was very slow: 32 s until the start page was ready (user 2, before the load started)."]);
+    expect(slow.verdict_proposal).toEqual(plain.verdict_proposal);
+    expect(customerStatement(slow)).toBe(customerStatement(plain));
     const sizes = (base: number, load: number) => firstVisitTexts(data(many(5, 1500).map((o) => ({ ...o, downloaded_kb: load })), many(3, 400).map((o) => ({ ...o, downloaded_kb: base })), { first_visits: [visit(9)] })).join(" ");
     expect(sizes(5, 400)).toContain("during load downloaded clearly more");
     for (const [x, y] of [[5, 90], [90, 5], [900, 1000]]) expect(sizes(x, y)).not.toContain("clearly more");

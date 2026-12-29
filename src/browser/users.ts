@@ -85,7 +85,7 @@ export const visitText = (v: Omit<FirstVisit, "user">): string =>
 export const sizeText = (kb: number): string => (kb >= 1000 ? `${(kb / 1024).toFixed(1)} MB` : `${kb} KB`);
 
 /** Longest time for one first visit. When the first visits are not over in time, the browser users are ended: no download may run into the load. */
-export const VISIT_MAX_S = 120;
+export const VISIT_MAX_S = 160;
 
 /** The user's k6 settings must not reach this process: they could point it to a running Chrome or write raw metrics. */
 export function browserEnv(from: NodeJS.ProcessEnv, profileDir: string): NodeJS.ProcessEnv {

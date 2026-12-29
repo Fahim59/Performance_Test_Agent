@@ -89,6 +89,8 @@ export function visitorText(d: ReportData): string {
     : "The step times are for first-time visitors: every browser journey started with an empty cache.";
 }
 
+/** A first page over this gets a note of its own: the limit a measured page usually has. */
+const SLOW_VISIT_MS = 20000;
 /** The first visits, apart from every step time. They are read by nothing but the report. */
 export function firstVisitTexts(d: ReportData): string[] {
   const b = d.browser_users;
@@ -101,10 +103,13 @@ export function firstVisitTexts(d: ReportData): string[] {
     return `${when}: ${time}${good.length < list.length ? ` (${list.length - good.length} did not work: ${list.find((v) => v.error)!.error})` : ""}`;
   };
   const rows = [one(b.baseline?.first_visits, "before the journeys without load"), one(b.first_visits, "before the load started")].filter(Boolean);
+  const slow = [[b.baseline?.first_visits, "before the journeys without load"] as const, [b.first_visits, "before the load started"] as const].flatMap(([list, when]) =>
+    (list ?? []).filter((v) => !v.error && (v.ms ?? 0) > SLOW_VISIT_MS).map((v) => `First visit was very slow: ${v.at_most ? "at most " : ""}${secs(v.ms!)} until the start page was ready (user ${v.user}, ${when}).`));
   const kb = (list: { downloaded_kb?: number }[] | undefined) => (list ?? []).flatMap((o) => o.downloaded_kb ?? []);
   const base = kb(d.baseline?.list), load = kb(d.observations.list);
   const [x, y] = [base, load].map((l) => (l.length ? median(l) : null));
   return [
+    ...slow,
     ...(rows.length ? [`First visit with an empty cache, all steps up to the one that creates data. ${rows.map((r) => `${r[0].toUpperCase()}${r.slice(1)}`).join(". ")}. This is not part of any step time, ratio or the verdict.`] : []),
     ...(x !== null || y !== null ? [`Downloaded in one journey after that (median): ${[x !== null && `${sizeText(x)} without load`, y !== null && `${sizeText(y)} during load`].filter(Boolean).join(", ")}.${uneven(x, y)}`] : []),
   ];

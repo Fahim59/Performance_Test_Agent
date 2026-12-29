@@ -19,14 +19,16 @@ export function isGone(why: string, connected: boolean): boolean;
 export interface Page { goto(url: string, o: object): Promise<unknown>; evaluate(code: string): Promise<unknown>; close(): Promise<unknown>; url(): string }
 export interface Plan { chunks: { name: string; input: Record<string, any> }[][]; steps: { n: number; id: string; kind: string; commits?: boolean; max_wait_ms: number }[] }
 export const PAGE_TEXT_JS: string;
-export function keepEvidence(o: { page: Pick<Page, "evaluate">; hide: Redactor; text: (t: string) => void; picture: () => Promise<unknown>; timers: Timers }): Promise<boolean>;
+export const FILES_JS: string;
+export const FIRST_PAGE_MS: number;
+export function keepEvidence(o: { page: Pick<Page, "evaluate">; opening?: boolean; hide: Redactor; text: (t: string) => void; picture: () => Promise<unknown>; timers: Timers }): Promise<boolean>;
 export function firstVisitPlan(plan: Plan): Plan;
-export function firstVisit(o: { page: Page; plan: Plan; idle: () => Promise<unknown>; shot?: (id: string) => Promise<void> | void; connected: () => boolean; timers: Timers; guardMs?: number }): Promise<{ error: string | null; ms?: number | null; at_most?: boolean; total_ms?: number; kb?: number }>;
+export function firstVisit(o: { page: Page; plan: Plan; idle: () => Promise<unknown>; shot?: (id: string, opening?: boolean) => Promise<void> | void; connected: () => boolean; timers: Timers; guardMs?: number }): Promise<{ error: string | null; ms?: number | null; at_most?: boolean; total_ms?: number; kb?: number }>;
 export function runJourney(o: {
   page: Page;
   plan: Plan;
   say: (out: string) => void;
-  shot: (id: string) => Promise<void> | void;
+  shot: (id: string, opening?: boolean) => Promise<void> | void;
   connected: () => boolean;
   timers: Timers;
   guardMs?: number;

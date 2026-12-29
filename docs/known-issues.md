@@ -28,6 +28,10 @@ Small problems that are known and not fixed. As far as we know, none of them giv
 - The first visit stops before the first step marked `commits: true`. What only that step or a later page downloads is still new in each user's
   first journey: every baseline journey, but only some during load. The report gives the size on both sides and warns when it differs
   clearly. Without a marked step only the start page is opened, because nobody knows which step creates data. Low.
+- The first page of a first visit may take 60 s, whatever the step says; measured journeys keep the limit of the step. A first page over 20 s
+  gets a note in the report.
+- The list of files still loading (page text of a failure) names scripts, stylesheets and pictures of the page. A call that a script has
+  open, and a file that another file asks for, is not in it. Low.
 - The first visits call third-party services too, as far as their steps do. Low.
 - The downloaded size counts only hosts that tell the page about it: the site itself always does, an API or a map on another host often does not. Low.
 - Cookies, localStorage, sessionStorage and IndexedDB are removed between the journeys of a user. Not removed: service workers and their
