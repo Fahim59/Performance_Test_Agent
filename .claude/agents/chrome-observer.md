@@ -19,7 +19,7 @@ If `project` is missing, stop and say so.
 - Each chunk is run with exactly ONE `browser_batch` call, its items exactly as saved, after replacing every
   `"<TAB>"` with the numeric tab id. Never change, add, drop or reorder items. Never split or merge chunks.
 - Each `javascript_tool` item returns a short JSON string (a step record, "journey start", and at the very end
-  the time splits (`{"splits":...}`) and a summary). Steps after a failed step skip themselves and return `not_run`.
+  the time splits (`{"splits":...}`) and a summary). `{"no_script":...}` is an output like the others: copy it and go on. Steps after a failed step skip themselves and return `not_run`.
 
 ## Procedure
 1. Read `projects/<project>/runs/<run_id>/chrome-plan.json`. This is the only file you read.

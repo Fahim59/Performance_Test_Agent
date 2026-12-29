@@ -57,9 +57,11 @@ export function assembleObservation(raw: RawObservation, plan: Pick<ChromePlan, 
   if (Array.isArray(raw.steps) && !raw.outputs) return raw as unknown as AssembledObservation;
   const byId = new Map<string, any>();
   const splits = new Map<string, object>();
+  let noScript: string | undefined;
   for (const out of raw.outputs ?? []) {
     const v = parse(out);
     if (!v || typeof v !== "object") continue;
+    if (typeof v.no_script === "string") noScript ??= v.no_script;
     for (const [id, s] of parseSplits(v)) splits.set(id, s);
     // step records; a recovery `collect` call returns { records: [...] }
     for (const r of Array.isArray(v.records) ? v.records : [v]) if (r && typeof r.id === "string" && typeof r.result === "string") byId.set(r.id, r);
@@ -72,7 +74,11 @@ export function assembleObservation(raw: RawObservation, plan: Pick<ChromePlan, 
   const ran = steps.filter((s) => s.result !== "not_run" && typeof s.started_at_ms === "number");
   const bad = steps.find((s) => s.result !== "ok");
   const last = steps[steps.length - 1];
-  const toolingError = raw.error ? String(raw.error) : null;
+  const toolingError = raw.error
+    ? String(raw.error)
+    : noScript
+      ? `tooling: the test script was no longer in the page at step ${noScript}, so this step and the ones after it did not run. The page was probably loaded again; if a step before it opens a new page, mark that step navigates: true`
+      : null;
   const dry = plan?.mode === "dry-run";
   return {
     obs_id: raw.obs_id,

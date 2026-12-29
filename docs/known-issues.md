@@ -12,6 +12,9 @@ Small problems that are known and not fixed. As far as we know, none of them giv
 
 ## Limits of the browser times
 
+- One browser call may last about 2 minutes. If the 12 to 14 steps of one call together take longer than that, for example
+  on a very slow page where every step still ends within its own limit, the browser tool breaks the call off. The result is
+  then INCONCLUSIVE (a tool error), not FAIL. Unlikely: these steps normally take a few seconds together.
 - On a very heavy page (one look at the page text costs more than about 10 ms), step times can become ranges. A range gets
   no ratio and is never called a slowdown.
 - The last step ends when the final result is visible. If that step is marked `setup`, its time, like that of every setup

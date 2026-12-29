@@ -4,16 +4,16 @@ import type { Environment } from "../schema/environment.js";
  * Splits the time of each Chrome step into app API, third-party calls, and the rest ("browser and other").
  *
  * The page's Resource Timing entries give the finished fetch/XHR calls, but never a call that is still running. So
- * `installJs` also notes the start and end of every call, without touching the call itself. The end is needed too:
+ * `splitJs` also notes the start and end of every call, without touching the call itself. The end is needed too:
  * Chrome does not list a finished fetch whose body the app never read. The splits are computed once, at
- * the end of the journey (`splitsJs`): by then a call that outlived its step has normally finished, and its part
+ * the end of the journey (`splits`): by then a call that outlived its step has normally finished, and its part
  * inside the step can be counted.
  */
 
 /** sessionStorage key: calls of documents the journey has already left (a navigation clears Resource Timing). */
 export const CALLS_KEY = "perf_calls";
 /** Steps per output item, so an item stays below the browser tool's cut of about 1000 characters. */
-const STEPS_PER_ITEM = 5;
+export const STEPS_PER_ITEM = 5;
 const MAX_ITEM_CHARS = 950;
 /** How long the end of the journey waits for calls that are still running. */
 const LATE_CALL_WAIT_MS = 5000;
@@ -26,9 +26,18 @@ export function appHosts(env: Pick<Environment, "base_url" | "variables">): stri
   return [...new Set(hosts)];
 }
 
-/** Run once per document, as early as possible. Defines globalThis.__perfSplit. */
-export function installJs(hosts: string[]): string {
-  return `(() => { const G = globalThis, P = performance; if (G.__perfSplit) return;
+/**
+ * The part of the shared page script (page.ts) that notes the calls. Defines `total` and `splits`.
+ *
+ * splits(ids) returns {"splits":[[id, app_api_ms, third_party_ms, other_ms, app calls, third-party calls, then for the
+ * call that ran longest inside the step: path, whole ms, is app, method, ms inside the step, carried over; then the
+ * number of calls carried over], ...]}, or [id, reason] when the split is unknown.
+ * Carried over: the call had already started before the step.
+ * The three times never overlap and add up to the step's duration: time with an app call running is app API, also
+ * when a third-party call runs at the same moment; third party is the time when only third-party calls ran.
+ */
+export function splitJs(hosts: string[], obsKey: string): string {
+  return `const P = performance;
 const HOSTS = ${JSON.stringify(hosts)}, notes = [], lost = [];
 const clean = (u) => { try { const x = new URL(u && u.url || u, location.href); x.hash = ''; return /^http/.test(x.protocol) ? x.href : null; } catch (e) { return null; } };
 const note = (u, m) => { const n = { url: clean(u), m: String(m || 'GET').toUpperCase().slice(0, 10), s: P.now() }; if (n.url) notes.push(n); return n; };
@@ -61,28 +70,15 @@ const stored = () => JSON.parse(sessionStorage.getItem('${CALLS_KEY}') || '{"cal
 const total = () => { const a = stored(), b = read(); return { calls: [...a.calls, ...b.calls], pending: [...a.pending, ...b.pending], lost: [...a.lost, ...b.lost] }; };
 G.addEventListener && G.addEventListener('pagehide', () => { try { const t = total(), now = Date.now(); const end = (x) => x.map(([s, e]) => [s, e === null ? now : e]);
   sessionStorage.setItem('${CALLS_KEY}', JSON.stringify({ calls: t.calls, pending: end(t.pending), lost: end(t.lost) })); } catch (e) {} });
-G.__perfSplit = { total }; })();`;
-}
-
-/**
- * One item per STEPS_PER_ITEM steps. Each returns {"splits":[[id, app_api_ms, third_party_ms, other_ms, app calls,
- * third-party calls, then for the call that ran longest inside the step: path, whole ms, is app, method, ms inside the
- * step, carried over; then the number of calls carried over], ...]}, or [id, reason] when the split is unknown.
- * Carried over: the call had already started before the step.
- * The three times never overlap and add up to the step's duration: time with an app call running is app API, also
- * when a third-party call runs at the same moment; third party is the time when only third-party calls ran.
- */
-export function splitsJs(ids: string[], obsKey: string): string[] {
-  const groups: string[][] = [];
-  for (let i = 0; i < ids.length; i += STEPS_PER_ITEM) groups.push(ids.slice(i, i + STEPS_PER_ITEM));
-  return groups.map(
-    (g) => `await (async () => { const D = globalThis.__perfSplit; if (!D) return JSON.stringify({ splits: [] });
-const recs = JSON.parse(sessionStorage.getItem(${JSON.stringify(obsKey)}) || '[]').filter((r) => ${JSON.stringify(g)}.includes(r.id) && r.result !== 'not_run');
+// One wait for the whole journey.
+let until;
+const splits = async (ids) => {
+const recs = JSON.parse(sessionStorage.getItem(${JSON.stringify(obsKey)}) || '[]').filter((r) => ids.includes(r.id) && r.result !== 'not_run');
 // The two clocks round differently by up to 1 ms: a call that starts right after a step must not count as inside it.
 const hits = (r) => ([s, e]) => s < r.ended_at_ms - 2 && (e === null || e > r.started_at_ms);
-D.until ??= Date.now() + ${LATE_CALL_WAIT_MS}; // one wait for the whole journey
-while (Date.now() < D.until && D.total().pending.some((p) => p[1] === null && recs.some((r) => hits(r)(p)))) await new Promise((r) => setTimeout(r, 100));
-const t = D.total();
+until ??= Date.now() + ${LATE_CALL_WAIT_MS};
+while (Date.now() < until && total().pending.some((p) => p[1] === null && recs.some((r) => hits(r)(p)))) await new Promise((r) => setTimeout(r, 100));
+const t = total();
 const union = (cs, r) => { let ms = 0, to = r.started_at_ms; for (const [s, e] of [...cs].sort((a, b) => a[0] - b[0])) { const a = Math.max(s, to), b = Math.min(e, r.ended_at_ms); if (b > a) { ms += b - a; to = b; } } return ms; };
 const splits = recs.map((r) => {
   if (r.duration_ms === null) return [r.id, 'range'];
@@ -97,8 +93,7 @@ const splits = recs.map((r) => {
   return [...x, m[3], m[1] - m[0], m[2], m[4], inside(m), carried(m), cs.filter(carried).length]; });
 let out = JSON.stringify({ splits });
 for (const s of splits) if (out.length > ${MAX_ITEM_CHARS} && s[6]) { s[6] = ''; out = JSON.stringify({ splits }); }
-return out; })()`,
-  );
+return out; };`;
 }
 
 export interface StepSplit {
@@ -127,7 +122,7 @@ const UNKNOWN: Record<string, string> = {
   range: "the step's end is only known as a range",
 };
 
-/** Reads one output of splitsJs; anything else gives no entries. */
+/** Reads one output of splits(); anything else gives no entries. */
 export function parseSplits(v: any): [string, StepSplit][] {
   if (!Array.isArray(v?.splits)) return [];
   return v.splits.flatMap((s: any): [string, StepSplit][] => {

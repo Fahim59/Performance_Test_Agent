@@ -7,6 +7,9 @@ import type { Profile } from "./schema/profile.js";
  */
 export type Unit = "journeys_per_minute" | "users";
 
+/** k6's JSON output flushes about once per second; wait this long before judging a time window. */
+export const LAG_S = 3;
+
 /**
  * A stage, same semantics as k6 ramping executors: go linearly from the previous target to
  * `target` over `duration` seconds. Target is in the timeline's unit.

@@ -4,14 +4,12 @@ import { toK6Options, mixedScript } from "../mapping/k6.js";
 import { profileName, observedJourney, journeysOf } from "../schema/profile.js";
 import { startK6, stopK6, freePort, type LogEvent } from "./k6.js";
 import { Stats, type Point, type PhaseStats } from "./stats.js";
-import { phaseAt, phasesRun } from "../phases.js";
+import { LAG_S, phaseAt, phasesRun } from "../phases.js";
 import { paths, ensureDir, writeJson, appendJsonl, readJson, sha256File } from "../util/paths.js";
 import { formatDuration } from "../util/duration.js";
 import { writeChromePlan } from "../chrome/write.js";
 
 const KEEP = new Set(["journey_started", "dropped_iterations", "http_req_duration", "business_success", "http_req_failed", "vus"]);
-/** k6's JSON output flushes about once per second; wait this long before judging a time window. */
-const LAG_S = 3;
 
 /** Incrementally read new complete lines from a growing file. */
 export class Tail {

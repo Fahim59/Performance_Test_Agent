@@ -32,13 +32,19 @@ So the report can say how much slower each step was during load. It never change
 2. Spawn the `chrome-observer` agent with the prompt values it prints (`run_id=<id>-baseline obs_id=baseline-1
    phase=baseline journeys=<n> mode=baseline`) and wait until it has finished. k6 must not run yet.
    Tell the human at once: "Click Claude's new tab once, then leave Chrome alone until I say it is done."
-3. `npm run -s perf -- baseline-check <id> --project <project>`
+3. `npm run -s perf -- baseline-check <id> projects/<project>/profiles/<j>/<type>.yaml --project <project>`
    - `BASELINE COMPLETE`: tell the human in one line and go to step 3 (Execution).
    - `BASELINE FAILED`: show the failing step and its error, then ask with AskUserQuestion. Never repeat it and never start
      load by yourself. Options: "Cancel the test", "Start load without a baseline" (add `--without-baseline` to the `run`
      command; the report then says there is no comparison, or shows only the steps that worked), "Try again from the precheck"
      (a new precheck with a new run id, then a new baseline: both create real records again).
-`--without-baseline` is only for a human's explicit yes in this conversation. An earlier yes for another run does not count.
+   - `CHROME DOES NOT FIT`: the journey would end less than 30s before the observed phase does, or after it. Show the line
+     (it says how long the phase needs to be) and ask with AskUserQuestion. Never change the profile yourself. Options:
+     "Cancel the test", "I will make the phase longer" (then start again from the precheck: it creates real records again),
+     "Start anyway" (add `--chrome-may-not-fit` to the `run` command).
+Without a baseline (it is off, or the human said yes to going without), `run` makes the same check from an estimate and stops
+with the same kind of message: ask in the same way.
+`--without-baseline` and `--chrome-may-not-fit` are only for a human's explicit yes in this conversation. An earlier yes for another run does not count.
 
 ## 3. Execution
 1. Start the runner in the background (Bash, `run_in_background: true`):

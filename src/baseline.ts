@@ -4,6 +4,7 @@ import { observedJourney, type Profile } from "./schema/profile.js";
 import { precheckInputs, staleInputs } from "./precheck.js";
 import { writeChromePlan } from "./chrome/write.js";
 import type { ChromePlan } from "./chrome/plan.js";
+import { fitProblems, type ChromeTime } from "./chrome/fit.js";
 import { readObservations, type AssembledObservation } from "./chrome/observation.js";
 import { paths, readJson, writeJson, sha256File } from "./util/paths.js";
 
@@ -91,12 +92,30 @@ export function readBaseline(runId: string): Baseline {
   return { meta, list, invalid: null, incomplete };
 }
 
+/** How long the Chrome journeys of a complete baseline really took. The slowest one counts. */
+export function baselineTime({ meta, list, invalid, incomplete }: Baseline): ChromeTime | undefined {
+  const times = list.map((o) => ({ from: o.started_at_ms!, to: o.ended_at_ms! })).sort((a, b) => a.from - b.from);
+  if (!meta || invalid || incomplete || times.some((t) => !t.from || !t.to)) return undefined;
+  // The first journey starts after the plan was written, each later one after the one before it.
+  const setups = times.map((t, i) => t.from - (i ? times[i - 1].to : Date.parse(meta.prepared_at)));
+  return { setup_s: Math.max(0, ...setups) / 1000, journey_s: Math.max(...times.map((t) => t.to - t.from)) / 1000, source: "baseline" };
+}
+
+/** Why the Chrome journey would not end in time during load, or null. */
+export function doesNotFit(b: Bundle, runId: string): string | null {
+  const t = (baselineJourneys(b.profile) ? baselineTime(readBaseline(runId)) : undefined) ?? b.chromeTime;
+  const problems = t ? fitProblems(b, t) : [];
+  return problems.length ? problems.join("; ") : null;
+}
+
 /** Why `run` may not start, or null. */
-export function runBlocked(b: Bundle, profileFile: string, runId: string, withoutBaseline: boolean): string | null {
+export function runBlocked(b: Bundle, profileFile: string, runId: string, withoutBaseline: boolean, mayNotFit = false): string | null {
   const problem = precheckProblem(b, profileFile, runId);
   if (problem) return problem;
-  if (!baselineJourneys(b.profile) || withoutBaseline) return null;
-  const { invalid, incomplete } = readBaseline(runId);
-  if (!invalid && !incomplete) return null;
+  const { invalid, incomplete } = baselineJourneys(b.profile) && !withoutBaseline ? readBaseline(runId) : { invalid: null, incomplete: null };
+  if (!invalid && !incomplete) {
+    const late = mayNotFit ? null : doesNotFit(b, runId);
+    return late && `the Chrome journey does not fit into this test: ${late}. Show this to the human and ask. Only if the human says yes, start with --chrome-may-not-fit`;
+  }
   return `run ${runId} has no usable baseline: ${invalid ?? incomplete}. Take one with "baseline", or, only if the human says yes, start with --without-baseline`;
 }

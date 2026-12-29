@@ -37,7 +37,8 @@ request/response shapes.
   - One step per user action, `action` navigate|click|type|none; `expect_text` or `expect_selector` that is
     true ONLY after the action worked (not an element that is always on the page).
   - Mark the step that creates or changes data (Save/Submit/Pay) `commits: true`.
-  - `navigates: true` only when a click loads a new document. Single-page-app route changes: leave it false.
+  - `navigates: true` when a click loads a new document, and only then. Single-page-app route changes: leave it false.
+    `tooling: the test script was no longer in the page` in a dry run means such a step is not marked.
   - `with_previous: true` on every step that needs what the step before it left open (an option in a dropdown, a day
     or the next-month arrow in a calendar, a choice in a dialog). Without it a pause between two browser calls can
     close it, and the journey fails although the app is fine.

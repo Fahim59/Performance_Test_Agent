@@ -30,7 +30,7 @@ real user; a TypeScript runner (`npm run -s perf -- <command>`) owns all YAML va
   Only exception: `/recommendation` writes proposals to `recommendations/`, never to `profiles/`.
 - No self-fix or auto-retry during a test run. A failed step ends that observation as `incomplete` with
   evidence. A failed k6 run is reported, not restarted. Reruns are a human decision.
-- Never pass `--without-baseline` to `run` unless the human said yes to it for this run. A failed baseline is shown to the
+- Never pass `--without-baseline` or `--chrome-may-not-fit` to `run` unless the human said yes to it for this run. A failed baseline is shown to the
   human, never repeated on your own.
 - Do not start k6 or open Chrome when `precheck` fails. Do not open Chrome when the event stream says
   `OBSERVATION_SKIPPED` (target load not reached).

@@ -14,10 +14,10 @@ import { toK6Options, vuSizing, mixedScript } from "../src/mapping/k6.js";
 import { buildTimeline, expectedJourneys, resolveObservePhases, phaseAt, phasesRun, defaultObservePhases } from "../src/phases.js";
 import { parseDuration } from "../src/util/duration.js";
 import { Stats } from "../src/run/stats.js";
-import { baselineJourneys, notARun, prepareBaseline, runBlocked } from "../src/baseline.js";
+import { baselineJourneys, baselineTime, notARun, prepareBaseline, readBaseline, runBlocked } from "../src/baseline.js";
 import { baselineCells, baselineGroups, baselineNotes, notableRows } from "../src/report/baseline.js";
 import { writeChromePlan } from "../src/chrome/write.js";
-import { summarize, proposeVerdict, TOOLING, finalVerdict, type ReportData } from "../src/report/summarize.js";
+import { summarize, proposeVerdict, TOOLING, finalVerdict, stuckAt, type ReportData } from "../src/report/summarize.js";
 import { compareRuns } from "../src/report/compare.js";
 import { loadReached, summarizeObservation } from "../src/run/runner.js";
 import { silenceMs, statusLine } from "../src/run/watch.js";
@@ -27,7 +27,9 @@ import { renderTechnicalHtml } from "../src/report/technical.js";
 import { observationSentence, renderMarkdown } from "../src/report/render.js";
 import { parseLogLine, stopK6, freePort } from "../src/run/k6.js";
 import { buildChromePlan } from "../src/chrome/plan.js";
-import { appHosts, installJs } from "../src/chrome/split.js";
+import { appHosts } from "../src/chrome/split.js";
+import { PAGE_PROPERTY, installJs } from "../src/chrome/page.js";
+import { estimateChromeTime, fitProblems } from "../src/chrome/fit.js";
 import { boundRanges, measuredTime, stepRange, stepTime } from "../src/chrome/duration.js";
 import { lintChromeSteps, lintK6Script, lintK6Warnings, loadBundle, type Bundle } from "../src/validate.js";
 import { assembleObservation, keepScreenshot } from "../src/chrome/observation.js";
@@ -517,6 +519,7 @@ function fakePage(els: Record<string, FakeEl>, bodyText: () => string) {
     querySelector: (sel: string) => all().find((e) => e.sel === sel) ?? null,
     querySelectorAll: (sel: string) => (sel === "body *" ? all() : all().filter((e) => sel.split(",").map((x) => x.trim()).includes(e.sel) || e.sel.startsWith(sel + "#"))),
   };
+  delete g[PAGE_PROPERTY]; // a new page
   g.requestAnimationFrame = (f: () => void) => setTimeout(f, 5);
   g.MutationObserver = class { constructor(public cb: () => void) {} observe() { g.__changed = this.cb; } disconnect() { g.__changed = undefined; } };
   return store;
@@ -544,7 +547,7 @@ describe("chrome plan", () => {
     const plan = buildChromePlan(cs, "https://x.test/", 30, 50, { dataRow: { phone: "555-0101" }, runId: "run-1" });
     const text = JSON.stringify(plan.chunks);
     expect(text).toContain("555-0101");
-    expect(text).toContain('\\"PERF run-1 \\" + (sessionStorage.getItem(\\"perf_uid\\")');
+    expect(text).toContain('type:[\\"#n\\",\\"PERF run-1 {{uid}}\\"]');
     expect(text).not.toMatch(/\{\{\s*(run_id|data\.phone|base_url)\s*\}\}/);
     expect(() => buildChromePlan(cs, "https://x.test", 30, 50, { runId: "r" })).toThrow(/unresolved placeholder \{\{data\.phone\}\}.*test_data\.file/);
     const bad = base([typeName]);
@@ -555,10 +558,10 @@ describe("chrome plan", () => {
   it("runs a journey in few batch calls: open start URL + reset first, collect last", () => {
     const steps = Array.from({ length: 20 }, (_, i) => ({ id: `s${i}`, kind: "measured", do: `s${i}`, action: "none", expect_text: "x" }));
     const plan = buildChromePlan(base(steps), "https://x.test", 30, 50, { runId: "r" });
-    expect(plan.chunks).toHaveLength(3);
+    expect(plan.chunks).toHaveLength(2);
     expect(plan.chunks[0].slice(0, 3).map((b) => b.name)).toEqual(["navigate", "computer", "javascript_tool"]);
     expect(plan.chunks[0][0].input.url).toBe("https://x.test/create");
-    expect(String(plan.chunks[2].at(-1)!.input.text)).toContain("summary: true");
+    expect(String(plan.chunks[1].at(-1)!.input.text)).toContain("summary: true");
     expect(plan.chunks.flat().filter((b) => b.name === "javascript_tool")).toHaveLength(1 + 20 + 4 + 1); // begin, steps, time splits (5 steps each), summary
     expect(plan.steps.map((s) => s.n)).toEqual(steps.map((_, i) => i + 1));
   });
@@ -566,14 +569,14 @@ describe("chrome plan", () => {
   it("no browser call ends between a step and one that needs what it left open", () => {
     const callsOf = (n: number, joined: number[], start = "{{base_url}}/create") => {
       const cs = base(Array.from({ length: n }, (_, i) => ({ id: `s${i}`, kind: "measured", do: "x", ...(i === 0 && start !== "{{base_url}}/create" ? { action: "navigate", url: start } : { action: "none" }), expect_text: "x", ...(joined.includes(i) ? { with_previous: true } : {}) })));
-      return buildChromePlan(cs, "https://x.test", 30, 50, { runId: "r" }).chunks.map((c) => c.flatMap((b) => String(b.input.text ?? "").match(/const meta = \{"n":(\d+)/)?.[1] ?? []).map((x) => Number(x) - 1));
+      return buildChromePlan(cs, "https://x.test", 30, 50, { runId: "r" }).chunks.map((c) => c.flatMap((b) => String(b.input.text ?? "").match(/\.step\(\{n:(\d+)/)?.[1] ?? []).map((x) => Number(x) - 1));
     };
     const sizes = (c: number[][]) => c.map((x) => x.length);
-    expect(sizes(callsOf(24, []))).toEqual([8, 8, 8]);
-    expect(sizes(callsOf(24, [8, 10, 12, 14, 15, 17]))).toEqual([9, 9, 6]); // finish what is open: still three calls
-    expect(sizes(callsOf(24, [6, 7, 8, 9, 10, 11]))).toEqual([5, 8, 8, 3]); // too long to finish: the group starts the next call
-    expect(sizes(callsOf(14, Array.from({ length: 13 }, (_, i) => i + 1)))).toEqual([14]); // all belong together
-    for (const joined of [[8], [7, 8, 9], [16, 17], [8, 9, 10, 11, 16]]) {
+    expect(sizes(callsOf(24, []))).toEqual([12, 12]);
+    expect(sizes(callsOf(24, [8, 10, 12, 14, 15, 17]))).toEqual([13, 11]); // finish what is open: still two calls
+    expect(sizes(callsOf(24, [10, 11, 12, 13, 14, 15]))).toEqual([9, 12, 3]); // too long to finish: the group starts the next call
+    expect(sizes(callsOf(16, Array.from({ length: 15 }, (_, i) => i + 1)))).toEqual([16]); // all belong together
+    for (const joined of [[12], [11, 12, 13], [12, 13, 14, 23], [10, 11, 12, 13, 14, 22]]) {
       const c = callsOf(24, joined);
       expect(c.flat()).toEqual(Array.from({ length: 24 }, (_, i) => i)); // every step once, in order
       for (const first of c.map((x) => x[0])) expect(joined).not.toContain(first);
@@ -700,12 +703,101 @@ describe("chrome plan", () => {
   });
 });
 
+describe("shared page script", () => {
+  const g = globalThis as any;
+  const steps = (...list: Record<string, unknown>[]) => ChromeSteps.parse({ journey: "demo", start_url: "{{base_url}}/create", stop_rule: "stop", success: { text: "Done" }, steps: list.map((s, i) => ({ id: `s${i + 1}`, kind: "measured", do: "x", action: "none", expect_text: "Done", max_wait: "1s", ...s })) });
+  const texts = (p: ReturnType<typeof buildChromePlan>) => p.chunks.flat().filter((i) => i.name === "javascript_tool").map((i) => String(i.input.text));
+  const isInstall = (t: string) => t.includes("Object.defineProperty(G,");
+  const exec = (t: string) => new Function(`return (async () => ${t})()`)();
+
+  it("adds one non-enumerable property to the page and nothing else, also when it runs twice", () => {
+    const oldFetch = g.fetch;
+    fakePage({}, () => "");
+    const before = Object.getOwnPropertyNames(g).sort();
+    try {
+      new Function(installJs(["x.test"]))();
+      const script = g[PAGE_PROPERTY], wrapped = g.fetch;
+      expect(Object.getOwnPropertyNames(g).filter((k) => !before.includes(k))).toEqual([PAGE_PROPERTY]);
+      expect(Object.keys(g)).not.toContain(PAGE_PROPERTY);
+      new Function(installJs(["x.test"]))();
+      expect(g[PAGE_PROPERTY]).toBe(script);
+      expect(g.fetch).toBe(wrapped); // the calls are not noted twice
+    } finally { g.fetch = oldFetch; delete g[PAGE_PROPERTY]; }
+  });
+  it("is sent once, and again only for a step that opens a new document; every other step is one short line", () => {
+    const plan = buildChromePlan(steps({ action: "navigate", url: "{{base_url}}/create" }, { action: "click", selector: "#a" }, { action: "click", text: "Go", navigates: true }, { action: "type", selector: "#n", value: "{{uid}}" }, { action: "navigate", url: "{{base_url}}/list" }), "https://x.test", 30, 50, { runId: "r" });
+    const t = texts(plan);
+    expect(t.map(isInstall)).toEqual([true, false, false, false, true, false, true, false, false]); // start, s1, s2, click of s3, s3, s4, s5, splits, summary
+    for (const line of t.filter((x) => !isInstall(x)).slice(0, -1)) expect(line.length).toBeLessThan(400);
+    expect(JSON.stringify(plan.chunks)).not.toContain("// ");
+  });
+  it("missing when a step runs: a tool error that names the step, no app failure and no pass", async () => {
+    let clicked = false;
+    fakePage({ "#a": { text: "a", onClick: () => { clicked = true; } } }, () => "Done");
+    for (const mode of ["observe", "dry-run"] as const) {
+      clicked = false;
+      const plan = buildChromePlan(steps({}, { action: "click", selector: "#a" }, {}), "https://x.test", 1, 50, { mode });
+      const outputs: string[] = [];
+      for (const t of texts(plan)) { if (t.includes('id:"s2"')) delete g[PAGE_PROPERTY]; outputs.push(String(await exec(t))); }
+      const o = assembleObservation({ obs_id: "t", outputs }, plan);
+      expect(clicked).toBe(false);
+      expect(o).toMatchObject({ status: "incomplete", success_condition_met: false });
+      expect(o.error).toMatch(/^tooling: the test script was no longer in the page at step s2,.*navigates: true/);
+      expect(o.steps.map((s) => s.result)).toEqual(["ok", "not_run", "not_run"]);
+      expect(stuckAt(o as any)).toBeUndefined();
+    }
+  });
+  it("missing once: a later page load that brings the script back does not go on with the journey", async () => {
+    fakePage({}, () => "Done");
+    const plan = buildChromePlan(steps({}, {}, { action: "navigate", url: "{{base_url}}/list" }), "https://x.test", 1, 50);
+    const outputs: string[] = [];
+    for (const t of texts(plan)) { if (t.includes('id:"s2"')) delete g[PAGE_PROPERTY]; outputs.push(String(await exec(t))); }
+    expect(assembleObservation({ obs_id: "t", outputs }, plan).steps.map((s) => s.result)).toEqual(["ok", "not_run", "not_run"]);
+  });
+  it("a step that failed before the script was lost is still the app's failure", async () => {
+    fakePage({}, () => "Form");
+    const plan = buildChromePlan(steps({ max_wait: "100ms" }, {}), "https://x.test", 1, 50);
+    const outputs: string[] = [];
+    for (const t of texts(plan)) { if (t.includes('id:"s2"')) delete g[PAGE_PROPERTY]; outputs.push(String(await exec(t))); }
+    expect(stuckAt(assembleObservation({ obs_id: "t", outputs }, plan) as any)).toMatchObject({ id: "s1", result: "timeout" });
+  });
+});
+
+describe("does the Chrome journey fit into its phase", () => {
+  const load = (hold: string, more = "") => { const y = parse(tpl("load").replace(/duration: .*/, `duration: ${hold}`).replace("journeys_per_phase: 1", `journeys_per_phase: 1${more}`)); const timeline = buildTimeline(y); return { profile: y, timeline, observePhases: ["steady"] }; };
+  const time = (journey_s: number) => ({ setup_s: 60, journey_s, source: "baseline" as const });
+  it("must end 30 s before the phase does, and says how long the phase needs to be", () => {
+    const b = load("5m"), settle = b.profile.browser_observation.settle; // go-ahead after settle + 3 s
+    expect(fitProblems(b, time(300 - 30 - settle - 3 - 60))).toEqual([]);
+    const [p] = fitProblems(b, time(300 - 30 - settle - 3 - 60 + 1));
+    expect(p).toMatch(/^phase "steady" lasts 5m, but its Chrome observation would end about 271s after the phase starts \(measured in the baseline\) and must end at least 30s before/);
+    expect(p).toContain("needs to last at least 5m10s");
+    expect(fitProblems(load("5m10s"), time(300 - 30 - settle - 3 - 60 + 1))).toEqual([]); // the length it names is enough
+  });
+  it("counts every journey of the phase", () => {
+    const b = load("5m");
+    b.profile.browser_observation.journeys_per_phase = 3;
+    expect(fitProblems(b, time(15))).toEqual([]);
+    expect(fitProblems(b, time(20))).toHaveLength(1);
+  });
+  it("the estimate matches real journeys of this tool at most 10% too short, at most 30% too long", () => {
+    // Characters per browser call, steps, then the measured seconds: go-ahead to first step + first step to last.
+    const real: [number[], number, number][] = [[[17170,4102], 21, 84], [[18194,16377,9709], 20, 118], [[18538,16721,17393], 23, 176], [[18460,16721,17393], 23, 147], [[18536,16721,17393], 23, 164], [[18536,16721,17393], 23, 150], [[26445,17059,30874], 24, 228], [[26445,17059,30874], 24, 198], [[18462,16721,17393], 23, 179], [[18462,16721,17393], 23, 156], [[18462,16721,17393], 23, 143], [[18540,16721,17393], 23, 153], [[18540,16721,17393], 23, 167], [[25113,16737,25829], 23, 205], [[26636,17397,27671], 23, 212], [[26449,17059,30874], 24, 192], [[54376,44794,42916], 24, 334]];
+    for (const [calls, steps, seconds] of real) {
+      const e = estimateChromeTime({ steps: Array(steps), chunks: calls.map((n) => [{ name: "x", input: { t: "x".repeat(n - 31) } }]) } as any);
+      const off = (e.setup_s + e.journey_s) / seconds;
+      expect(off).toBeGreaterThan(0.9);
+      expect(off).toBeLessThan(1.3);
+    }
+  });
+});
+
 describe("API and browser time per step", () => {
   const APP = "https://api.test", THIRD = "https://geo.other";
   /** A page whose buttons run `actions`; `call` is a fetch that takes ms (null = never finishes) and is listed like Chrome does. */
   function page(actions: Record<string, (call: (url: string, ms: number | null) => Promise<void>, show: (t: string) => void) => void>, preloaded = 0) {
     const g = globalThis as any;
-    delete g.__perfSplit;
+    delete g[PAGE_PROPERTY];
     let text = "";
     const entries: any[] = Array.from({ length: preloaded }, (_, i) => ({ initiatorType: "img", name: `https://x.test/${i}.png`, startTime: performance.now() - 1, duration: 1 }));
     const real = performance;
@@ -719,7 +811,7 @@ describe("API and browser time per step", () => {
     };
     const call = (url: string, ms: number | null) => (globalThis as any).fetch(url, ms);
     fakePage(Object.fromEntries(Object.entries(actions).map(([k, f]) => [`#${k}`, { text: k, onClick: () => f(call, (t) => (text += t)) }])), () => text);
-    return () => { Object.defineProperty(g, "performance", { value: real, configurable: true, writable: true }); g.fetch = oldFetch; delete g.__perfSplit; };
+    return () => { Object.defineProperty(g, "performance", { value: real, configurable: true, writable: true }); g.fetch = oldFetch; delete g[PAGE_PROPERTY]; };
   }
   const run = async (actions: Parameters<typeof page>[0], preloaded = 0) => {
     const restore = page(actions, preloaded);
@@ -833,7 +925,7 @@ describe("API and browser time per step", () => {
   });
   it("a call that throws at once: the app sees the error, and it is not a call that never finished", () => {
     const g = globalThis as any, oldFetch = g.fetch, oldX = g.XMLHttpRequest, boom = new Error("not opened");
-    delete g.__perfSplit;
+    delete g[PAGE_PROPERTY];
     try {
       g.location = { href: "https://x.test/" };
       g.fetch = () => { throw boom; };
@@ -843,15 +935,15 @@ describe("API and browser time per step", () => {
       x.open("GET", "/a");
       expect(() => x.send()).toThrow(boom);
       expect(() => g.fetch("/b")).toThrow(boom);
-      expect(g.__perfSplit.total().pending).toEqual([]);
-    } finally { g.fetch = oldFetch; g.XMLHttpRequest = oldX; delete g.__perfSplit; }
+      expect(g[PAGE_PROPERTY].calls().pending).toEqual([]);
+    } finally { g.fetch = oldFetch; g.XMLHttpRequest = oldX; delete g[PAGE_PROPERTY]; }
   });
   it("a failed fetch the app ignores still raises unhandledrejection; one it handles does not", async () => {
     const g = globalThis as any, oldFetch = g.fetch, old = process.listeners("unhandledRejection"), seen: [unknown, unknown][] = [];
     process.removeAllListeners("unhandledRejection");
     process.on("unhandledRejection", (reason, p) => void seen.push([reason, p]));
     const boom = new TypeError("Failed to fetch"), answer = { bodyUsed: false };
-    delete g.__perfSplit;
+    delete g[PAGE_PROPERTY];
     try {
       g.location = { href: "https://x.test/" };
       g.fetch = (u: string) => (u.endsWith("ok") ? Promise.resolve(answer) : Promise.reject(boom));
@@ -865,7 +957,7 @@ describe("API and browser time per step", () => {
       process.removeAllListeners("unhandledRejection");
       for (const l of old) process.on("unhandledRejection", l);
       g.fetch = oldFetch;
-      delete g.__perfSplit;
+      delete g[PAGE_PROPERTY];
     }
   });
   it("app hosts are base_url and the URLs in variables", () =>
@@ -1043,13 +1135,13 @@ describe("time of steps that open a page", () => {
   async function open(afterMs: number, nav = { responseStart: 5, domContentLoadedEventEnd: 300, loadEventEnd: 400 }, paint: number[] = [250, 260]) {
     const g = globalThis as any, real = performance, now = Date.now();
     fakePage({}, () => (Date.now() - now >= afterMs ? "Ready" : ""));
-    delete g.__perfSplit;
+    delete g[PAGE_PROPERTY];
     const oldFetch = g.fetch;
     Object.defineProperty(g, "performance", { configurable: true, writable: true, value: { timeOrigin: now - 1000, now: () => Date.now() - now + 1000, getEntriesByType: (t: string) => (t === "navigation" ? [nav] : t === "paint" ? paint.map((startTime) => ({ startTime })) : []) } });
     try {
       const cs = ChromeSteps.parse({ journey: "demo", start_url: "{{base_url}}/create", stop_rule: "stop", success: { text: "Ready" }, steps: [{ id: "open", kind: "measured", do: "o", action: "navigate", url: "{{base_url}}/create", expect_text: "Ready" }] });
       return await runChunks(buildChromePlan(cs, "https://x.test", 5, 50));
-    } finally { Object.defineProperty(g, "performance", { value: real, configurable: true, writable: true }); g.fetch = oldFetch; delete g.__perfSplit; }
+    } finally { Object.defineProperty(g, "performance", { value: real, configurable: true, writable: true }); g.fetch = oldFetch; delete g[PAGE_PROPERTY]; }
   }
   it("result already visible at the first check: a range, no single number and no split", async () => {
     const o = await open(0), s = o.steps[0];
@@ -1696,6 +1788,27 @@ describe("baseline without load", () => {
     expect(s.blocked(true)).toContain("journeys/bl/k6.js");
     expect(setup((y) => y.replace("enabled: true", "enabled: false")).blocked()).toBeNull();
     expect(setup((y) => y.replace("baseline_journeys: 1", "baseline_journeys: 0")).blocked()).toBeNull();
+  });
+  it("run is refused when the baseline shows that Chrome would not end in time; only the flag for it gets past", () => {
+    const s = setup();
+    s.prepare();
+    const start = Date.parse(readJson<any>(paths.runFile(`${s.id}-baseline`, "baseline.json")).prepared_at);
+    observe(`${s.id}-baseline`, "baseline-1", { fill: 10, save: 200 }, start + 70_000);
+    expect(baselineTime(readBaseline(s.id))).toEqual({ setup_s: 70, journey_s: 0.21, source: "baseline" });
+    expect(s.blocked()).toBeNull();
+    observe(`${s.id}-baseline`, "baseline-1", { fill: 200_000, save: 200 }, start + 70_000);
+    expect(s.blocked()).toMatch(/does not fit into this test: phase "steady" lasts 5m.*measured in the baseline.*needs to last at least 5m40s.*ask.*--chrome-may-not-fit/);
+    expect(runBlocked(s.b, s.file, s.id, false, true)).toBeNull();
+    expect(readFileSync(s.file, "utf8")).toContain("duration: 5m"); // the profile is the human's
+  });
+  it("without a baseline the estimate is used, and the flag for the baseline does not skip this check", () => {
+    const short = (more = "") => setup((y) => y.replace("duration: 5m", "duration: 60s").replace("baseline_journeys: 1", `baseline_journeys: ${more || 1}`));
+    expect(short("0").blocked()).toMatch(/does not fit.*estimated from the size of the Chrome plan/);
+    const s = short();
+    expect(s.blocked(true)).toMatch(/does not fit.*--chrome-may-not-fit/);
+    expect(runBlocked(s.b, s.file, s.id, true, true)).toBeNull();
+    expect(runBlocked(s.b, s.file, s.id, false, true)).toContain("no usable baseline"); // one flag, one check
+    expect(s.b.warnings.join("\n")).toContain('Chrome may not fit: phase "steady" lasts 1m');
   });
   it("its folder is not a run; an ordinary run id that ends the same way still is", () => {
     const s = setup();
