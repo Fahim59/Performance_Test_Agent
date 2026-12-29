@@ -1,5 +1,7 @@
 import { BACKGROUND, inBackground, leastMs, mostMs, stepRange, stepTime, timeText } from "../chrome/duration.js";
 import { MIN_SPLIT_MS, hasSplit, human } from "./summary.js";
+import { MIN_BASELINE, MIN_LOAD } from "../browser/pace.js";
+import { busyInBaseline, busyInLoad } from "./browser.js";
 import { SLOWER_MIN_MS, SLOWER_MIN_PERCENT } from "./statement.js";
 import { TOOLING, phasesOf, type Observation, type ObservationStep, type ReportData } from "./summarize.js";
 
@@ -30,6 +32,8 @@ export interface Side {
   parts: Parts | null;
   /** Why ms is null. */
   why?: "range" | "background" | "failed" | "not run";
+  /** Several journeys (k6 browser users) only. */
+  slowest_ms?: number | null;
 }
 
 export interface BaselineRow {
@@ -83,6 +87,29 @@ function side(steps: ObservationStep[], fmt: Fmt): Side {
   return { ms, text: fmt(ms), app, samples: ran.length, parts };
 }
 
+/**
+ * The same for many journeys (k6 browser users): median, slowest and number of journeys. Journeys that did not finish the
+ * step are counted next to it. A range does not make the median a range when it lies on one side of it.
+ */
+export function manySide(steps: ObservationStep[], fmt: Fmt): Side {
+  const ran = steps.filter((s) => s.result !== "not_run" && !(s.result !== "ok" && TOOLING.test(s.error ?? "")));
+  const good = ran.filter((s) => s.result === "ok" && !inBackground(s));
+  const failed = ran.filter((s) => s.result !== "ok").length, hidden = ran.length - good.length - failed;
+  const none = { ms: null, app: "-", samples: good.length, parts: null };
+  if (!ran.length) return { ...none, text: "-", why: "not run" };
+  if (!good.length) return failed ? { ...none, text: `failed (${failed} of ${ran.length})`, why: "failed" } : { ...none, text: BACKGROUND, why: "background" };
+  const low = good.map(leastMs), high = good.map(mostMs);
+  const between = (a: number, b: number) => timeText(a, a === b ? undefined : b === Infinity ? null : b, fmt);
+  const [least, most] = [median(low), median(high)];
+  const more = [failed ? `${failed} more failed` : "", hidden ? `${hidden} more in the background` : ""].filter(Boolean).map((t) => `, ${t}`).join("");
+  const text = `${between(least, most)} (${good.length === 1 ? "single sample" : `slowest ${between(Math.max(...low), Math.max(...high))}, ${good.length} journeys`}${more})`;
+  const slowest_ms = Math.max(...low) === Math.max(...high) ? Math.max(...low) : null;
+  if (least !== most) return { ...none, text, app: "unknown", why: "range", slowest_ms };
+  const mid = middle([...good].sort((a, b) => leastMs(a) - leastMs(b)));
+  const parts = mid.some((s) => stepRange(s) || s.app_api_ms === undefined) ? null : { app: mean(mid.map((s) => s.app_api_ms!)), third: mean(mid.map((s) => s.third_party_ms!)), other: mean(mid.map((s) => s.other_ms!)) };
+  return { ms: least, text, app: !parts ? "unknown" : least < MIN_SPLIT_MS ? "too short" : fmt(parts.app), samples: good.length, parts, slowest_ms };
+}
+
 const duringLoad = (s: ObservationStep) => !!s.start_phase && !!s.end_phase && s.start_phase !== "after_test" && s.end_phase !== "after_test";
 
 /** One group per phase the steps ran in: peak and recovery must not share one median. */
@@ -90,6 +117,9 @@ export function baselineGroups(d: ReportData, fmt: Fmt = (ms) => `${ms} ms`): Ba
   const base = d.baseline?.list ?? [];
   if (!base.length) return [];
   const inLoad = d.observations.list.map((o) => (o.steps ?? []).filter(duringLoad)).filter((s) => s.length);
+  const sideOf = d.browser_users ? manySide : side;
+  // On a machine that was too busy the times show the machine, not the system: nothing is compared.
+  const unreliable = busyInLoad(d) !== null || busyInBaseline(d) !== null;
   const key = (s: ObservationStep) => phasesOf(s).join(" and ");
   const ran = inLoad.flat();
   return [...new Set(ran.map(key))].map((phase, i) => {
@@ -97,9 +127,10 @@ export function baselineGroups(d: ReportData, fmt: Fmt = (ms) => `${ms} ms`): Ba
     // A step that did not run during the load at all is listed once, in the first group.
     const ids = base[0].steps.filter(({ id }) => here.some((s) => s.id === id) || (i === 0 && !ran.some((s) => s.id === id)));
     const rows = ids.map(({ id, kind }): BaselineRow => {
-      const b = side(base.flatMap((o) => o.steps.filter((s) => s.id === id)), fmt);
-      const l = side(here.filter((s) => s.id === id), fmt);
-      const diff = b.ms === null || l.ms === null ? null : l.ms - b.ms;
+      const b = sideOf(base.flatMap((o) => o.steps.filter((s) => s.id === id)), fmt);
+      const l = sideOf(here.filter((s) => s.id === id), fmt);
+      if (unreliable) b.app = l.app = "-";
+      const diff = unreliable || b.ms === null || l.ms === null ? null : l.ms - b.ms;
       return { id, kind, base: b, load: l, diff_ms: diff, ratio: diff !== null && Math.abs(diff) >= MIN_CHANGE_MS && b.ms! > 0 ? Math.round((l.ms! / b.ms!) * 10) / 10 : null };
     });
     return { phase, phases: phasesOf(here[0]), samples: inLoad.filter((s) => s.some((x) => key(x) === phase)).length, rows };
@@ -136,6 +167,10 @@ export function baselineNotes(d: ReportData): string[] {
     // Journeys can end a step in another phase, so the rows of one table need not have the same number of samples.
     const n = g.rows.map((r) => r.load.samples).filter((x) => x > 0), [least, most] = [Math.min(...n), Math.max(...n)];
     out.push(`During load (${g.phase}): ${least === most ? samples(most) : `${least} to ${most} journeys per step${most > 1 ? ", median where there is more than one" : ""}`}.`);
+  }
+  if (d.browser_users) {
+    for (const why of [busyInLoad(d), busyInBaseline(d)]) if (why) out.push(`${why[0].toUpperCase()}${why.slice(1)}. So there is no difference, no ratio and no cause.`);
+    out.push(`A slowdown is called one only with at least ${MIN_BASELINE} good journeys without load and ${MIN_LOAD} during it; with fewer it could be chance.`);
   }
   if (!groups.length) out.push("Chrome did no step during the load, so there is nothing to compare.");
   else

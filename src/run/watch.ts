@@ -26,6 +26,16 @@ export function formatEvent(e: any): string | null {
       return `${time} PHASE_END ${e.name} | ${e.interrupted ? "INTERRUPTED (not evaluated)" : e.reached ? "LOAD_REACHED" : "LOAD_NOT_REACHED"} ${e.achieved_percent}% (${
         e.unit === "users" ? `active ${e.active_users ?? "-"}/${e.target_users} users, ${e.started}${e.planned_iterations ? `/${e.planned_iterations}` : ""} journeys` : `${e.started}/${e.expected}`
       }) dropped ${e.dropped_percent}% | p95 ${e.p95_ms ?? "-"}ms | biz fails ${e.business_failed}/${e.business_total}`;
+    case "browser_users_start":
+      return `${time} BROWSER_USERS_START phase=${e.phase} | ${e.users} k6 browser users | ${e.planned} journeys planned`;
+    case "browser_journey":
+      return `${time} BROWSER_JOURNEY ${e.id} user ${e.user} | ${e.ok ? "finished" : `NOT FINISHED${e.error ? `: ${e.error}` : ""}`}`;
+    case "browser_skip":
+      return `${time} BROWSER_SKIP ${e.id} user ${e.user} | the journey before took longer than its minute`;
+    case "browser_users_end":
+      return `${time} BROWSER_USERS_END ${e.state} | ${e.started}/${e.planned} started, ${e.skipped} skipped${e.error ? ` | ${e.error}` : ""}`;
+    case "browser_error":
+      return `${time} BROWSER_ERROR ${e.message}`;
     case "stop_requested":
       return `${time} STOP_REQUESTED by ${e.by}`;
     case "k6_error":

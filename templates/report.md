@@ -44,7 +44,7 @@ This is checked first. If the target load was not reached, the thresholds below 
 
 {{k6_errors}}
 
-## 4. Real-user observations (Claude in Chrome)
+## 4. Real-user observations ({{observer}})
 
 {{observation_sentence}}
 

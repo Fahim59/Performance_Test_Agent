@@ -621,6 +621,26 @@ Each browser observation costs AI tokens. Keep `journeys_per_phase` at 1 unless 
 Each baseline journey also creates **one more real record** (for example one order). A profile without
 `baseline_journeys` uses 1.
 
+#### k6 browser users instead of Claude in Chrome (load tests only)
+
+```yaml
+browser_observation:
+  driver: k6_browser        # default: claude_in_chrome
+  browser_users: 3          # 1-5 users, each starts one journey per minute
+  observe_during: [steady]
+  # baseline_journeys: 3    # default 3 with k6_browser
+```
+
+The runner then starts hidden Chromes itself, with a temporary profile, never your own Chrome. They do the same saved steps from
+`chrome.md`, first without load and then during it. You click nothing. The report shows the median, the slowest and the number of journeys, and one
+journey that cannot finish means FAIL. It calls a step slower only with at least 3 good journeys without load and 5 during it.
+
+- They need `journeys/<journey>/browser-login.js`, which tells them how to sign in. The AI writes it; you read it and approve it with
+  `npm run perf -- approve-browser-login <journey> --by <name> --project <project>`. Passwords stay in `.env`.
+- Every browser journey creates one more real record and counts toward `max_journeys_per_minute`. The plan before "Start test" shows how many.
+- If the test computer is too busy (80% CPU on average), the report says so and compares no times.
+- Discovery, preparation and validation still use Claude in Chrome.
+
 ### 10.3 When the load counts as reached: `load_tolerance`
 ```yaml
 load_tolerance:

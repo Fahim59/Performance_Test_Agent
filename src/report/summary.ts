@@ -5,6 +5,7 @@ import { loadYamlLoose } from "../validate.js";
 import { BUCKET_S } from "../run/stats.js";
 import { isEvaluated } from "../run/runner.js";
 import { BACKGROUND, inBackground, leastMs, measuredText, stepRange, stepTime } from "../chrome/duration.js";
+import { browserUserNotes, machineText, stepRows, stuckCustomers, vitalsText } from "./browser.js";
 import { STATEMENT_TITLE, customerStatement } from "./statement.js";
 import { BASELINE_HEAD, baselineCells, baselineGroups, baselineNotes, notableRows } from "./baseline.js";
 import { finalVerdict, finished, resultText, browserLimitUnsure, cutOffNote, ranOutsideLoad, verdictWhy, phaseLimitFailures, isBelowSuccessLimit, type ObservationStep, type ReportData } from "./summarize.js";
@@ -70,6 +71,8 @@ export function thresholdRow(t: ReportData["thresholds"][number]): [string, stri
 }
 
 export const SPLIT_HEAD = ["App API", "Third party", "Browser and other"];
+/** The same for the steps of several journeys together. */
+export const STEP_HEAD = ["Step", "Time during load", ...SPLIT_HEAD];
 /** Below this a step is too short to say what took its time. */
 export const MIN_SPLIT_MS = 100;
 export const SPLIT_NOTE = `App API and third party mean that such a call was running during that time, not that the user waited for it. When both ran at the same moment, the time counts as app API only. Browser and other is the rest of the step: page loading, scripts, drawing and waiting. Steps under ${MIN_SPLIT_MS} ms are too short to name a cause.`;
@@ -98,6 +101,17 @@ export function callCells(s: ObservationStep): string[] {
   const time = c.in_step_ms === undefined || c.in_step_ms === c.ms ? `${c.ms} ms` : `${c.in_step_ms} ms in this step, ${c.ms} ms in all`;
   const method = c.method === undefined ? "" : `${c.method || "(method not known)"} `;
   return [count, `${method}${c.path} ${time} (${c.party}${c.carried ? ", carried over" : ""})`];
+}
+
+/** "What a real user experienced" for the k6 browser users: all journeys together instead of the first one. */
+function browserUsersHtml(d: ReportData): string {
+  const o = d.observations;
+  if (!o.list.length) return `<p>No browser user went through the journey${o.skipped.length ? ": the planned load was not reached" : d.browser_users?.error ? `: ${esc(d.browser_users.error)}` : ""}.</p>`;
+  const stuck = stuckCustomers(o.list);
+  const rows = stepRows(d, secs, (s) => (s.ms ?? s.slowest_ms ?? 1000) >= 300 || (s.slowest_ms ?? 0) >= 300 || s.ms === null).filter(([id]) => o.list[0].steps.find((s) => s.id === id)?.kind === "measured");
+  return `<p>${o.total} browser journey${o.total === 1 ? "" : "s"}: ${o.complete} finished, ${o.incomplete} did not.</p>` +
+    (stuck ? `<p class="no" style="white-space:normal">${stuck.stuck} of ${stuck.of} customers could not finish: ${esc(stuck.what)}.</p>` : "") +
+    (rows.length ? `<table><thead><tr>${STEP_HEAD.map((h) => `<th>${h}</th>`).join("")}</tr></thead><tbody>${rows.map(([id, ...c]) => `<tr><td>${esc(human(id))}</td>${c.map((x) => `<td>${esc(x)}</td>`).join("")}</tr>`).join("")}</tbody></table><p class="note">Times are medians; steps that never took 0.3 s are left out. ${SPLIT_NOTE}</p>` : "<p>No measured step took 0.3 s or more.</p>");
 }
 
 export function renderSummaryHtml(d: ReportData): string {
@@ -136,6 +150,7 @@ export function renderSummaryHtml(d: ReportData): string {
   const testName = `${TEST_NAME[d.test_type] ?? human(d.test_type)} test`;
   const what = `<p>${rec?.user_story ? `We checked how the system behaves when this happens: <i>${esc(rec.user_story)}</i> ` : ""}Test type: <b>${esc(testName)}</b>. Load: <b>${esc(d.load_model)}</b>. Total planned time about <b>${esc(formatDuration(d.duration_s))}</b>.</p>` +
     (!d.observed_journey ? ""
+      : d.browser_users ? (o.list.some((x) => !ranOutsideLoad(x)) ? `<p>In parallel, <b>${d.browser_users.users} browser user${d.browser_users.users === 1 ? "" : "s"} in hidden Chrome windows</b> went through the same journey on the real screens, to see how long a user waits.</p>` : `<p>No browser user went through the journey during the load, so this report does not show how the screen feels under load.</p>`)
       : o.list.some((x) => !ranOutsideLoad(x)) ? `<p>In parallel, <b>one real user session in Chrome</b> went through the same journey, to see how the screen feels from a user's point of view.</p>`
       : o.list.length ? `<p><b>One real user session in Chrome</b> went through the same journey, but not during the load, so it does not show how the screen feels under load.</p>`
       : `<p>No real user session in Chrome was recorded in this run.</p>`);
@@ -166,6 +181,7 @@ export function renderSummaryHtml(d: ReportData): string {
   // Real user
   let real = "";
   if (!d.observed_journey) real = `<p>Chrome observation was switched off for this run.</p>`;
+  else if (d.browser_users) real = browserUsersHtml(d);
   else if (!o.list.length) real = `<p>No real-user session ran${o.skipped.length ? ": " + esc(o.skipped.map((s) => `${s.phase} skipped, load not reached (${s.achieved_percent}%)`).join("; ")) : ""}.</p>`;
   else {
     const ob = o.list[0];
@@ -195,8 +211,12 @@ export function renderSummaryHtml(d: ReportData): string {
   }
 
   const good: string[] = [];
-  if (o.total) good.push(`Only <b>${o.total}</b> real-user session${o.total === 1 ? " was" : "s were"} observed, so it shows what is possible but is not an average.`);
-  for (const x of o.list) if (x.phases_spanned && x.phases_spanned.length && !x.phases_spanned.includes(x.phase_requested)) good.push(`Real-user session ${esc(x.obs_id)} was planned for <b>${esc(x.phase_requested)}</b> but its steps ran in ${esc(x.phases_spanned.join(" and "))}, so it does not show how the screen felt during ${esc(x.phase_requested)}.`);
+  if (d.browser_users) {
+    good.push(...browserUserNotes(d).map(esc), esc(machineText(d)));
+    if (d.browser_users.web_vitals && vitalsText(d)) good.push(esc(vitalsText(d)));
+    good.push("The browser users type and click by script and share one test computer, so small time differences mean nothing.");
+  } else if (o.total) good.push(`Only <b>${o.total}</b> real-user session${o.total === 1 ? " was" : "s were"} observed, so it shows what is possible but is not an average.`);
+  if (!d.browser_users) for (const x of o.list) if (x.phases_spanned && x.phases_spanned.length && !x.phases_spanned.includes(x.phase_requested)) good.push(`Real-user session ${esc(x.obs_id)} was planned for <b>${esc(x.phase_requested)}</b> but its steps ran in ${esc(x.phases_spanned.join(" and "))}, so it does not show how the screen felt during ${esc(x.phase_requested)}.`);
   const planned = new Set(o.planned_phases);
   for (const ph of planned) if (!o.list.some((x) => x.phase_requested === ph) && !o.skipped.some((x) => x.phase === ph)) good.push(`No real-user session was recorded for <b>${esc(ph)}</b> (it was planned).`);
   const cut = cutOffNote(d);

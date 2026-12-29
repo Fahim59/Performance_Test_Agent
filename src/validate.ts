@@ -5,9 +5,11 @@ import { Environment } from "./schema/environment.js";
 import { JourneyRecord, ChromeSteps } from "./schema/journey.js";
 import { validateYamlFile, validateYamlText, formatErrors, type FriendlyError } from "./schema/load.js";
 import { buildTimeline, defaultObservePhases, resolveObservePhases, type Timeline } from "./phases.js";
-import { paths } from "./util/paths.js";
+import { paths, readJson } from "./util/paths.js";
 import { buildChromePlan, firstDataRow } from "./chrome/plan.js";
 import { appHosts } from "./chrome/split.js";
+import { MIN_BASELINE, MIN_LOAD, isK6Browser, plannedJourneys } from "./browser/pace.js";
+import { readObservations } from "./chrome/observation.js";
 import { estimateChromeTime, fitProblems, type ChromeTime } from "./chrome/fit.js";
 
 export interface Bundle {
@@ -37,17 +39,21 @@ export function loadBundle(profileFile: string): Checked<Bundle> {
   const env = er.value;
 
   const timeline = buildTimeline(profile);
-  if (timeline.unit === "journeys_per_minute" && timeline.peak_rate > env.max_journeys_per_minute) {
+  // Browser users start one journey per minute each, on top of the load.
+  const k6Browser = isK6Browser(profile);
+  const extra = k6Browser ? bo.browser_users : 0;
+  const plus = extra ? ` plus ${extra}/min from the browser users` : "";
+  if (timeline.unit === "journeys_per_minute" && timeline.peak_rate + extra > env.max_journeys_per_minute) {
     errs.push(
-      `peak rate ${timeline.peak_rate}/min exceeds environment cap max_journeys_per_minute=${env.max_journeys_per_minute} (${envFile}). Lower the profile or ask the environment owner to raise the cap.`,
+      `peak rate ${timeline.peak_rate}/min${plus} exceeds environment cap max_journeys_per_minute=${env.max_journeys_per_minute} (${envFile}). Lower the profile or ask the environment owner to raise the cap.`,
     );
   }
   if (timeline.unit === "users") {
     // Closed model: estimate the journey rate from users and journey time, so the safety cap still applies.
     const est = estimatedPeakRate(profile, timeline);
-    if (est > env.max_journeys_per_minute) {
+    if (est + extra > env.max_journeys_per_minute) {
       errs.push(
-        `${timeline.peak_rate} users x 60 / ${profile.virtual_users.expected_journey_seconds}s per journey = about ${est} journeys/min, above the environment cap max_journeys_per_minute=${env.max_journeys_per_minute} (${envFile}). Lower users, or set virtual_users.expected_journey_seconds to the real journey time.`,
+        `${timeline.peak_rate} users x 60 / ${profile.virtual_users.expected_journey_seconds}s per journey = about ${est} journeys/min${plus}, above the environment cap max_journeys_per_minute=${env.max_journeys_per_minute} (${envFile}). Lower users, or set virtual_users.expected_journey_seconds to the real journey time.`,
       );
     }
     if (timeline.iterations)
@@ -75,19 +81,25 @@ export function loadBundle(profileFile: string): Checked<Bundle> {
     observePhases = r.phases;
     const cs = loadChromeSteps(observedJourney(profile));
     const n = bo.baseline_journeys;
-    if (n)
+    if (k6Browser) {
+      if (profile.test_type !== "load" || timeline.iterations) errs.push("browser_observation.driver k6_browser works only in load tests with a duration so far; use claude_in_chrome here");
+      else if (observePhases.join() !== "steady") errs.push("browser_observation.driver k6_browser observes the steady phase: set observe_during: [steady]");
+      else warnings.push(...browserUserPlan({ profile, timeline, observePhases }, cs.ok && cs.value.steps.some((s) => s.commits)));
+      if (bo.journeys_per_phase !== 1) errs.push("browser_observation.journeys_per_phase is not used with k6_browser: remove it, and set browser_users");
+    }
+    if (n && !k6Browser)
       warnings.push(
         `baseline: before the load, Chrome does the whole journey ${n === 1 ? "once" : `${n} times`} without load. ${
           cs.ok && !cs.value.steps.some((s) => s.commits) ? "No saved step is marked commits: true, so it should create no record" : "Each time creates one more real record"
         } (baseline_journeys: 0 turns it off).`,
       );
-    warnings.push(
+    if (!k6Browser) warnings.push(
       "Chrome tab: Claude cannot put its own tab in front. When its new tab opens, click that tab once so it is in front, then leave it alone until the journey is done. Keep the window open: not minimised and not covered. A step measured in a background tab is marked not reliable and gets no ratio; the verdict does not change.",
     );
     const rec = loadJourneyRecord(observedJourney(profile));
     try {
       // A run id of the usual length: only the size of the plan matters here.
-      if (cs.ok) chromeTime = estimateChromeTime(buildChromePlan(cs.value, env.base_url, bo.max_wait_for_result, bo.max_steps, { runId: "x".repeat(40), appHosts: appHosts(env), dataRow: rec.ok ? firstDataRow(rec.value.test_data.file) : {} }));
+      if (cs.ok && !k6Browser) chromeTime = estimateChromeTime(buildChromePlan(cs.value, env.base_url, bo.max_wait_for_result, bo.max_steps, { runId: "x".repeat(40), appHosts: appHosts(env), dataRow: rec.ok ? firstDataRow(rec.value.test_data.file) : {} }));
     } catch {
       // The plan itself reports what is wrong with it, when it is written.
     }
@@ -101,6 +113,29 @@ export function loadBundle(profileFile: string): Checked<Bundle> {
 
   if (errs.length) return { ok: false, report: `Profile ${profileFile} has problems:\n  - ${errs.join("\n  - ")}` };
   return { ok: true, value: { profile, env, timeline, observePhases, warnings, chromeTime } };
+}
+
+/** Third-party calls of one journey, as counted in its last validation; null when that was not recorded. */
+function thirdPartyCalls(journey: string): number | null {
+  const run = readJson<{ run_id: string }>(paths.journeyValidation(journey))?.run_id;
+  const steps = run ? (readObservations(run)[0]?.steps ?? []) : [];
+  const counted = steps.filter((s) => typeof s.third_party_calls === "number");
+  return counted.length ? counted.reduce((a, s) => a + s.third_party_calls, 0) : null;
+}
+
+/** What the browser users add to the test, for the plan the human sees before "Start test". */
+function browserUserPlan(b: Pick<Bundle, "profile" | "timeline" | "observePhases">, commits: boolean): string[] {
+  const bo = b.profile.browser_observation;
+  const load = plannedJourneys(b), base = bo.baseline_journeys, all = load + base;
+  const calls = thirdPartyCalls(observedJourney(b.profile));
+  return [
+    `browser users: ${bo.browser_users} hidden Chrome${bo.browser_users === 1 ? "" : "s"} driven by k6, with a temporary profile (never your own Chrome). Each starts one journey per minute: about ${load} during the load${base ? `, after ${base} without load` : ""}. Nothing to click.`,
+    commits ? `extra records: about ${all} more real records (${base} without load + ${load} during it), on top of the load and the precheck.` : "extra records: no saved step is marked commits: true, so the browser users should create none.",
+    calls === null ? `extra third-party calls: not known, the last validation did not count them. Every one of the about ${all} browser journeys calls the third-party services its steps use.` : `extra third-party calls: about ${calls * all} (${calls} per browser journey in the last validation).`,
+    `extra sign-ins: ${base ? `${Math.min(base, bo.browser_users)} before the load and ` : ""}${bo.browser_users} during it, one per browser user, again after 10 minutes. A refused sign-in is not tried again.`,
+    ...(base < MIN_BASELINE || load < MIN_LOAD ? [`too few browser journeys to be sure of a slowdown: it needs at least ${MIN_BASELINE} without load (planned ${base}) and ${MIN_LOAD} during it (planned about ${load}). With fewer, the report says "could be chance".`] : []),
+    ...(bo.browser_users > 3 ? ["more than 3 browser users can slow down the load machine and with it the measured times."] : []),
+  ];
 }
 
 /** users x 60 / expected journey seconds: rough journeys per minute a closed-model test produces. */

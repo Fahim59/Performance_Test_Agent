@@ -20,7 +20,31 @@ Small problems that are known and not fixed. As far as we know, none of them giv
 - The last step ends when the final result is visible. If that step is marked `setup`, its time, like that of every setup
   step, does not count toward `browser_journey_max_seconds`.
 
+## k6 browser users (`driver: k6_browser`)
+
+- If the runner itself is killed (not k6, not a normal stop), its hidden Chromes and the folder `perf-browser-*` in the temp folder can stay
+  behind. Nothing is closed later by itself, because only the runner that started them knows them. Unlikely.
+- k6 0.53 has no real mouse or keyboard here: the saved steps click and type by script, the same way as with Claude in Chrome.
+- A browser user signs in again only when its session is 10 minutes old. If an app's token lives shorter than that, a later journey ends at
+  its first step and counts as a failed customer (FAIL). The failure screenshot then shows the sign-in page. Unlikely: few tokens live that short.
+- The time of the first page open is usually a range, as with Claude in Chrome, so it gets no ratio.
+- With fewer browser users than baseline journeys (for example `browser_users: 1` and 3 baseline journeys), a journey longer than its minute makes the
+  baseline skip a start. The baseline then counts as failed every time. Use as many users as baseline journeys. Low.
+- A run with `browser_journey_max_seconds` is FAIL when a journey took longer, also when the load machine was too busy; the report says both. Low.
+- `compare` does not say that two runs used different browser drivers, or that the load machine was too busy in one of them. Medium
+  when a profile was switched between the two runs.
+- An ordinary word of 8 or more letters in the app's session (for example a role name) is hidden in the evidence as `[secret]`, and no failure
+  screenshot is taken while the page shows it. Low.
+- A letter with an accent can be damaged in the evidence text when k6's output is split in the middle of it. The verdict does not change. Very low.
+- If the list of processes cannot be read, the temporary profile stays in the temp folder and the report does not say so. Very low on
+  Windows. On macOS the clean-up is not tested and probably does not find Chrome.
+- Now and then the first step of a journey is marked "tab was in the background" although the browser is hidden (1 of 7 in the local run).
+  That sample is left out of the median.
+
 ## Not yet proven
+
+- The k6 browser users have only run against local pages: the sign-in of a real app, its real pages, and the comparison with the times
+  of Claude in Chrome are not proven yet. That is why Claude in Chrome stays the default.
 
 - A comparison of the baseline with the load, made with the shared page script (one script per page, short steps), has not
   been seen on a real site yet. In the one real load run with it, the site stopped answering in time and the browser

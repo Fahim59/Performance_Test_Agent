@@ -52,6 +52,11 @@ request/response shapes.
     structural selector for the first entry, not its text.
   - Keep steps minimal: they cost time on every observation.
 
+- Browser sign-in: only when your prompt asks for the k6 browser users, also write `projects/<project>/journeys/<name>/browser-login.js`
+  in the shape of `templates/journey/example.browser-login.js`. Find out from the discovery record and from how the app
+  stores its session (key NAMES in localStorage, sessionStorage or cookies) what a signed-in page needs. Never print or write down a stored
+  value. Never test a wrong password. Do not approve the file: only the human may do that. Name it in your reply as "needs your approval".
+
 ## Procedure
 1. Write both files.
 2. `npm run -s perf -- lint-journey <name> --project <project>`: fix errors; treat every WARN as a bug unless you can say why not.

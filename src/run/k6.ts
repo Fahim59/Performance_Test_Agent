@@ -20,6 +20,8 @@ export interface K6Launch {
   runId: string;
   /** Port of k6's own REST API, used by stopK6. */
   apiPort?: number;
+  /** Tests only: another program in place of k6. */
+  command?: string[];
 }
 
 export interface LogEvent {
@@ -44,7 +46,8 @@ export function startK6(l: K6Launch, onLog: (e: LogEvent) => void): ChildProcess
     K6_NO_USAGE_REPORT: "true",
   };
   const args = ["run", "--quiet", "--log-format=json", "--no-color", "--out", `json=${join(l.runDir, "k6.json")}`, ...(l.apiPort ? ["--address", `127.0.0.1:${l.apiPort}`] : []), l.script];
-  const child = spawn("k6", args, { env, cwd: join(l.script, "..", ".."), stdio: ["ignore", "pipe", "pipe"] });
+  const [bin, ...pre] = l.command ?? ["k6"];
+  const child = spawn(bin, [...pre, ...args], { env, cwd: join(l.script, "..", ".."), stdio: ["ignore", "pipe", "pipe"] });
   const log = createWriteStream(join(l.runDir, "k6.log"));
   let buf = "";
   const handle = (chunk: Buffer) => {

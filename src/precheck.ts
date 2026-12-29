@@ -4,6 +4,8 @@ import { join, relative, resolve } from "node:path";
 import type { Bundle } from "./validate.js";
 import { journeysOf, observedJourney } from "./schema/profile.js";
 import { loadJourneyRecord, loadChromeSteps, lintK6Script } from "./validate.js";
+import { browserLoginStatus } from "./browser/login.js";
+import { isK6Browser } from "./browser/pace.js";
 import { k6Available } from "./run/k6.js";
 import { runSmoke } from "./run/smoke.js";
 import { expectedJourneys } from "./phases.js";
@@ -47,9 +49,12 @@ export function precheckInputs(profileFile: string, b: Bundle): Record<string, s
     if (rec.ok && rec.value.test_data.file) files.push(resolve(projectRoot(), rec.value.test_data.file));
   }
   if (b.profile.browser_observation.enabled) files.push(paths.journeyChrome(observedJourney(b.profile)));
+  const k6Browser = isK6Browser(b.profile);
+  if (k6Browser) files.push(paths.journeyLogin(observedJourney(b.profile)));
   const hash = (f: string) => sha256File(f) ?? "missing";
   const out = Object.fromEntries(files.map((f) => [relative(projectRoot(), f).replace(/\\/g, "/"), hash(f)]));
-  return { ...out, "lib/perf.js": hash(join(TOOL_ROOT, "lib", "perf.js")) };
+  const lib = ["perf.js", ...(k6Browser ? ["browser-users.js", "browser-core.js"] : [])];
+  return { ...out, ...Object.fromEntries(lib.map((f) => [`lib/${f}`, hash(join(TOOL_ROOT, "lib", f))])) };
 }
 
 /** Why `run` may not use this precheck, or null when every file is still the same. */
@@ -103,6 +108,11 @@ export async function precheck(b: Bundle, runId: string): Promise<CheckLine[]> {
         cs.ok && !tooMany,
         cs.ok ? (tooMany ? `${cs.value.steps.length} steps > max_steps ${b.profile.browser_observation.max_steps}` : `${cs.value.steps.length} saved steps`) : cs.report,
       );
+    }
+
+    if (chrome && isK6Browser(b.profile)) {
+      const login = browserLoginStatus(jn);
+      add(tag("browser sign-in", jn), login.ok, login.detail);
     }
 
     const vs = journeyValidationStatus(jn, chrome);

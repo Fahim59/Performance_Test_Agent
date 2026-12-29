@@ -5,6 +5,8 @@ import { precheckInputs, staleInputs } from "./precheck.js";
 import { writeChromePlan } from "./chrome/write.js";
 import type { ChromePlan } from "./chrome/plan.js";
 import { fitProblems, type ChromeTime } from "./chrome/fit.js";
+import { END_MARGIN_S, isK6Browser, plannedJourneys, starts } from "./browser/pace.js";
+import { startBrowserUsers, type BrowserUsersResult } from "./browser/users.js";
 import { readObservations, type AssembledObservation } from "./chrome/observation.js";
 import { paths, readJson, writeJson, sha256File } from "./util/paths.js";
 
@@ -101,8 +103,24 @@ export function baselineTime({ meta, list, invalid, incomplete }: Baseline): Chr
   return { setup_s: Math.max(0, ...setups) / 1000, journey_s: Math.max(...times.map((t) => t.to - t.from)) / 1000, source: "baseline" };
 }
 
+/** The baseline of the k6 browser users: the same users, pace and steps as during load. Ends early on `stop`. */
+export async function takeBaseline(b: Bundle, runId: string, command?: string[]): Promise<BrowserUsersResult> {
+  const bo = b.profile.browser_observation;
+  const list = starts(bo.browser_users, "baseline", { count: baselineJourneys(b.profile) });
+  const users = await startBrowserUsers({ folder: baselineId(runId), journey: observedJourney(b.profile), env: b.env, users: bo.browser_users, starts: list, phase: "baseline", max_s: list.at(-1)!.at_s + 300, command });
+  const timer = setInterval(() => existsSync(paths.runFile(runId, "STOP")) && users.stop("stopped by the human"), 500);
+  return users.done.finally(() => clearInterval(timer));
+}
+
+/** Length of one browser journey, as far as the baseline of this run has measured it. */
+export const journeySeconds = (runId: string): number | undefined => baselineTime(readBaseline(runId))?.journey_s;
+
 /** Why the Chrome journey would not end in time during load, or null. */
 export function doesNotFit(b: Bundle, runId: string): string | null {
+  if (isK6Browser(b.profile)) {
+    const s = baselineJourneys(b.profile) ? journeySeconds(runId) : undefined;
+    return plannedJourneys(b, s) ? null : `the observed phase is too short: not one browser journey${s ? ` of ${Math.round(s)}s` : ""} would end at least ${END_MARGIN_S}s before it does`;
+  }
   const t = (baselineJourneys(b.profile) ? baselineTime(readBaseline(runId)) : undefined) ?? b.chromeTime;
   const problems = t ? fitProblems(b, t) : [];
   return problems.length ? problems.join("; ") : null;

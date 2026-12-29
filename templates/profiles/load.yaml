@@ -43,6 +43,15 @@ load:
 # ---------------------------------------------------------------------------
 browser_observation:
   enabled: true
+  # Who plays the real user:
+  #   claude_in_chrome  Claude does the saved steps once in your Chrome (default).
+  #   k6_browser        hidden Chromes driven by k6, started by the runner; no clicking, no AI tokens. Load tests with
+  #                     a duration only. Needs an approved journeys/<journey>/browser-login.js.
+  #                     Each user starts one journey per minute, on top of the load, and each journey creates a record.
+  # driver: k6_browser
+  # browser_users: 3         # 1-5, k6_browser only; every user is a whole Chrome on this machine
+  # With k6_browser: remove the lines journeys_per_phase and "baseline" below (it then does 3 journeys without load,
+  # which are needed to be sure of a slowdown).
   # Phases in which Chrome performs the saved steps once. See "Phases" above.
   observe_during: [steady]
   # How many real-user journeys per observed phase (1-5). Default 1.

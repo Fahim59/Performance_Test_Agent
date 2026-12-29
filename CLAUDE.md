@@ -1,7 +1,7 @@
 # Performance Test Agent: rules for Claude
 
 This repo is a human-in-the-loop performance testing tool. k6 applies load; Claude in Chrome observes one
-real user; a TypeScript runner (`npm run -s perf -- <command>`) owns all YAML validation and k6 mapping.
+real user, or k6 drives a few hidden browser users (`browser_observation.driver: k6_browser`, load tests only); a TypeScript runner (`npm run -s perf -- <command>`) owns all YAML validation and k6 mapping.
 
 ## Projects
 - Tool and project data are separate. Everything about one system under test is in `projects/<project>/`.
@@ -24,7 +24,11 @@ real user; a TypeScript runner (`npm run -s perf -- <command>`) owns all YAML va
 7. optional: `/compare_runs <baseline-id> <new-id>` -> did a new build get slower (runner `compare`)
 
 ## Hard rules
-- Never use Playwright, Puppeteer or Selenium. Chrome is driven only by Claude in Chrome tools.
+- Never use Playwright, Puppeteer or Selenium. The human's Chrome is driven only by Claude in Chrome tools. The runner's
+  k6 browser users may drive their own Chrome (hidden, temporary profile) during baseline and load, never the human's.
+  Discovery, preparation and validation always use Claude in Chrome.
+- `driver: k6_browser` is the human's choice: never switch a profile to it yourself. Only the human approves
+  `browser-login.js` (`approve-browser-login` needs their name and an explicit yes in this conversation).
 - Never map YAML to k6 options by hand. Use the runner (`validate`, `plan`, `run`).
 - Never choose or change load rates, durations, thresholds or observation settings: the human sets them.
   Only exception: `/recommendation` writes proposals to `recommendations/`, never to `profiles/`.
@@ -34,7 +38,7 @@ real user; a TypeScript runner (`npm run -s perf -- <command>`) owns all YAML va
   human, never repeated on your own.
 - Do not start k6 or open Chrome when `precheck` fails. Do not open Chrome when the event stream says
   `OBSERVATION_SKIPPED` (target load not reached).
-- Chrome during runs only through the `chrome-observer` subagent, following `runs/<id>/chrome-plan.json` (baseline:
+- Claude in Chrome during runs only through the `chrome-observer` subagent, following `runs/<id>/chrome-plan.json` (baseline:
   `runs/<id>-baseline/chrome-plan.json`).
   Discovery only through the `journey-discovery` subagent. Keep the main context small.
 - Prefer page text and in-page JS over screenshots. Screenshot only as failure evidence.
@@ -46,12 +50,12 @@ real user; a TypeScript runner (`npm run -s perf -- <command>`) owns all YAML va
 ## Layout
 - `src/` runner (schemas in `src/schema`, k6 mapping in `src/mapping/k6.ts`, phases in `src/phases.ts`,
   run + events in `src/run`, report in `src/report`, Chrome plan generator in `src/chrome`)
-- `lib/perf.js` k6 helpers every journey script uses
+- `lib/perf.js` k6 helpers every journey script uses; `lib/browser-*.js` + `src/browser` the k6 browser users
 - `templates/profiles/*.yaml`, `templates/environment.yaml`, `templates/journey/`, `templates/report.md`
 
 Inside `projects/<project>/`:
 - `.env`, `data/*.csv`
-- `journeys/<j>/journey.yaml | k6.js | chrome.md | validation.json`
+- `journeys/<j>/journey.yaml | k6.js | chrome.md | validation.json`, for k6_browser also `browser-login.js` and its approval
 - `profiles/<j>/<type>.yaml`, `environments/*.yaml`
 - `recommendations/<j>/{recommendation.md,<type>.yaml}`, `recommendations/<mix>/mixed.yaml` optional draft profiles,
   `recommendations/critical-flows.md` critical flows from a `--repo` scan
