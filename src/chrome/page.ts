@@ -85,6 +85,7 @@ const click = ([sel, text]) => {
   el.click(); };
 // Set the value the way a framework sees user input, then leave the field: frameworks often commit on blur.
 const type = ([sel, value]) => { const el = document.querySelector(sel); if (!el) throw new Error('input not found: ' + sel);
+  if (el.tagName === 'SELECT') throw new Error(sel + ' is a normal select box, which type cannot fill: use action none with capture_js, see Widget patterns in .claude/agents/journey-preparation.md');
   el.focus(); const proto = el.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
   Object.getOwnPropertyDescriptor(proto, 'value').set.call(el, fill(value));
   el.dispatchEvent(new Event('input', { bubbles: true })); el.dispatchEvent(new Event('change', { bubbles: true })); el.blur(); };

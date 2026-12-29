@@ -82,7 +82,7 @@ export function renderTechnicalHtml(d: ReportData): string {
     ["Environment", `${esc(d.environment)} (<a href="${esc(d.base_url)}">${esc(d.base_url)}</a>)`],
     ["Started (T0)", esc(d.t0 ?? "-")],
     ["Load model", esc(d.load_model)],
-    ["Chrome follows", esc(d.observed_journey ?? "none (Chrome disabled)")],
+    ["Browser follows", esc(d.observed_journey ?? "none (browser observation off)")],
     ["Planned duration", esc(formatDuration(d.duration_s))],
     ["k6 state", `${esc(d.state)} (exit code ${d.k6_exit_code})`],
     ["Report generated", esc(new Date().toISOString())],

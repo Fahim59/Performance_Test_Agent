@@ -18,7 +18,8 @@ import { finalVerdict, finished, resultText, browserLimitUnsure, cutOffNote, ran
 
 export const esc = (s: unknown) => String(s ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 export const human = (s: string) => s.replace(/_/g, " ").replace(/\b\w/g, (c) => c.toUpperCase());
-export const secs = (ms: number | null | undefined) => (ms === null || ms === undefined ? "-" : ms >= 10000 ? `${Math.round(ms / 1000)} s` : `${(Math.round(ms / 10) / 100).toString()} s`);
+/** Below 0.01 s in ms, so that a fast answer does not read as "0 s". */
+export const secs = (ms: number | null | undefined) => (ms === null || ms === undefined ? "-" : ms > 0 && ms < 10 ? `${ms < 0.1 ? "under 0.1" : Math.round(ms * 10) / 10} ms` : ms >= 10000 ? `${Math.round(ms / 1000)} s` : `${(Math.round(ms / 10) / 100).toString()} s`);
 export const pct = (v: number | null) => (v === null ? "-" : `${Math.round(v * 10000) / 100}%`);
 const TEST_NAME: Record<string, string> = { load: "Load", stress: "Stress", spike: "Spike", custom: "Custom stages", mixed: "Mixed" };
 
@@ -59,11 +60,14 @@ function chart(title: string, pts: { x: number; y: number | null }[], limit: { l
   return `<div class="chart"><svg viewBox="0 0 ${W} ${H}" role="img" aria-label="${esc(title)}">${grid}${xt}${lim}${ref ? line(ref, 'stroke="#9ca3af" stroke-width="2" stroke-dasharray="5 4"') : ""}${line(pts, 'stroke="#2563eb" stroke-width="2.5"')}${hits}<text x="${(L + W - R) / 2}" y="${H - 4}" text-anchor="middle" font-size="11" fill="#6b7280">${esc(title)}</text></svg></div>`;
 }
 
+/** The load in words, without the k6 executor name. */
+const plainLoad = (d: ReportData) => d.load_model.replace(/ \(k6 [^)]*\)/g, "");
+
 /** Plain label for a k6 threshold row. */
 export function thresholdRow(t: ReportData["thresholds"][number]): [string, string] {
   const m = t.metric, r = t.rule.replace(/\s+/g, "");
   const num = (re: RegExp) => r.match(re)?.[1];
-  if (m === "business_success") return ["Orders (journeys) completed correctly", `At least ${Math.round(Number(num(/>=?([\d.]+)/) ?? 0) * 10000) / 100}%`];
+  if (m === "business_success") return ["Journeys completed correctly", `At least ${Math.round(Number(num(/>=?([\d.]+)/) ?? 0) * 10000) / 100}%`];
   if (m === "http_req_failed") return ["Technical errors", `At most ${Math.round(Number(num(/<=?([\d.]+)/) ?? 0) * 10000) / 100}%`];
   const p = r.match(/p\((\d+)\)<=?([\d.]+)/);
   if (/http_req_duration/.test(m) && p) return [`Speed for ${p[1]}% of requests`, `Under ${secs(Number(p[2]))}`];
@@ -111,7 +115,7 @@ function browserUsersHtml(d: ReportData): string {
   const rows = stepRows(d, secs, (s) => (s.ms ?? s.slowest_ms ?? 1000) >= 300 || (s.slowest_ms ?? 0) >= 300 || s.ms === null).filter(([id]) => o.list[0].steps.find((s) => s.id === id)?.kind === "measured");
   return `<p>${o.total} browser journey${o.total === 1 ? "" : "s"}: ${o.complete} finished, ${o.incomplete} did not.</p>` +
     (stuck ? `<p class="no" style="white-space:normal">${stuck.stuck} of ${stuck.of} customers could not finish: ${esc(stuck.what)}.</p>` : "") +
-    (rows.length ? `<table><thead><tr>${STEP_HEAD.map((h) => `<th>${h}</th>`).join("")}</tr></thead><tbody>${rows.map(([id, ...c]) => `<tr><td>${esc(human(id))}</td>${c.map((x) => `<td>${esc(x)}</td>`).join("")}</tr>`).join("")}</tbody></table><p class="note">Times are medians; steps that never took 0.3 s are left out. ${SPLIT_NOTE}</p>` : "<p>No measured step took 0.3 s or more.</p>") +
+    (rows.length ? `<table><thead><tr>${STEP_HEAD.map((h) => `<th>${h}</th>`).join("")}</tr></thead><tbody>${rows.map(([id, ...c]) => `<tr><td>${esc(human(id))}</td>${c.map((x) => `<td>${esc(x)}</td>`).join("")}</tr>`).join("")}</tbody></table><p class="note">Times are medians; steps that never took 0.3 s are left out, unless their exact time is not known. ${SPLIT_NOTE}${hasRange(o.list.flatMap((x) => x.steps)) ? ` ${RANGE_NOTE}` : ""}</p>` : "<p>No measured step took 0.3 s or more.</p>") +
     `<p class="note">${esc(visitorText(d))}</p>` +
     (firstVisitTexts(d).length ? `<h3>First visit</h3><p>${firstVisitTexts(d).map(esc).join(" ")}</p>` : "");
 }
@@ -146,11 +150,11 @@ export function renderSummaryHtml(d: ReportData): string {
     [String(d.overall.iterations ?? "-"), "journeys completed during the test", false],
     [pct(bsr), bsr === 1 ? "succeeded, 0 failures" : `succeeded, about ${failedN} failed`, isBelowSuccessLimit(d)],
     [secs(p95), `response time for 95% of requests${p95Limit ? ` (limit: ${secs(p95Limit)})` : ""}`, !!p95Limit && p95 !== null && p95 > p95Limit],
-    [reachPct === null ? "-" : `${reachPct}%`, "of planned load delivered (weakest phase)", !reached],
+    [reachPct === null ? "-" : `${reachPct}%`, "of planned load delivered (weakest phase, warmup not counted)", !reached],
   ] as const;
 
   const testName = `${TEST_NAME[d.test_type] ?? human(d.test_type)} test`;
-  const what = `<p>${rec?.user_story ? `We checked how the system behaves when this happens: <i>${esc(rec.user_story)}</i> ` : ""}Test type: <b>${esc(testName)}</b>. Load: <b>${esc(d.load_model)}</b>. Total planned time about <b>${esc(formatDuration(d.duration_s))}</b>.</p>` +
+  const what = `<p>${rec?.user_story ? `We checked how the system behaves when many users do this: <i>${esc(rec.user_story)}</i> ` : ""}Test type: <b>${esc(testName)}</b>. Load: <b>${esc(plainLoad(d))}</b>. Total planned time about <b>${esc(formatDuration(d.duration_s))}</b>.</p>` +
     (!d.observed_journey ? ""
       : d.browser_users ? (o.list.some((x) => !ranOutsideLoad(x)) ? `<p>In parallel, <b>${d.browser_users.users} browser user${d.browser_users.users === 1 ? "" : "s"} in hidden Chrome windows</b> went through the same journey on the real screens, to see how long a user waits.</p>` : `<p>No browser user went through the journey during the load, so this report does not show how the screen feels under load.</p>`)
       : o.list.some((x) => !ranOutsideLoad(x)) ? `<p>In parallel, <b>one real user session in Chrome</b> went through the same journey, to see how the screen feels from a user's point of view.</p>`
@@ -226,14 +230,14 @@ export function renderSummaryHtml(d: ReportData): string {
   if (judged.some((p) => !p.reached)) good.push(`The planned load was <b>not reached</b> in: ${esc(phases.filter((p) => !p.interrupted && !p.reached).map((p) => `${p.name} (${p.achieved_percent}%)`).join(", "))}. Speed numbers do not describe the system at the planned load.`);
   if (d.load.dropped_total) good.push(`The test tool could not start ${d.load.dropped_total} planned journeys (dropped).`);
   if (o.skipped.length) good.push(`${o.skipped.length} browser observation(s) were skipped because the load was not reached; Chrome was not opened.`);
-  if (d.test_type === "load") good.push(`This result applies to <b>${esc(d.load_model)}</b>. It does not tell us the maximum the system can handle.`);
-  else good.push(`This result applies to the load shape of this test only (${esc(d.load_model)}).`);
+  if (d.test_type === "load") good.push(`This result applies to <b>${esc(plainLoad(d))}</b>. It does not tell us the maximum the system can handle.`);
+  else good.push(`This result applies to the load shape of this test only (${esc(plainLoad(d))}).`);
   if (d.k6_errors.length) good.push(`The test tool reported errors: ${esc(d.k6_errors.slice(0, 2).join(" | "))}`);
   if (d.failed_samples.length) good.push(`Failed checks (sample): ${esc(d.failed_samples.map((f) => `${f.check} x${f.count}`).join("; "))}.`);
 
   const next =
     v === "PASS" && d.test_type === "load"
-      ? ["<b>Stress test:</b> increase the load step by step to find the point where the system starts to slow down.", "<b>Longer test:</b> run the same load for longer to check stability over time.", "<b>More real-user sessions:</b> to get a reliable picture of what users feel."]
+      ? ["<b>Stress test:</b> increase the load step by step to find the point where the system starts to slow down.", "<b>Longer test:</b> run the same load for longer to check stability over time.", ...(d.browser_users ? [] : ["<b>More real-user sessions:</b> to get a reliable picture of what users feel."])]
       : v === "PASS"
       ? ["<b>Load test</b> at the normal expected rate, if not done yet.", "<b>More real-user sessions:</b> to get a reliable picture of what users feel."]
       : ["<b>Find the cause</b> of the failed or missing items above (technical report has the evidence).", "<b>Rerun</b> after a change, with the same profile, to compare."];

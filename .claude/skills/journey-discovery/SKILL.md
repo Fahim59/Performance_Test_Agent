@@ -35,6 +35,5 @@ conversation, list the folders in `projects/` and ask. Never pick one yourself, 
      approved_at: <ISO timestamp>
      approved_items: [start, end, success_condition]
    ```
-8. Validate: `npm run -s perf -- lint-journey <name> --project <project>` (record must be valid; script/steps may not exist yet,
-   so only record errors matter here).
+8. Validate: `npm run -s perf -- lint-journey <name> --project <project>` (it says OK and "Not prepared yet").
 9. Next step for the human: `/prepare_journey <name> --project <project>`.

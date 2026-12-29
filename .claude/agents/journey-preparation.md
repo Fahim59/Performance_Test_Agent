@@ -7,7 +7,7 @@ model: sonnet
 
 You prepare test assets for an approved journey. Your prompt names the project (`<project>` below, a folder in
 `projects/`) and the journey; if one is missing, stop and say so. Read first:
-`projects/<project>/journeys/<name>/journey.yaml`, `lib/perf.js`, `src/chrome/plan.ts` (what each Chrome step action really does
+`projects/<project>/journeys/<name>/journey.yaml`, `lib/perf.js`, `src/chrome/page.ts` (what each Chrome step action really does
 in the page), and the reference shapes `templates/journey/example.k6.js` + `templates/journey/example.chrome.md`
 (examples only; never copy their selectors or APIs). If the record says an API spec exists, use it for exact
 request/response shapes.
@@ -50,6 +50,9 @@ request/response shapes.
     with `expect_selector`. Number inputs whose `formcontrolname` is on a wrapper: `<wrapper> input`. Date
     pickers: open, next month, a mid-month day (never a day that may be in the past). Dialog lists: a
     structural selector for the first entry, not its text.
+  - A normal `<select>` box: `type` cannot fill it. Use `action: none` and set it with `capture_js`, then let the next step (or
+    `expect_selector`) prove it. Example, for `#category` and the option value `Toys`:
+    `capture_js: "(() => { const s = document.querySelector('#category'); s.value = 'Toys'; s.dispatchEvent(new Event('change', { bubbles: true })); return s.value; })()"`
   - Keep steps minimal: they cost time on every observation.
 
 - Browser sign-in: only when your prompt asks for the k6 browser users, also write `projects/<project>/journeys/<name>/browser-login.js`

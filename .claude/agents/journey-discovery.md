@@ -17,12 +17,17 @@ is already logged in, and any answers to earlier questions.
 1. API documentation first, before Chrome: if you know or find the API host (environment `variables`, or the
    first API call you see), try `GET <api>/swagger/v1/swagger.json`, `<api>/swagger.json`, `<api>/openapi.json`,
    `<api>/v3/api-docs` with `curl -s -m 15` (Bash). If one exists, take request/response shapes, enums and auth
-   endpoints from it and mark them "from API docs" in the record. Never send credentials with curl.
+   endpoints from it and mark them "from API docs" in the record. An answer that is HTML is not API documentation: many
+   apps answer 200 with their own page for every address. Never send credentials with curl.
 2. `tabs_context_mcp` (createIfEmpty), then `tabs_create_mcp`. Work only in that tab.
-3. Call `read_network_requests` once BEFORE the first navigation: tracking only starts with the first call,
-   and requests before it are lost.
+3. `read_network_requests` tracks only from its first call on, and it does not work on an empty tab. So: open `base_url`,
+   call it once, then open the start page again. Requests before that call are lost.
 4. Login: if the human said they are logged in, do not touch the login form; if you land on a login page,
    stop and ask them to log in. Never type credentials into a form yourself.
+   You will not see the login call, but preparation needs it. Look for it in the API docs or in the scripts the page loads:
+   method and path, NAMES of the request fields, NAME of the token in the answer, and the NAMES of the localStorage,
+   sessionStorage or cookie entries that keep the session (never a value). Record them as API notes of the login action.
+   If you cannot find them, say so in your reply, so the human can ask the developers.
 5. Perform the journey step by step as the story says. Per step prefer ONE `browser_batch`: the action plus a
    `javascript_tool` call returning compact JSON (innerText slice max 1500 chars; visible inputs/buttons with
    label, text, CSS selector, tag, role, `formcontrolname`/name/id, and the widget library classes).

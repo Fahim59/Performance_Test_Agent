@@ -58,7 +58,7 @@ function notMeasured(d: ReportData): string {
 }
 
 const WHY: Record<NonNullable<Side["why"]>, (many: boolean) => string> = {
-  range: (many) => (many ? "their times are ranges" : "its time is a range"),
+  range: (many) => (many ? "their exact times are not known" : "its exact time is not known"),
   background: () => "the tab was in the background",
   failed: (many) => (many ? "they failed without load" : "it failed without load"),
   "not run": (many) => (many ? "they did not run both with and without load" : "it did not run both with and without load"),

@@ -128,17 +128,21 @@ function thirdPartyCalls(journey: string): number | null {
   return counted.length ? counted.reduce((a, s) => a + s.third_party_calls, 0) : null;
 }
 
+/** One printed plan line. What is normal for the browser users is a NOTE; only what needs attention is a WARN. */
+export const planLine = (w: string): string => `${/^(browser users|first visits|baseline time|extra [\w -]+):/.test(w) ? "NOTE" : "WARN"}  ${w}`;
+
 /** What the browser users add to the test, for the plan the human sees before "Start test". */
 function browserUserPlan(b: Pick<Bundle, "profile" | "timeline" | "observePhases">, commits: string | undefined): string[] {
   const bo = b.profile.browser_observation;
   const load = plannedJourneys(b), base = bo.baseline_journeys, all = load + base;
   const visits = Math.min(base, bo.browser_users) + bo.browser_users;
   const calls = thirdPartyCalls(observedJourney(b.profile));
+  const ofLoad = Math.round(b.timeline.phases.reduce((n, p) => n + ((p.rate_from + p.rate_to) / 2) * ((p.end_s - p.start_s) / 60), 0));
   return [
     `browser users: ${bo.browser_users} hidden Chrome${bo.browser_users === 1 ? "" : "s"} driven by k6, with a temporary profile (never your own Chrome). Each starts one journey per minute: about ${load} during the load${base ? `, after ${base} without load` : ""}. Nothing to click.`,
     `first visits: before the journeys without load and again before the load, each browser user ${commits ? `does the saved steps up to, but without, ${commits}` : "opens the start page"} once, signed in, and keeps its cache. That creates no record, is reported apart, and is over before the load starts. If one fails, no load is sent.`,
     ...(base ? [`baseline time: up to ${BASELINE_WAIT_S}s longer, because each browser user waits ${PACE_S}s from the start page of its first visit to its first journey without load, the same rhythm as during the load.`] : []),
-    commits ? `extra records: about ${all} more real records (${base} without load + ${load} during it), on top of the load and the precheck.` : "extra records: no saved step is marked commits: true, so the browser users should create none.",
+    commits ? `extra records: about ${all} more real records (${base} without load + ${load} during it), on top of ${b.timeline.unit === "users" ? "the load" : `about ${ofLoad} from the load`} and 1 from the precheck.` : "extra records: no saved step is marked commits: true, so the browser users should create none.",
     calls === null ? `extra third-party calls: not known, the last validation did not count them. Every one of the about ${all} browser journeys calls the third-party services its steps use.` : `extra third-party calls: about ${calls * all} (${calls} per browser journey in the last validation), and up to ${calls * visits} more in the ${visits} first visits.`,
     `extra sign-ins: ${base ? `${Math.min(base, bo.browser_users)} before the load and ` : ""}${bo.browser_users} during it, one per browser user, again after 10 minutes. A refused sign-in is not tried again.`,
     ...(base < MIN_BASELINE || load < MIN_LOAD ? [`too few browser journeys to be sure of a slowdown: it needs at least ${MIN_BASELINE} without load (planned ${base}) and ${MIN_LOAD} during it (planned about ${load}). With fewer, the report says "could be chance".`] : []),

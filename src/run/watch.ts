@@ -1,16 +1,17 @@
 import { existsSync, statSync } from "node:fs";
 import { summarizeObservation, Tail } from "./runner.js";
 import { visitText } from "../browser/users.js";
-import { paths, readJson } from "../util/paths.js";
+import { paths, readJson, timestampId } from "../util/paths.js";
 
 const U = (e: any) => (e.unit === "users" ? " users" : "/min");
 
 /** One short line per event. This is what the agent sees in chat, so keep it compact. */
 export function formatEvent(e: any): string | null {
-  const time = String(e.at ?? "").slice(11, 19);
+  // Local time, like the run id and the tester's clock.
+  const time = e.at ? timestampId(new Date(e.at)).slice(9).replace(/(..)(..)(..)/, "$1:$2:$3") : "";
   switch (e.event) {
     case "run_start":
-      return `${time} RUN_START ${e.journey} ${e.test_type} | ${e.total_s}s${e.iterations ? ` max (${e.iterations} journeys)` : ""} | peak ${e.peak_per_min}${U(e)}${e.observed_journey ? ` | chrome follows ${e.observed_journey}` : ""} | phases ${e.phases
+      return `${time} RUN_START ${e.journey} ${e.test_type} | ${e.total_s}s${e.iterations ? ` max (${e.iterations} journeys)` : ""} | peak ${e.peak_per_min}${U(e)}${e.observed_journey ? ` | browser follows ${e.observed_journey}` : ""} | phases ${e.phases
         .map((p: any) => p.name)
         .join(",")} | observe ${e.observe_phases.join(",") || "none"}`;
     case "phase_start":

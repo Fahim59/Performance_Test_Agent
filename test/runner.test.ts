@@ -15,7 +15,7 @@ import { buildTimeline, expectedJourneys, resolveObservePhases, phaseAt, phasesR
 import { parseDuration } from "../src/util/duration.js";
 import { Stats } from "../src/run/stats.js";
 import { baselineJourneys, baselineTime, notARun, prepareBaseline, readBaseline, runBlocked, takeBaseline } from "../src/baseline.js";
-import { baselineCells, baselineGroups, baselineNotes, notableRows } from "../src/report/baseline.js";
+import { baselineCells, baselineGroups, baselineNotes, notableRows, takenAt } from "../src/report/baseline.js";
 import { writeChromePlan } from "../src/chrome/write.js";
 import { summarize, proposeVerdict, TOOLING, finalVerdict, stuckAt, type ReportData } from "../src/report/summarize.js";
 import { firstVisitTexts, visitorText, waits } from "../src/report/browser.js";
@@ -27,9 +27,9 @@ import { cleanUp, ourProcesses, type Proc } from "../src/browser/processes.js";
 import { judgeMachine, tooBusy } from "../src/browser/machine.js";
 import { browserEnv, startBrowserUsers } from "../src/browser/users.js";
 import { cleanOutput, firstVisit, firstVisitPlan, isGone, FILES_JS, PAGE_TEXT_JS, keepEvidence, redactor, runJourney, secretValues, signIn, signedInJs } from "../lib/browser-core.js";
-import { silenceMs, statusLine } from "../src/run/watch.js";
+import { formatEvent, silenceMs, statusLine } from "../src/run/watch.js";
 import { customerStatement, PART_MIN_PERCENT, SLOWER_MIN_MS, SLOWER_MIN_PERCENT, STATEMENT_TITLE } from "../src/report/statement.js";
-import { thresholdRow, renderSummaryHtml, splitCells, callCells, hasSplit } from "../src/report/summary.js";
+import { secs, thresholdRow, renderSummaryHtml, splitCells, callCells, hasSplit } from "../src/report/summary.js";
 import { renderTechnicalHtml } from "../src/report/technical.js";
 import { observationSentence, renderMarkdown } from "../src/report/render.js";
 import { parseLogLine, startK6, stopK6, freePort } from "../src/run/k6.js";
@@ -38,7 +38,7 @@ import { appHosts } from "../src/chrome/split.js";
 import { PAGE_PROPERTY, installJs } from "../src/chrome/page.js";
 import { estimateChromeTime, fitProblems } from "../src/chrome/fit.js";
 import { boundRanges, measuredTime, stepRange, stepTime } from "../src/chrome/duration.js";
-import { lintChromeSteps, lintK6Script, lintK6Warnings, loadBundle, loadChromeSteps, type Bundle } from "../src/validate.js";
+import { lintChromeSteps, lintK6Script, lintK6Warnings, loadBundle, loadChromeSteps, planLine, type Bundle } from "../src/validate.js";
 import { assembleObservation, keepScreenshot, readObservations } from "../src/chrome/observation.js";
 import { ChromeSteps } from "../src/schema/journey.js";
 
@@ -351,6 +351,13 @@ describe("verdict proposal", () => {
   it("shows a 100% success rule as 100%, not 1%", () => {
     expect(thresholdRow({ metric: "business_success", rule: "rate>=1", ok: true, actual: "" })[1]).toBe("At least 100%");
     expect(thresholdRow({ metric: "business_success", rule: "rate>=0.995", ok: true, actual: "" })[1]).toBe("At least 99.5%");
+  });
+  it("words fit any journey, and a fast answer is not shown as 0 s", () => {
+    expect(thresholdRow({ metric: "business_success", rule: "rate>=1", ok: true, actual: "" })[0]).toBe("Journeys completed correctly");
+    expect([0, 0.04, 1.46, 9.96, 10, 800].map(secs)).toEqual(["0 s", "under 0.1 ms", "1.5 ms", "10 ms", "0.01 s", "0.8 s"]);
+  });
+  it("live lines use the local time of the run id", () => {
+    expect(formatEvent({ event: "k6_error", at: new Date(2026, 0, 2, 3, 4, 5).toISOString(), message: "x" })).toBe("03:04:05 K6_ERROR x");
   });
   it("INCONCLUSIVE when k6 did not finish", () => {
     const d = base();
@@ -1085,6 +1092,11 @@ describe("end of a step and tab state", () => {
     expect(s.duration_range_ms[0]).toBeLessThanOrEqual(100);
     expect(s.duration_range_ms[1]).toBeGreaterThan(300);
   });
+  it("typing into a normal select box says what to do instead", async () => {
+    fakePage({ "#category": { tag: "SELECT" } }, () => "");
+    const o = await runChunks(buildChromePlan(ChromeSteps.parse({ journey: "demo", start_url: "{{base_url}}/create", stop_rule: "stop", success: { text: "x" }, steps: [{ id: "a", kind: "measured", do: "a", action: "type", selector: "#category", value: "Toys", expect_text: "x" }] }), "https://x.test", 2, 50));
+    expect(o.steps[0].error).toBe("#category is a normal select box, which type cannot fill: use action none with capture_js, see Widget patterns in .claude/agents/journey-preparation.md");
+  });
   it("the last step ends when the final result is there, so a wait for it is in the step's time", async () => {
     const final = (max: string) => buildChromePlan(ChromeSteps.parse({ journey: "demo", start_url: "{{base_url}}/create", stop_rule: "stop", success: { text: "Order saved" }, steps: [{ id: "a", kind: "measured", do: "a", action: "click", selector: "#a", expect_text: "Done", max_wait: max }] }), "https://x.test", 2, 50);
     let text = "";
@@ -1105,7 +1117,7 @@ describe("end of a step and tab state", () => {
     const d = { run_id: "none", verdict_proposal: { verdict: "PASS", reasons: [] }, observations: { list: [o([heavy])], skipped: [], planned_phases: ["steady"] }, baseline: { list: [o([light])] } } as any;
     const text = customerStatement(d);
     expect(text).not.toMatch(/slower during load/);
-    expect(text).toContain("A could not be compared, because its time is a range");
+    expect(text).toContain("A could not be compared, because its exact time is not known");
     expect(baselineGroups(d)[0].rows[0]).toMatchObject({ diff_ms: null, ratio: null });
   });
   it("records that the tab was visible", async () => expect((await step((show) => show())).tab_visible).toBe(true));
@@ -1496,7 +1508,7 @@ describe("customer statement at the top of the report", () => {
     expect(say(null, [obs([st("save", 90)])])).toContain(`with 0.09 s (Steady)${end}.`); // too short to name a part
     // Older runs have no split, and page opens without an exact time.
     const old = { duration_ms: 800, app_api_ms: undefined, third_party_ms: undefined, other_ms: undefined, tab_visible: undefined };
-    expect(say(null, [obs([st("open", 0, 0, 0, { ...old, duration_ms: 850, t_end_source: "navigation_timing" }), st("save", 0, 0, 0, old)])])).toBe(`The slowest measured step during load was Save with 0.8 s (Steady); where its time went is not known${end}; Open may have been slower, because its time is a range.`);
+    expect(say(null, [obs([st("open", 0, 0, 0, { ...old, duration_ms: 850, t_end_source: "navigation_timing" }), st("save", 0, 0, 0, old)])])).toBe(`The slowest measured step during load was Save with 0.8 s (Steady); where its time went is not known${end}; Open may have been slower, because its exact time is not known.`);
     expect(say(null, [obs([st("open", 0, 0, 0, range)])])).toMatch(/^The customer could finish during load, but no step has an exact time\./);
   });
   it("4. slower: only from the limits up, both of them, and the largest increase among those that reach both", () => {
@@ -1533,12 +1545,12 @@ describe("customer statement at the top of the report", () => {
   });
   it("says which step could not be compared, and why", () => {
     const with2 = (b: S, l: S) => say([[st("save", 500), { ...st("open", 1), ...b }]], [obs([st("save", 550), { ...st("open", 1), ...l }])]);
-    expect(with2(range, {})).toContain("Open could not be compared, because its time is a range.");
-    expect(with2({}, range)).toContain("Open could not be compared, because its time is a range.");
+    expect(with2(range, {})).toContain("Open could not be compared, because its exact time is not known.");
+    expect(with2({}, range)).toContain("Open could not be compared, because its exact time is not known.");
     expect(with2({ tab_visible: false }, {})).toContain("because the tab was in the background");
     expect(with2({ result: "timeout" }, {})).toContain("because it failed without load");
     expect(with2({}, { start_phase: "after_test", end_phase: "after_test" })).toContain("it did not run both with and without load");
-    expect(say([[st("open", 0, 0, 0, range)]], [obs([st("open", 500)])])).toBe("It is not known whether the customer waited longer during load than without load. Open could not be compared, because its time is a range.");
+    expect(say([[st("open", 0, 0, 0, range)]], [obs([st("open", 500)])])).toBe("It is not known whether the customer waited longer during load than without load. Open could not be compared, because its exact time is not known.");
   });
   it("several observed phases: the worst one is named, a phase without a journey is mentioned", () => {
     const base = [[st("save", 500)]];
@@ -1867,7 +1879,7 @@ describe("baseline without load", () => {
     expect(md).toContain("| fill | 10 ms | 60 ms | +50 ms | - | - | - |"); // 6x, but only 50 ms
     for (const t of [md, renderSummaryHtml(d), renderTechnicalHtml(d)]) {
       expect(t).toContain("slower during load");
-      expect(t).toContain("Without load: single sample, taken 2026-01-01T10:05:00.000Z, about 5 min before the load started.");
+      expect(t).toContain(`Without load: single sample, taken ${takenAt("2026-01-01T10:05:00.000Z")}, about 5 min before the load started.`);
       expect(t).toContain("During load (steady): single sample.");
       expect(t).toContain("a cold cache can make it look slower");
       expect(t).not.toMatch(/load caused|caused by|because of the load/i);
@@ -2210,13 +2222,16 @@ describe("k6 browser users", () => {
     const w = bundle().b.warnings.join("\n");
     expect(w).toMatch(/3 hidden Chromes driven by k6.*about 12 during the load, after 3 without load/);
     expect(w).toContain("baseline time: up to 55s longer");
-    expect(w).toContain("extra records: about 15 more real records (3 without load + 12 during it)");
+    expect(w).toContain("extra records: about 15 more real records (3 without load + 12 during it), on top of about ");
+    // Only the sign-in nobody approved yet needs attention; the other six lines are normal facts.
+    expect(bundle().b.warnings.map(planLine).filter((x) => !x.startsWith("NOTE"))).toEqual([expect.stringMatching(/^WARN  browser sign-in NOT READY/)]);
     expect(w).toContain("extra third-party calls: about 45 (3 per browser journey");
     expect(w).toContain("extra sign-ins: 3 before the load and 3 during it, one per browser user, again after 10 minutes");
     expect(w).not.toMatch(/Chrome tab:|could be chance/);
     put(paths.journeyValidation("bu"), "{}");
     const small = bundle({ load: "{ journeys_per_minute: 30, duration: 2m }", bo: "{ driver: k6_browser, browser_users: 1, baseline_journeys: 1 }" }).b.warnings.join("\n");
     expect(small).toContain("could be chance");
+    expect(planLine(small.split("\n").find((x) => x.includes("could be chance"))!)).toMatch(/^WARN/);
     expect(small).toContain("extra third-party calls: not known");
   });
   it("a new load profile uses 3 k6 browser users; the other types and a profile without the line stay on Claude in Chrome", () => {

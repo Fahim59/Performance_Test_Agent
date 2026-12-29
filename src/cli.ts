@@ -2,7 +2,7 @@
 import { stepTime } from "./chrome/duration.js";
 import { existsSync, copyFileSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
-import { loadBundle, loadJourneyRecord, loadChromeSteps, lintK6Script, lintK6Warnings, lintChromeSteps, estimatedPeakRate } from "./validate.js";
+import { loadBundle, loadJourneyRecord, loadChromeSteps, lintK6Script, lintK6Warnings, lintChromeSteps, estimatedPeakRate, planLine } from "./validate.js";
 import { TEST_TYPES, profileName, observedJourney } from "./schema/profile.js";
 import { unitLabel } from "./phases.js";
 import { toK6Options } from "./mapping/k6.js";
@@ -205,7 +205,7 @@ async function main() {
           ? `Load counted as reached when active virtual users >= ${p.load_tolerance.min_achieved_percent}% of target${tl.iterations ? " and all planned journeys were started" : ""}.`
           : `Load counted as reached when >= ${p.load_tolerance.min_achieved_percent}% of target and <= ${p.load_tolerance.max_dropped_percent}% dropped.`,
       );
-      for (const w of b.warnings) console.log(`WARN ${w}`);
+      for (const w of b.warnings) console.log(planLine(w));
       return;
     }
     case "plan": {
@@ -219,11 +219,15 @@ async function main() {
       const rec = loadJourneyRecord(j);
       if (!rec.ok) problems.push(rec.report);
       else if (!rec.value.approval) problems.push("journey record not approved by a human yet (approval: null)");
+      if (!problems.length && !existsSync(paths.journeyChrome(j)) && !existsSync(paths.journeyK6(j))) {
+        console.log(`OK  journey ${j}: record valid and approved. Not prepared yet. NEXT: /prepare_journey ${j} --project ${project} writes chrome.md and k6.js`);
+        return;
+      }
       const cs = loadChromeSteps(j);
       if (!cs.ok) problems.push(cs.report);
       const cl = cs.ok ? lintChromeSteps(cs.value, rec.ok ? rec.value : null) : { errors: [], warnings: [] };
       problems.push(...cl.errors.map((e) => `${paths.journeyChrome(j)}: ${e}`));
-      problems.push(...lintK6Script(j).map((p) => `${paths.journeyK6(j)}: ${p}`));
+      problems.push(...lintK6Script(j).map((p) => (p.startsWith("missing ") ? p : `${paths.journeyK6(j)}: ${p}`)));
       for (const w of [...cl.warnings, ...lintK6Warnings(j)]) console.log(`WARN  ${w}`);
       if (problems.length) fail(`Journey "${j}" has problems:\n  - ${problems.join("\n  - ")}`, 2);
       console.log(`OK  journey ${j}: record approved, ${cs.ok ? cs.value.steps.length : 0} Chrome steps, k6 script lint clean`);
@@ -353,7 +357,7 @@ async function main() {
       const inputs = precheckInputs(profileArg(args[0]), b);
       const lines = await precheck(b, runId);
       for (const l of lines) console.log(`${l.ok ? "PASS" : "FAIL"}  ${l.name.padEnd(24)} ${l.detail}`);
-      for (const w of b.warnings) console.log(`WARN  ${w}`);
+      for (const w of b.warnings) console.log(planLine(w));
       const ok = lines.every((l) => l.ok);
       ensureDir(paths.run(runId));
       writeJson(paths.runFile(runId, "precheck.json"), { passed: ok, checked_at: new Date().toISOString(), inputs, checks: lines });

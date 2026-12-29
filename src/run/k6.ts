@@ -7,7 +7,8 @@ import { secretNames, type Environment } from "../schema/environment.js";
 import type { K6Options } from "../mapping/k6.js";
 
 export function k6Available(): { ok: boolean; version?: string } {
-  const r = spawnSync("k6", ["version"], { encoding: "utf8", shell: process.platform === "win32" });
+  // One command line: Node 24+ prints a security warning for a shell with separate arguments.
+  const r = spawnSync("k6 version", { encoding: "utf8", shell: true });
   if (r.status !== 0) return { ok: false };
   return { ok: true, version: r.stdout.trim().split("\n")[0] };
 }

@@ -157,6 +157,8 @@ export function notableRows(g: BaselineGroup): BaselineRow[] {
   return g.rows.filter((r) => r.kind === "measured" && r.load.text !== "-" && (hidden(r) ? slow(r.base) || slow(r.load) : r.diff_ms === null || Math.abs(r.diff_ms) >= MIN_CHANGE_MS || Math.max(r.base.ms!, r.load.ms!) >= 300));
 }
 
+/** The tester's own date and time, not UTC. */
+export const takenAt = (iso: string) => new Date(iso).toLocaleString("en-GB", { dateStyle: "long", timeStyle: "short" });
 const samples = (n: number) => (n === 1 ? "single sample" : `median of ${n} journeys`);
 
 /** Plain sentences that belong with the tables, or say why there is no table. Empty for runs that need no baseline. */
@@ -166,7 +168,7 @@ export function baselineNotes(d: ReportData): string[] {
   if (b.problem) return [`There is no comparison with a time without load: ${b.problem}. So this report cannot say how much slower the screen was during load.`];
   const groups = baselineGroups(d);
   const min = d.t0 && b.taken_at ? Math.round((Date.parse(d.t0) - Date.parse(b.taken_at)) / 60000) : null;
-  const out = [`Without load: ${samples(b.list.length)}, taken ${b.taken_at ?? "at an unknown time"}${min === null ? "" : `, about ${min} min before the load started`}.`];
+  const out = [`Without load: ${samples(b.list.length)}, taken ${b.taken_at ? takenAt(b.taken_at) : "at an unknown time"}${min === null ? "" : `, about ${min} min before the load started`}.`];
   if (b.incomplete) out.push(`The baseline was not complete: ${b.incomplete}.`);
   for (const g of groups) {
     // Journeys can end a step in another phase, so the rows of one table need not have the same number of samples.

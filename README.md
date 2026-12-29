@@ -184,8 +184,16 @@ own names. Use letters, digits, `_` and `-` for the project, and lowercase lette
    ```
    This creates `projects/shop/` with an environment file, an `.env` file and empty folders. It never changes an
    existing project.
-2. Fill in `projects/shop/environments/shop.yaml` ([section 2.3](#23-per-website-environment)). Change `name` to
-   `shop`. If the site needs no login or other secrets, set `required_env_vars: []`.
+2. Fill in `projects/shop/environments/shop.yaml`. The new file holds example values, so set every line of this table
+   ([section 2.3](#23-per-website-environment) shows a full example):
+
+   | Line | What to write |
+   |---|---|
+   | `name` | `shop`, the same as the file name |
+   | `base_url` | the address of the website |
+   | `health_check` | a page that answers without a login, and the status it answers with |
+   | `max_journeys_per_minute` | the safety cap. Ask the owner of the website; `120` is only an example |
+   | `required_env_vars` | the names of the secrets. If the site needs no login or other secrets: `[]` |
 3. Put the secret values in `projects/shop/.env`. Never type them in the chat.
 4. If the site needs a login, log in to it in Chrome yourself. The AI never types credentials.
 5. In Claude Code, run these commands one at a time:
@@ -239,7 +247,10 @@ This example is the Acme file:
 **Why two health checks?** Acme's frontend and backend run on different hosts. A single-page app
 answers 200 for every page, even when its backend is down, so the backend is checked too: `url` uses the
 `API_BASE_URL` variable, and any cheap request the backend itself answers will do.
-Prefer a real health endpoint (for example `/health` returning 200) if the backend team can add one.
+Prefer a real health endpoint (for example `/health` returning 200). Ask the developers for its address. If there is none, use
+the sign-in page. To see which status an address answers with: `curl -s -o NUL -w "%{http_code}" <address>` (on Mac and Linux
+`/dev/null` instead of `NUL`).
+One check or several: the new file has one check, without the `-`. For several, write a list with `-` as above.
 Every check must pass, or nothing starts.
 
 **Secrets (passwords, API keys) never go in this file.**
@@ -336,7 +347,8 @@ What happens:
    - `journeys/item_creation/browser-login.js`: how the k6 browser users of a load test sign in. **You read and approve it**
      (see [10.2](#k6-browser-users-the-default-in-new-load-profiles))
 2. **Dry run in Chrome**: the saved browser steps run up to, but not including, the step that saves data
-   (marked `commits: true`). Every step runs, even after a failure, so one dry run shows every broken
+   (marked `commits: true`). You do not need to click Claude's tab here: "tab was in the background" concerns only times, and
+   nothing is timed in this step. Every step runs, even after a failure, so one dry run shows every broken
    selector. Nothing is saved. The AI fixes failing steps and dry-runs again (max 3 times).
 3. The journey runs **once through the API** and **once in Chrome**. This creates one real item each.
 4. Both must meet the success condition:
@@ -453,7 +465,10 @@ Phases:
   steady              30s - 5m30s  30/min  <- 3 k6 browser users, about 12 journeys
 Thresholds: response_time {"p95_ms":800,"p99_ms":1500}, business_success >= 99%, http errors <= 1%
 Load counted as reached when >= 90% of target and <= 5% dropped.
+NOTE  extra records: about 15 more real records (3 without load + 12 during it), on top of about 158 from the load and 1 from the precheck.
 ```
+Lines with `NOTE` are normal facts about this test. Lines with `WARN` need your attention.
+
 When it looks right, choose **Start test**.
 
 ---
@@ -737,7 +752,19 @@ page in the background, so the report marks such a step "tab was in the backgrou
 The verdict does not change.
 
 ### 11.3 Live lines
-Claude shows short lines in chat while the test runs:
+Claude shows short lines in chat while the test runs. The times are your computer's local time. With the k6 browser users:
+```
+23:06:51 RUN_START item_creation load | 330s | peak 30/min | browser follows item_creation | phases warmup,steady | observe steady
+23:06:55 BROWSER_FIRST_VISIT user 1 | start page 2.1 s, all steps 6.4 s, 900 KB downloaded
+23:07:00 PHASE_START warmup | target 0->30/min | 30s
+23:07:30 PHASE_START steady | target 30/min | 300s
+23:08:03 BROWSER_USERS_START phase=steady | 3 k6 browser users | 13 journeys planned
+23:08:14 BROWSER_JOURNEY steady-01 user 1 | finished
+23:12:20 BROWSER_USERS_END finished | 13/13 started, 0 skipped
+23:12:30 PHASE_END steady | LOAD_REACHED 100% (150/150) dropped 0% | p95 377ms | biz fails 0/150
+23:12:30 RUN_END state=finished k6_exit=0 thresholds_passed=true load_reached_all=true
+```
+With Claude in Chrome:
 ```
 23:04:53 PHASE_START warmup | target 0->30/min | 30s
 23:05:23 PHASE_START steady | target 30/min | 300s
@@ -750,7 +777,14 @@ Claude shows short lines in chat while the test runs:
 | Line | Meaning |
 |---|---|
 | `PHASE_START` | a new phase began, with its target |
-| `OBSERVE_NOW` | the load is reached; Chrome now does the journey once as a real user |
+| `BROWSER_FIRST_VISIT` | a browser user made its first visit, which is not measured ([why](#k6-browser-users-the-default-in-new-load-profiles)) |
+| `LOAD_NOT_STARTED` | a first visit failed, so no load was sent. The line says why |
+| `BROWSER_USERS_START` | the k6 browser users start their journeys |
+| `BROWSER_JOURNEY` | one browser journey ended: `finished`, or `NOT FINISHED` with the reason |
+| `BROWSER_SKIP` | a journey was left out, because the one before took longer than a minute |
+| `BROWSER_USERS_END` | how many browser journeys started and how many were left out |
+| `BROWSER_ERROR` | an error from the browser users |
+| `OBSERVE_NOW` | Claude in Chrome only: the load is reached; Chrome now does the journey once as a real user |
 | `OBSERVATION_SKIPPED` | the load was not reached, so Chrome was not opened for this phase |
 | `LIVE` | last 30 seconds: target vs actual load, p95, failures, Chrome step |
 | `PHASE_END` | phase result: `LOAD_REACHED`, `LOAD_NOT_REACHED`, or `INTERRUPTED` when the run ended inside the phase |
@@ -784,7 +818,7 @@ reports/item_creation/item_creation-load-<date>-<time>/technical.html
 ### 12.1 Report sections
 | Section | What it tells you |
 |---|---|
-| Header | load model, which journey Chrome followed, run time, **proposed verdict** |
+| Header | load model, which journey the browser followed, run time, **proposed verdict** |
 | What did the customer feel? | under the verdict, at most two sentences by fixed rules: did the customer get stuck, which step was slower during load, and where the extra time went. A step counts as slower from +300 ms and +20%. It never changes the verdict |
 | 1. Was the target load achieved? | per phase: target vs actual. Mixed tests add one row per journey. Charts. |
 | 2. Thresholds | every rule you set, marked pass or **FAIL** |
@@ -890,6 +924,7 @@ The repository forces LF line endings (`.gitattributes`). Do not change this. On
 | `browser_observation.observe_during has unknown phase(s)` | wrong phase name | use a name listed in the plan |
 | `OBSERVATION_SKIPPED ... load_not_reached` | k6 could not reach the target | see report section 1; often too few k6 users (`virtual_users.max`) or a slow site |
 | `run ... has no usable baseline: ...` | the Chrome journey without load is missing, failed, or belongs to another precheck | take it with `baseline`, or tell Claude to start without one |
+| `... is a normal select box, which type cannot fill` | the saved browser steps cannot type into a normal HTML select box | run `/prepare_journey` again and show the AI this message: `.claude/agents/journey-preparation.md` has the step to use |
 | `test data exhausted` | not enough CSV rows for unique data | add rows to `data/<journey>.csv` |
 | Chrome observation incomplete, cause "tooling" | the browser extension failed, not the website | reconnect Claude in Chrome; rerun if you decide to |
 
