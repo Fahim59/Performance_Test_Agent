@@ -32,6 +32,9 @@ Small problems that are known and not fixed. As far as we know, none of them giv
   gets a note in the report.
 - The list of files still loading (page text of a failure) names scripts, stylesheets and pictures of the page. A call that a script has
   open, and a file that another file asks for, is not in it. Low.
+- During load a user's first journey comes later than a minute after its first visit (warm-up and settling). Later ones have the same wait as without
+  load, and the report compares medians. With very few journeys during load the waits can differ; the report then warns.
+- When the waits differ, only third-party time is set apart. Time of the app itself is still compared, although its connections can be closed too. Low.
 - The first visits call third-party services too, as far as their steps do. Low.
 - The downloaded size counts only hosts that tell the page about it: the site itself always does, an API or a map on another host often does not. Low.
 - Cookies, localStorage, sessionStorage and IndexedDB are removed between the journeys of a user. Not removed: service workers and their

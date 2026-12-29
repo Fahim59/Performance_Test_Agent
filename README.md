@@ -635,7 +635,8 @@ The runner then starts hidden Chromes itself, with a temporary profile, never yo
 `chrome.md`, first without load and then during it. You click nothing. The report shows the median, the slowest and the number of journeys, and one
 journey that cannot finish means FAIL. The users are returning customers: before the baseline and again before the load, each one does the steps
 before the one that creates data (`commits: true`) once, signed in, and keeps its browser cache; cookies and stored data are removed between its journeys. The time of that first visit is
-reported apart. If a first visit fails, no load is sent. It calls a step slower only with at least 3 good journeys without load and 5 during it.
+reported apart. If a first visit fails, no load is sent. Without load each user waits as long before its journey as during load, about a minute, which makes
+the baseline up to 55 s longer. When the waits still differ clearly, the report warns and names no slowdown for third-party time. It calls a step slower only with at least 3 good journeys without load and 5 during it.
 
 - They need `journeys/<journey>/browser-login.js`, which tells them how to sign in. The AI writes it; you read it and approve it with
   `npm run perf -- approve-browser-login <journey> --by <name> --project <project>`. Passwords stay in `.env`.

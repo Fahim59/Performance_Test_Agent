@@ -376,7 +376,7 @@ async function main() {
       const commits = plan.steps.some((s) => s.commits);
       console.log(`Baseline plan: ${paths.runFile(id, "chrome-plan.json")} (${plan.steps.length} steps, no load${commits ? ", each journey creates one real record" : ""})`);
       if (isK6Browser(b.profile)) {
-        console.log(`The k6 browser users do their first visit, one after the other, then ${baselineJourneys(b.profile)} journeys without load...`);
+        console.log(`The k6 browser users do their first visit, one after the other, then ${baselineJourneys(b.profile)} journeys without load. Each user waits about a minute before its journey, as during load...`);
         const r = await takeBaseline(b, runId);
         for (const v of r.first_visits ?? []) console.log(`  first visit of user ${v.user}: ${visitText(v)}`);
         for (const v of r.first_visits ?? []) if (v.error) console.log(`  page text and picture, if the page answered: ${paths.runFile(baselineId(runId), "observations")} (first-visit-${v.user}.*)`);

@@ -1,3 +1,4 @@
+import { existsSync, readFileSync } from "node:fs";
 import { MIN_BASELINE, MIN_LOAD } from "../browser/pace.js";
 import { BUSY_AVG_PERCENT, BUSY_PEAK_PERCENT, BUSY_PEAK_SHARE, tooBusy, type Machine } from "../browser/machine.js";
 import { sizeText, type BrowserUsersResult, type FirstVisit } from "../browser/users.js";
@@ -24,6 +25,17 @@ export interface BrowserUsersData {
   baseline: { machine: Machine | null; web_vitals: BrowserUsersResult["web_vitals"]; first_visits?: FirstVisit[] } | null;
 }
 
+/** Runs from before the times of a first visit were saved: the log says when it was over, to the second. */
+function withEnd(folder: string, visits: FirstVisit[]): FirstVisit[] {
+  if (visits.every((v) => v.ended_at_ms) || !existsSync(paths.runFile(folder, "browser.log"))) return visits;
+  const at = new Map<number, number>();
+  for (const line of readFileSync(paths.runFile(folder, "browser.log"), "utf8").split("\n")) {
+    if (!line.includes('PERF_BROWSER {\\"ev\\":\\"visit\\"')) continue;
+    try { const j = JSON.parse(line); at.set(JSON.parse(j.msg.slice(13)).user, Date.parse(j.time)); } catch { /* not a whole line */ }
+  }
+  return visits.map((v) => (at.has(v.user) ? { ended_at_ms: at.get(v.user), ...v } : v));
+}
+
 export function browserUsersOf(runId: string, profile: any, saved: number): BrowserUsersData | undefined {
   const bo = profile.browser_observation;
   if (!bo?.enabled || bo.driver !== "k6_browser") return undefined;
@@ -33,8 +45,8 @@ export function browserUsersOf(runId: string, profile: any, saved: number): Brow
     users: bo.browser_users, planned: r?.planned ?? 0, started: r?.started ?? 0, skipped: r?.skipped.length ?? 0, not_started: r?.not_started ?? 0,
     lost: r ? Math.max(r.lost ?? 0, r.started - saved) : saved ? 1 : 0,
     error: r ? r.error : saved ? "the record of the browser users is missing" : "the browser users did not run", machine: r?.machine ?? null, web_vitals: r?.web_vitals ?? {},
-    ...(r?.first_visits ? { first_visits: r.first_visits } : {}),
-    baseline: b ? { machine: b.machine, web_vitals: b.web_vitals, ...(b.first_visits ? { first_visits: b.first_visits } : {}) } : null,
+    ...(r?.first_visits ? { first_visits: withEnd(runId, r.first_visits) } : {}),
+    baseline: b ? { machine: b.machine, web_vitals: b.web_vitals, ...(b.first_visits ? { first_visits: withEnd(baselineId(runId), b.first_visits) } : {}) } : null,
   };
 }
 
@@ -43,6 +55,31 @@ const busy = (m: Machine | null | undefined, when: string) => (m && tooBusy(m) ?
 /** Why the times during load cannot be trusted, or null. */
 export const busyInLoad = (d: ReportData): string | null => busy(d.browser_users?.machine, "during the load");
 export const busyInBaseline = (d: ReportData): string | null => busy(d.browser_users?.baseline?.machine, "while the times without load were taken");
+
+/** From this difference on, the browser users did not wait equally long: a server may have closed a connection on one side only. */
+const UNEVEN_WAIT_MS = 5000;
+/** Per journey: how long its user had not done the same step (median of its steps), since its journey or first visit before. */
+export function waits(list: Pick<Observation, "steps" | "user">[], visits: FirstVisit[] | undefined): number[] {
+  const before = new Map((visits ?? []).filter((v) => v.ended_at_ms).map((v) => [v.user, { ended: v.ended ?? {}, over: v.ended_at_ms! }]));
+  const out: number[] = [];
+  const time = (o: Pick<Observation, "steps">) => (o.steps ?? []).flatMap((s) => (s.started_at_ms && s.ended_at_ms ? [{ id: s.id, from: s.started_at_ms, to: s.ended_at_ms }] : []));
+  for (const { o, t } of list.map((o) => ({ o, t: time(o) })).filter((x) => x.t.length).sort((a, b) => a.t[0].from - b.t[0].from)) {
+    const was = before.get(o.user!);
+    if (was) out.push(median(t.map((s) => s.from - (was.ended[s.id] ?? was.over))));
+    before.set(o.user!, { ended: Object.fromEntries(t.map((s) => [s.id, s.to])), over: t.at(-1)!.to });
+  }
+  return out;
+}
+/** The usual wait on both sides when they differ clearly, or null. Only for users that keep their browser: others open every connection anew. */
+export function unevenWaits(d: ReportData): { base: number; load: number } | null {
+  const b = d.browser_users;
+  if (!b?.first_visits || !d.baseline) return null;
+  const [x, y] = [waits(d.baseline.list, b.baseline?.first_visits), waits(inLoadJourneys(d), b.first_visits)];
+  if (!x.length || !y.length) return null;
+  const [base, load] = [median(x), median(y)];
+  return Math.abs(base - load) > UNEVEN_WAIT_MS ? { base, load } : null;
+}
+export const waitText = (w: { base: number; load: number }): string => `the browser users had waited about ${Math.round(w.base / 1000)} s before a journey without load, but about ${Math.round(w.load / 1000)} s during load, so a connection may have been closed on one side only`;
 
 /** The browser or its tab went away: that says nothing about the site, so it is no FAIL. It is no PASS either: that customer's result is not known. */
 export const browserGone = (o: Observation): boolean => o.failure_cause === "tooling" && o.browser_gone === true && !finished(o);

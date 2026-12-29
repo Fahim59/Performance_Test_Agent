@@ -30,6 +30,10 @@ export interface FirstVisit {
   /** Downloaded from hosts that tell it. */
   kb: number | null;
   error: string | null;
+  /** When the start page was ready, when each step ended, and when the visit was over. Missing in older runs. */
+  ready_at_ms?: number;
+  ended?: Record<string, number>;
+  ended_at_ms?: number;
 }
 
 export interface BrowserUsersResult {
@@ -59,6 +63,7 @@ export interface BrowserUsers {
   ready: Promise<string | null>;
   /** Start the journeys now. */
   go: (starts: Start[]) => void;
+  visits: FirstVisit[];
   done: Promise<BrowserUsersResult>;
   /** End now. `why` is written into the journeys that were still running. */
   stop: (why: string) => void;
@@ -72,6 +77,8 @@ export interface BrowserUsersOptions {
   env: Environment;
   users: number;
   phase: string;
+  /** At least this long from one first visit's start to the next: users that start their journeys at different moments. */
+  visit_every_s?: number;
   /** k6 ends the users this many seconds after the time for the first visits, whatever happens. */
   max_s: number;
   emit?: (event: string, data: Record<string, unknown>) => void;
@@ -121,7 +128,17 @@ export async function startBrowserUsers(o: BrowserUsersOptions): Promise<Browser
   let go: { t0_ms: number; starts: Start[] } | null = null;
   const visitError = () => { const v = visits.find((x) => x.error); return v ? `the first visit of user ${v.user} did not work: ${v.error}` : null; };
   // After a failed first visit nobody else gets a turn: a second refused sign-in could lock the account.
-  const gate: Server = createServer((q, r) => r.end(JSON.stringify({ visit: !visitError() && Number(q.url!.slice(1)) <= visits.length + 1, go })));
+  let turn = 0, turnAt = 0;
+  const mayVisit = (user: number) => {
+    if (visitError() || user > visits.length + 1) return false;
+    if (user > turn) {
+      if (Date.now() - turnAt < (o.visit_every_s ?? 0) * 1000) return false;
+      turn = user;
+      turnAt = Date.now();
+    }
+    return true;
+  };
+  const gate: Server = createServer((q, r) => r.end(JSON.stringify({ visit: mayVisit(Number(q.url!.slice(1))), go })));
   await new Promise<void>((res, rej) => gate.once("error", rej).listen(0, "127.0.0.1", () => res()));
   const config = { users: o.users, gate: `http://127.0.0.1:${(gate.address() as AddressInfo).port}`, max_s: o.max_s + VISIT_MAX_S * o.users, env: [...Object.keys(variables), ...o.env.required_env_vars], secret_env: secrets, shots: slash(observations), summary: slash(file("browser-summary.json")) };
 
@@ -166,8 +183,8 @@ export async function startBrowserUsers(o: BrowserUsersOptions): Promise<Browser
   const onEvent = (e: any) => {
     if (e.ev === "visit") {
       const v: FirstVisit = { user: e.user, ms: e.ms ?? null, at_most: !!e.at_most, total_ms: e.total_ms ?? null, kb: e.kb ?? null, error: e.error ? hide(e.error) : null };
-      visits.push(v);
       emit("browser_first_visit", { ...v });
+      visits.push({ ...v, ...(e.ready_at_ms ? { ready_at_ms: e.ready_at_ms, ended: e.ended ?? {} } : {}), ended_at_ms: Date.now() });
       if (v.error) stop(visitError()!);
       else if (visits.length === o.users) visited();
     } else if (e.ev === "start") open.set(e.id, { user: e.user, outputs: [] }), started++;
@@ -249,6 +266,7 @@ export async function startBrowserUsers(o: BrowserUsersOptions): Promise<Browser
       machine = sampleMachine();
       go = { t0_ms: Date.now(), starts };
     },
+    visits,
     done,
     stop,
     live: () => !go ? `k6 browser: ${visits.length} of ${o.users} first visits done` : `k6 browser: ${open.size} running, ${finished} done${skipped.length ? `, ${skipped.length} skipped` : ""}, ${go.starts.length} planned`,

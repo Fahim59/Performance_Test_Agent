@@ -34,7 +34,8 @@ The last line says whether a baseline comes next. No `NEXT: baseline` line (Chro
 ### Baseline: the same Chrome journey without load
 So the report can say how much slower each step was during load. It never changes the verdict.
 1. `npm run -s perf -- baseline projects/<project>/profiles/<j>/<type>.yaml --run-id <id> --project <project>`
-   With `driver: k6_browser` this command does the journeys itself, in hidden browsers (Bash `timeout: 600000`). Skip 2: no
+   With `driver: k6_browser` this command does the journeys itself, in hidden browsers (Bash `timeout: 600000`). It looks idle for
+   about a minute after the first visits: the users wait as long as between two journeys during load. Skip 2: no
    observer and nothing to click.
 2. Spawn the `chrome-observer` agent with the prompt values it prints (`run_id=<id>-baseline obs_id=baseline-1
    phase=baseline journeys=<n> mode=baseline`) and wait until it has finished. k6 must not run yet.

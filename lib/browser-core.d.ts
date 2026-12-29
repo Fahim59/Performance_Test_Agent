@@ -23,7 +23,7 @@ export const FILES_JS: string;
 export const FIRST_PAGE_MS: number;
 export function keepEvidence(o: { page: Pick<Page, "evaluate">; opening?: boolean; hide: Redactor; text: (t: string) => void; picture: () => Promise<unknown>; timers: Timers }): Promise<boolean>;
 export function firstVisitPlan(plan: Plan): Plan;
-export function firstVisit(o: { page: Page; plan: Plan; idle: () => Promise<unknown>; shot?: (id: string, opening?: boolean) => Promise<void> | void; connected: () => boolean; timers: Timers; guardMs?: number }): Promise<{ error: string | null; ms?: number | null; at_most?: boolean; total_ms?: number; kb?: number }>;
+export function firstVisit(o: { page: Page; plan: Plan; idle: () => Promise<unknown>; shot?: (id: string, opening?: boolean) => Promise<void> | void; connected: () => boolean; timers: Timers; guardMs?: number }): Promise<{ error: string | null; ready_at_ms?: number; ended?: Record<string, number>; ms?: number | null; at_most?: boolean; total_ms?: number; kb?: number }>;
 export function runJourney(o: {
   page: Page;
   plan: Plan;

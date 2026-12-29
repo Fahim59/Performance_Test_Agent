@@ -1,8 +1,8 @@
 import { BACKGROUND, inBackground, leastMs, mostMs, stepRange, stepTime, timeText } from "../chrome/duration.js";
 import { MIN_SPLIT_MS, hasSplit, human } from "./summary.js";
 import { MIN_BASELINE, MIN_LOAD } from "../browser/pace.js";
-import { busyInBaseline, busyInLoad, visitorText } from "./browser.js";
-import { SLOWER_MIN_MS, SLOWER_MIN_PERCENT } from "./statement.js";
+import { busyInBaseline, busyInLoad, unevenWaits, visitorText, waitText } from "./browser.js";
+import { SLOWER_MIN_MS, SLOWER_MIN_PERCENT, isSlower } from "./statement.js";
 import { TOOLING, phasesOf, type Observation, type ObservationStep, type ReportData } from "./summarize.js";
 
 /**
@@ -43,6 +43,8 @@ export interface BaselineRow {
   load: Side;
   diff_ms: number | null;
   ratio: number | null;
+  /** Slower, but only in third-party time, after waits that differed: that may be a closed connection, so it is no slowdown. */
+  uneven?: true;
 }
 
 export interface BaselineGroup {
@@ -120,6 +122,7 @@ export function baselineGroups(d: ReportData, fmt: Fmt = (ms) => `${ms} ms`): Ba
   const sideOf = d.browser_users ? manySide : side;
   // On a machine that was too busy the times show the machine, not the system: nothing is compared.
   const unreliable = busyInLoad(d) !== null || busyInBaseline(d) !== null;
+  const waited = unevenWaits(d);
   const key = (s: ObservationStep) => phasesOf(s).join(" and ");
   const ran = inLoad.flat();
   return [...new Set(ran.map(key))].map((phase, i) => {
@@ -131,7 +134,9 @@ export function baselineGroups(d: ReportData, fmt: Fmt = (ms) => `${ms} ms`): Ba
       const l = sideOf(here.filter((s) => s.id === id), fmt);
       if (unreliable) b.app = l.app = "-";
       const diff = unreliable || b.ms === null || l.ms === null ? null : l.ms - b.ms;
-      return { id, kind, base: b, load: l, diff_ms: diff, ratio: diff !== null && Math.abs(diff) >= MIN_CHANGE_MS && b.ms! > 0 ? Math.round((l.ms! / b.ms!) * 10) / 10 : null };
+      const third = b.parts && l.parts ? l.parts.third - b.parts.third : 0;
+      const uneven = waited !== null && diff !== null && diff >= MIN_CHANGE_MS && third > 0 && !isSlower(b.ms!, diff - third);
+      return { id, kind, base: b, load: l, diff_ms: diff, ...(uneven ? { uneven } : {}), ratio: !uneven && diff !== null && Math.abs(diff) >= MIN_CHANGE_MS && b.ms! > 0 ? Math.round((l.ms! / b.ms!) * 10) / 10 : null };
     });
     return { phase, phases: phasesOf(here[0]), samples: inLoad.filter((s) => s.some((x) => key(x) === phase)).length, rows };
   });
@@ -141,7 +146,7 @@ export const BASELINE_HEAD = ["Step", "Time without load", "Time during load", "
 
 export function baselineCells(r: BaselineRow, fmt: Fmt = (ms) => `${ms} ms`): string[] {
   const d = r.diff_ms;
-  const diff = d === null ? "-" : `${d > 0 ? "+" : d < 0 ? "-" : ""}${fmt(Math.abs(d))}${d >= MIN_CHANGE_MS ? ", slower during load" : d <= -MIN_CHANGE_MS ? ", faster during load" : ""}`;
+  const diff = d === null ? "-" : `${d > 0 ? "+" : d < 0 ? "-" : ""}${fmt(Math.abs(d))}${r.uneven ? ", not comparable: different waits" : d >= MIN_CHANGE_MS ? ", slower during load" : d <= -MIN_CHANGE_MS ? ", faster during load" : ""}`;
   return [r.base.text, r.load.text, diff, r.ratio === null ? "-" : `${r.ratio.toFixed(1)}x`, r.base.app, r.load.app];
 }
 
@@ -170,6 +175,8 @@ export function baselineNotes(d: ReportData): string[] {
   }
   if (d.browser_users) {
     for (const why of [busyInLoad(d), busyInBaseline(d)]) if (why) out.push(`${why[0].toUpperCase()}${why.slice(1)}. So there is no difference, no ratio and no cause.`);
+    const w = unevenWaits(d);
+    if (w) out.push(`Warning: the waits differed: ${waitText(w)}. Opening it again costs time that has nothing to do with the load. So no slowdown is named for third-party time.`);
     out.push(`A slowdown is called one only with at least ${MIN_BASELINE} good journeys without load and ${MIN_LOAD} during it; with fewer it could be chance.`);
   }
   if (!groups.length) out.push("Chrome did no step during the load, so there is nothing to compare.");

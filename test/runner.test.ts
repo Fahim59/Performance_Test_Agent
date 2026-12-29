@@ -18,10 +18,10 @@ import { baselineJourneys, baselineTime, notARun, prepareBaseline, readBaseline,
 import { baselineCells, baselineGroups, baselineNotes, notableRows } from "../src/report/baseline.js";
 import { writeChromePlan } from "../src/chrome/write.js";
 import { summarize, proposeVerdict, TOOLING, finalVerdict, stuckAt, type ReportData } from "../src/report/summarize.js";
-import { firstVisitTexts, visitorText } from "../src/report/browser.js";
+import { firstVisitTexts, visitorText, waits } from "../src/report/browser.js";
 import { compareRuns } from "../src/report/compare.js";
 import { loadReached, runTest, summarizeObservation } from "../src/run/runner.js";
-import { isK6Browser, starts } from "../src/browser/pace.js";
+import { baselineStarts, isK6Browser, starts } from "../src/browser/pace.js";
 import { approveBrowserLogin, browserLoginStatus } from "../src/browser/login.js";
 import { cleanUp, ourProcesses, type Proc } from "../src/browser/processes.js";
 import { judgeMachine, tooBusy } from "../src/browser/machine.js";
@@ -2202,6 +2202,7 @@ describe("k6 browser users", () => {
     put(paths.runFile("v-bu", "observations/validate-1.json"), JSON.stringify({ obs_id: "validate-1", outputs: [st("fill", 2), st("save", 1)] }));
     const w = bundle().b.warnings.join("\n");
     expect(w).toMatch(/3 hidden Chromes driven by k6.*about 12 during the load, after 3 without load/);
+    expect(w).toContain("baseline time: up to 55s longer");
     expect(w).toContain("extra records: about 15 more real records (3 without load + 12 during it)");
     expect(w).toContain("extra third-party calls: about 45 (3 per browser journey");
     expect(w).toContain("extra sign-ins: 3 before the load and 3 during it, one per browser user, again after 10 minutes");
@@ -2237,6 +2238,11 @@ describe("k6 browser users", () => {
     expect(starts(3, "steady", { window_s: 200, journey_s: 160 })).toHaveLength(2);
     expect(starts(3, "steady", { window_s: 40, journey_s: 30 })).toEqual([]);
     expect(starts(2, "baseline", { count: 3 }).map((x) => x.at_s)).toEqual([5, 35, 65]);
+  });
+  it("without load every user waits as long as between two journeys during load", () => {
+    const ready = [100_000, 118_000, 141_000], s = baselineStarts(ready, 5, 150_000);
+    expect(s.map((x) => [x.id, x.user, x.at_s])).toEqual([["baseline-01", 1, 10], ["baseline-02", 2, 28], ["baseline-03", 3, 51], ["baseline-04", 1, 70], ["baseline-05", 2, 88]]);
+    expect(baselineStarts([0], 1, 500_000)[0].at_s).toBe(0); // the visit itself took longer than the wait
   });
 
   // ---- Chrome safety
@@ -2380,7 +2386,8 @@ describe("k6 browser users", () => {
       idle: async () => {}, connected: () => true, timers, guardMs: 40,
     });
     const save = { save: '{"id":"save","result":"failed","error":"it must never run"}' };
-    expect(await visit({ a: rec("a"), b: rec("b", { duration_ms: 5 }), ...save })).toEqual({ error: null, ms: 900, at_most: false, total_ms: expect.any(Number), kb: 3000 });
+    expect(await visit({ a: rec("a"), b: rec("b", { duration_ms: 5 }), ...save })).toEqual({ error: null, ms: 900, at_most: false, total_ms: expect.any(Number), kb: 3000, ready_at_ms: expect.any(Number), ended: {} });
+    expect(await visit({ a: rec("a", { ended_at_ms: 70 }), b: rec("b", { ended_at_ms: 90 }) })).toMatchObject({ ready_at_ms: 70, ended: { a: 70, b: 90 } });
     expect(await visit({ a: rec("a", { duration_ms: null, duration_range_ms: [100, 1200] }), b: rec("b") })).toMatchObject({ ms: 1200, at_most: true });
     expect(await visit({ a: rec("a"), b: rec("b") }, "")).toMatchObject({ error: null, ms: null });
     expect((await visit({ a: rec("a"), b: rec("b", { result: "timeout", error: "expected result not visible within 20s" }) })).error).toBe("step b did not end in time: expected result not visible within 20s");
@@ -2499,7 +2506,7 @@ describe("k6 browser users", () => {
     expect(r).toMatchObject({ state: "finished", planned: 3, started: 2, skipped: ["steady-03"], not_started: 0, error: null });
     expect(r.machine === null || r.machine.samples > 0).toBe(true);
     expect(obs().map((o) => [o.obs_id, o.user, o.status, o.error])).toEqual([["steady-01", 1, "complete", null], ["steady-02", 2, "incomplete", expect.stringContaining("expected result not visible")]]);
-    expect(r.first_visits).toEqual([1, 2, 3].map((user) => ({ user, ms: 2000 + user, at_most: user === 1, total_ms: 9000, kb: 3000, error: null })));
+    expect(r.first_visits).toEqual([1, 2, 3].map((user) => ({ user, ms: 2000 + user, at_most: user === 1, total_ms: 9000, kb: 3000, ended_at_ms: expect.any(Number), error: null })));
     expect(obs()[0].downloaded_kb).toBe(12);
     expect(events.splice(0, 3)).toEqual(Array(3).fill("browser_first_visit"));
     expect(events).toEqual(["browser_journey steady-01", "browser_journey steady-02", "browser_skip steady-03"]);
@@ -2568,11 +2575,23 @@ describe("k6 browser users", () => {
     expect(readFileSync(paths.runFile(folder, "observations/first-visit-2.page.txt"), "utf8")).toBe("Order form [secret]");
     expect((await users("browser-visit-crash")).problem).toContain("ended before their first visits were over");
   });
+  it("the first visits start apart when asked, and say when they were over", async () => {
+    process.env.BU_PASSWORD = "pw-of-the-test";
+    const folder = `bu-users-${++n}`, t0 = Date.now();
+    writeChromePlan("bu", env(), folder, 30, 20);
+    const u = await startBrowserUsers({ folder, journey: "bu", env: env(), users: 3, phase: "steady", max_s: 60, command: fake("browser"), visit_every_s: 0.6 });
+    expect(await u.ready).toBeNull();
+    const at = u.visits.map((v) => v.ended_at_ms!);
+    expect(at[1] - at[0]).toBeGreaterThanOrEqual(400);
+    expect(at[2] - t0).toBeGreaterThanOrEqual(1200);
+    u.go(starts(3, "steady", { count: 1 }));
+    expect((await u.done).first_visits).toEqual(u.visits);
+  });
   it("a baseline whose first visit failed creates no record", async () => {
     const { b } = bundle();
     const id = `bu-base-${++n}`;
     writeChromePlan("bu", b.env, `${id}-baseline`, 30, 20);
-    expect(await takeBaseline(b, id, fake("browser-visit-fails"))).toMatchObject({ state: "stopped", planned: 0, started: 0, error: expect.stringContaining("first visit of user 2") });
+    expect(await takeBaseline(b, id, fake("browser-visit-fails"), 0)).toMatchObject({ state: "stopped", planned: 0, started: 0, error: expect.stringContaining("first visit of user 2") });
     expect(readObservations(`${id}-baseline`)).toEqual([]);
   });
   const LOAD = { load: "{ journeys_per_minute: 60, duration: 70s }", bo: "{ driver: k6_browser, baseline_journeys: 0 }" };
@@ -2729,6 +2748,30 @@ describe("k6 browser users", () => {
     // A run from before the first visits.
     expect(visitorText(plain)).toContain("first-time visitors");
     expect(firstVisitTexts(plain)).toEqual([]);
+  });
+  it("waits that differ: a warning, and third-party time is no slowdown; a slowdown of the app, or with equal waits, still is one", () => {
+    // Every user did "check" at 0 (first visit); then a journey each `gap` seconds.
+    const side = (k: number, gap: number, app: number, third: number) => Array.from({ length: k }, (_, i) => { const from = (Math.floor(i / 3) + 1) * gap * 1000; return obs(i + 1, [st("check", app + third + 10, { app_api_ms: app, third_party_ms: third, started_at_ms: from, ended_at_ms: from + 1 })], { user: (i % 3) + 1 }); });
+    const v = [1, 2, 3].map((user) => ({ user, ms: 1, at_most: false, total_ms: 1, kb: 1, error: null, ended_at_ms: 1, ended: { check: 1 } }));
+    const run = (gap: number, base: [number, number], load: [number, number], visits: any = v) => data(side(6, 60, ...load), side(3, gap, ...base), { first_visits: visits, baseline: { machine: M(20), web_vitals: {}, first_visits: visits } });
+    const wrong = run(47, [20, 380], [20, 880]);
+    expect(waits(wrong.baseline!.list as any, v)).toEqual([46999, 46999, 46999]);
+    expect(waits(wrong.observations.list, v)).toHaveLength(6);
+    expect(customerStatement(wrong)).toBe("No clear slowdown for the customer at this load. Check took longer in third-party services, but that is not called a slowdown: the browser users had waited about 47 s before a journey without load, but about 60 s during load, so a connection may have been closed on one side only.");
+    expect(baselineNotes(wrong).join(" ")).toContain("Warning: the waits differed: the browser users had waited about 47 s");
+    const [r] = baselineGroups(wrong)[0].rows;
+    expect(r).toMatchObject({ uneven: true, ratio: null, diff_ms: 500 });
+    expect(baselineCells(r)[2]).toBe("+500 ms, not comparable: different waits");
+    expect(wrong.verdict_proposal).toEqual(run(60, [20, 380], [20, 880]).verdict_proposal);
+    // The app itself got slower too: named.
+    expect(customerStatement(run(47, [20, 380], [820, 880]))).toContain("Check was slower during load");
+    // Equal waits: a slower third party is a slowdown again, without a warning.
+    const real = run(60, [20, 380], [20, 880]);
+    expect(customerStatement(real)).toContain("Check was slower during load: a median of 0.91 s in Steady");
+    expect(customerStatement(real)).toContain("mainly to third-party services");
+    expect(baselineNotes(real).join()).not.toContain("Warning");
+    // Not known when the visits ended, or no kept browser: as before.
+    for (const visits of [v.map(({ ended_at_ms, ended, ...x }) => x), null]) expect(customerStatement(run(47, [20, 380], [20, 880], visits))).toContain("Check was slower during load");
   });
   it("a machine that was too busy: said in the report, no ratio, no cause, same verdict", () => {
     expect([M(79), M(80), M(30, 0.1), M(30, 0.11)].map(tooBusy)).toEqual([false, true, false, true]);

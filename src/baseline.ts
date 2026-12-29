@@ -5,7 +5,7 @@ import { precheckInputs, staleInputs } from "./precheck.js";
 import { writeChromePlan } from "./chrome/write.js";
 import type { ChromePlan } from "./chrome/plan.js";
 import { fitProblems, type ChromeTime } from "./chrome/fit.js";
-import { END_MARGIN_S, isK6Browser, plannedJourneys, starts } from "./browser/pace.js";
+import { END_MARGIN_S, PACE_S, baselineStarts, isK6Browser, plannedJourneys } from "./browser/pace.js";
 import { startBrowserUsers, type BrowserUsersResult } from "./browser/users.js";
 import { readObservations, type AssembledObservation } from "./chrome/observation.js";
 import { paths, readJson, writeJson, sha256File } from "./util/paths.js";
@@ -103,13 +103,13 @@ export function baselineTime({ meta, list, invalid, incomplete }: Baseline): Chr
   return { setup_s: Math.max(0, ...setups) / 1000, journey_s: Math.max(...times.map((t) => t.to - t.from)) / 1000, source: "baseline" };
 }
 
-/** The baseline of the k6 browser users: the same users, first visits, pace and steps as during load. Ends early on `stop`. */
-export async function takeBaseline(b: Bundle, runId: string, command?: string[]): Promise<BrowserUsersResult> {
+/** The baseline of the k6 browser users: the same users, first visits, waits and steps as during load. Ends early on `stop`. */
+export async function takeBaseline(b: Bundle, runId: string, command?: string[], visit_every_s?: number): Promise<BrowserUsersResult> {
   const bo = b.profile.browser_observation;
-  const list = starts(bo.browser_users, "baseline", { count: baselineJourneys(b.profile) });
-  const users = await startBrowserUsers({ folder: baselineId(runId), journey: observedJourney(b.profile), env: b.env, users: Math.min(bo.browser_users, list.length), phase: "baseline", max_s: list.at(-1)!.at_s + 300, command });
+  const count = baselineJourneys(b.profile), n = Math.min(bo.browser_users, count);
+  const users = await startBrowserUsers({ folder: baselineId(runId), journey: observedJourney(b.profile), env: b.env, users: n, phase: "baseline", visit_every_s: visit_every_s ?? PACE_S / n, max_s: Math.ceil(count / n) * PACE_S + 300, command });
   const timer = setInterval(() => existsSync(paths.runFile(runId, "STOP")) && users.stop("stopped by the human"), 500);
-  void users.ready.then((problem) => (problem ? users.stop(problem) : users.go(list))); // not one record for a baseline that cannot be used
+  void users.ready.then((problem) => (problem ? users.stop(problem) : users.go(baselineStarts(users.visits.map((v) => v.ready_at_ms ?? Date.now()), count, Date.now())))); // not one record for a baseline that cannot be used
   return users.done.finally(() => clearInterval(timer));
 }
 

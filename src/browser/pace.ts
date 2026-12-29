@@ -20,6 +20,20 @@ export interface Start {
   at_s: number;
 }
 
+/**
+ * When the journeys without load start, in seconds from `now_ms`. Every user waits as long as between two of its journeys
+ * during load: PACE_S after the moment the start page of its first visit was ready, then PACE_S after each start. With a
+ * shorter wait a connection could still be open here and closed during load, which looks like a slowdown.
+ */
+export function baselineStarts(ready_at_ms: number[], count: number, now_ms: number): Start[] {
+  return Array.from({ length: count }, (_, i) => {
+    const u = i % ready_at_ms.length;
+    return { id: `baseline-${String(i + 1).padStart(2, "0")}`, user: u + 1, at_s: Math.max(0, (ready_at_ms[u] - now_ms) / 1000 + PACE_S * (1 + Math.floor(i / ready_at_ms.length))) };
+  });
+}
+/** At most this much longer than without that wait, for the plan the human sees. */
+export const BASELINE_WAIT_S = PACE_S - LEAD_S;
+
 export const isK6Browser = (p: { browser_observation?: { enabled?: boolean; driver?: string } }): boolean => !!p.browser_observation?.enabled && p.browser_observation.driver === "k6_browser";
 
 /** Who starts when, in order: `count` journeys, or all that should end inside `window_s`. */

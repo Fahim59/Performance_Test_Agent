@@ -8,7 +8,7 @@ import { buildTimeline, defaultObservePhases, resolveObservePhases, type Timelin
 import { paths, readJson } from "./util/paths.js";
 import { buildChromePlan, firstDataRow } from "./chrome/plan.js";
 import { appHosts } from "./chrome/split.js";
-import { MIN_BASELINE, MIN_LOAD, isK6Browser, plannedJourneys } from "./browser/pace.js";
+import { MIN_BASELINE, MIN_LOAD, isK6Browser, plannedJourneys, BASELINE_WAIT_S, PACE_S } from "./browser/pace.js";
 import { readObservations } from "./chrome/observation.js";
 import { estimateChromeTime, fitProblems, type ChromeTime } from "./chrome/fit.js";
 
@@ -132,6 +132,7 @@ function browserUserPlan(b: Pick<Bundle, "profile" | "timeline" | "observePhases
   return [
     `browser users: ${bo.browser_users} hidden Chrome${bo.browser_users === 1 ? "" : "s"} driven by k6, with a temporary profile (never your own Chrome). Each starts one journey per minute: about ${load} during the load${base ? `, after ${base} without load` : ""}. Nothing to click.`,
     `first visits: before the journeys without load and again before the load, each browser user ${commits ? `does the saved steps up to, but without, ${commits}` : "opens the start page"} once, signed in, and keeps its cache. That creates no record, is reported apart, and is over before the load starts. If one fails, no load is sent.`,
+    ...(base ? [`baseline time: up to ${BASELINE_WAIT_S}s longer, because each browser user waits ${PACE_S}s from the start page of its first visit to its first journey without load, the same rhythm as during the load.`] : []),
     commits ? `extra records: about ${all} more real records (${base} without load + ${load} during it), on top of the load and the precheck.` : "extra records: no saved step is marked commits: true, so the browser users should create none.",
     calls === null ? `extra third-party calls: not known, the last validation did not count them. Every one of the about ${all} browser journeys calls the third-party services its steps use.` : `extra third-party calls: about ${calls * all} (${calls} per browser journey in the last validation), and up to ${calls * visits} more in the ${visits} first visits.`,
     `extra sign-ins: ${base ? `${Math.min(base, bo.browser_users)} before the load and ` : ""}${bo.browser_users} during it, one per browser user, again after 10 minutes. A refused sign-in is not tried again.`,

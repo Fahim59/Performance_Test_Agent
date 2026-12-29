@@ -2,7 +2,7 @@ import { inBackground, leastMs, stepRange } from "../chrome/duration.js";
 import { baselineGroups, type Parts, type Side } from "./baseline.js";
 import { finalVerdict, finished, phasesOf, ranOutsideLoad, stuckAt, type Observation, type ObservationStep, type ReportData } from "./summarize.js";
 import { MIN_SPLIT_MS, human, secs } from "./summary.js";
-import { browserGone, busyInBaseline, busyInLoad, enoughSamples, inLoadJourneys, loadSides, stuckCustomers, stuckText } from "./browser.js";
+import { browserGone, busyInBaseline, busyInLoad, enoughSamples, inLoadJourneys, loadSides, stuckCustomers, stuckText, unevenWaits, waitText } from "./browser.js";
 
 /**
  * The answer under the verdict: what did the customer feel, and where did the time go? At most two sentences, written
@@ -13,6 +13,7 @@ import { browserGone, busyInBaseline, busyInLoad, enoughSamples, inLoadJourneys,
 /** A step counts as slower for the customer only when it grew by at least this many ms AND this many percent. */
 export const SLOWER_MIN_MS = 300;
 export const SLOWER_MIN_PERCENT = 20;
+export const isSlower = (base_ms: number, diff_ms: number): boolean => diff_ms >= SLOWER_MIN_MS && diff_ms * 100 >= base_ms * SLOWER_MIN_PERCENT;
 /** A part of the step is named only when it makes up at least this much of the extra time (or of one step's time). */
 export const PART_MIN_PERCENT = 60;
 
@@ -136,11 +137,13 @@ export function customerStatement(d: ReportData): string {
     const ids = rows.filter((r) => r.diff_ms === null && (r.load.why ?? r.base.why) === why).map((r) => r.id);
     return ids.length > 0 && `${steps(ids)} could not be compared, because ${WHY[why](new Set(ids).size > 1)}`;
   });
+  const w = unevenWaits(d), apart = compared.filter((r) => r.uneven && isSlower(r.base.ms!, r.diff_ms!)).map((r) => r.id);
+  if (w && apart.length) notes.push(`${steps(apart)} took longer in third-party services, but that is not called a slowdown: ${waitText(w)}`);
   notes.push(missedNote, goneNote);
   if (!compared.length) return sentences("It is not known whether the customer waited longer during load than without load", notes);
 
   // 4 and 5. The step that grew most, and which part grew.
-  const slower = compared.filter((r) => r.diff_ms! >= SLOWER_MIN_MS && r.diff_ms! * 100 >= r.base.ms! * SLOWER_MIN_PERCENT).sort((a, b) => b.diff_ms! - a.diff_ms!)[0];
+  const slower = compared.filter((r) => !r.uneven && isSlower(r.base.ms!, r.diff_ms!)).sort((a, b) => b.diff_ms! - a.diff_ms!)[0];
   const chance = (rs: typeof compared) => {
     if (!d.browser_users) return single(rs);
     const r = rs.find((x) => !enoughSamples(x.base.samples, x.load.samples));
