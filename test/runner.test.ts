@@ -563,6 +563,22 @@ describe("chrome plan", () => {
     expect(plan.steps.map((s) => s.n)).toEqual(steps.map((_, i) => i + 1));
   });
 
+  it("no browser call ends between a step and one that needs what it left open", () => {
+    const callsOf = (n: number, joined: number[], start = "{{base_url}}/create") => {
+      const cs = base(Array.from({ length: n }, (_, i) => ({ id: `s${i}`, kind: "measured", do: "x", ...(i === 0 && start !== "{{base_url}}/create" ? { action: "navigate", url: start } : { action: "none" }), expect_text: "x", ...(joined.includes(i) ? { with_previous: true } : {}) })));
+      return buildChromePlan(cs, "https://x.test", 30, 50, { runId: "r" }).chunks.map((c) => c.flatMap((b) => String(b.input.text ?? "").match(/const meta = \{"n":(\d+)/)?.[1] ?? []).map((x) => Number(x) - 1));
+    };
+    const sizes = (c: number[][]) => c.map((x) => x.length);
+    expect(sizes(callsOf(24, []))).toEqual([8, 8, 8]);
+    expect(sizes(callsOf(24, [8, 10, 12, 14, 15, 17]))).toEqual([9, 9, 6]); // finish what is open: still three calls
+    expect(sizes(callsOf(24, [6, 7, 8, 9, 10, 11]))).toEqual([5, 8, 8, 3]); // too long to finish: the group starts the next call
+    expect(sizes(callsOf(14, Array.from({ length: 13 }, (_, i) => i + 1)))).toEqual([14]); // all belong together
+    for (const joined of [[8], [7, 8, 9], [16, 17], [8, 9, 10, 11, 16]]) {
+      const c = callsOf(24, joined);
+      expect(c.flat()).toEqual(Array.from({ length: 24 }, (_, i) => i)); // every step once, in order
+      for (const first of c.map((x) => x[0])) expect(joined).not.toContain(first);
+    }
+  });
   it("refuses a navigate step to another origin (step records live in the site's sessionStorage)", () => {
     const cs = base([{ id: "o", kind: "measured", do: "o", action: "navigate", url: "https://other.test/x", expect_text: "x" }]);
     expect(() => buildChromePlan(cs, "https://x.test", 30, 50)).toThrow(/another origin/);

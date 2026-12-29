@@ -68,6 +68,9 @@ follows that plan once per observed phase, with no exploring. The steps run back
 - An unknown placeholder stops plan generation with an error; it is never typed literally.
 - `navigates: true` only on a click that loads a NEW DOCUMENT. Single-page-app route changes (the URL changes
   without a page load) must leave it false, or the timing is taken from the old page load.
+- `with_previous: true` on a step that needs what the step before it left open: an option in a dropdown, a day in a
+  calendar, a button in a dialog. The journey is sent in 1-3 browser calls with a pause between them, and an open list
+  can close in that pause. The runner never puts the pause right before such a step.
 - `commits: true` on the step that creates or changes data (Save, Submit, Pay). `chrome-dry-run` stops before it.
 - `success` is checked after the LAST step: use something that stays on the page (e.g. the new row in a list),
   not a toast or message that disappears.

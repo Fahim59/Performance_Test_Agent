@@ -79,6 +79,11 @@ const ChromeStep = z
      * Single-page-app route changes (URL changes without a page load) must leave this false.
      */
     navigates: z.boolean().default(false),
+    /**
+     * true when the step needs something the step before it left open (a dropdown, calendar or dialog). Between two
+     * browser calls there is a pause of 40 s or more in which such a thing can close, so no call ends right before it.
+     */
+    with_previous: z.boolean().default(false),
     /** true for the action that creates or changes data (e.g. Save, Submit, Pay). A dry run stops before it. */
     commits: z.boolean().default(false),
     /** Done when this text is visible on the page (preferred: cheapest). */

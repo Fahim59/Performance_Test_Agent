@@ -38,6 +38,9 @@ request/response shapes.
     true ONLY after the action worked (not an element that is always on the page).
   - Mark the step that creates or changes data (Save/Submit/Pay) `commits: true`.
   - `navigates: true` only when a click loads a new document. Single-page-app route changes: leave it false.
+  - `with_previous: true` on every step that needs what the step before it left open (an option in a dropdown, a day
+    or the next-month arrow in a calendar, a choice in a dialog). Without it a pause between two browser calls can
+    close it, and the journey fails although the app is fine.
   - The `success` block is checked after the LAST step: use what stays on the page (e.g. the new row in a
     list), never a toast or message that disappears.
   - Data the Chrome user creates and must find again: use `{{uid}}` (e.g. `PERF TEST {{uid}}`).

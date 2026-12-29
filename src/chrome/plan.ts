@@ -50,6 +50,8 @@ const TAB = "<TAB>";
 /** Pause after a navigation so page JS does not run while the old document is detaching (1s was too short inside a batch). */
 const SETTLE: BatchItem = { name: "computer", input: { action: "wait", duration: 2, tabId: TAB } };
 const STEPS_PER_CHUNK = 8;
+/** A call may hold this many steps more, to finish steps that belong together (`with_previous`). */
+const EXTRA_STEPS = 2;
 const q = (s: string) => JSON.stringify(s);
 const js = (text: string): BatchItem => ({ name: "javascript_tool", input: { action: "javascript_exec", tabId: TAB, text } });
 
@@ -307,8 +309,19 @@ export function buildChromePlan(cs: ChromeSteps, baseUrl: string, maxWaitCapS: n
   else stepItems.unshift([{ name: "navigate", input: { url: startUrl, tabId: TAB } }, SETTLE, js(beginJs(runId, install))]);
   // STEPS_PER_CHUNK steps per browser_batch call; a separate start group rides along in the first chunk.
   const chunks: BatchItem[][] = [];
-  const firstSize = STEPS_PER_CHUNK + (stepItems.length > used.length ? 1 : 0);
-  for (let i = 0; i < stepItems.length; i += i === 0 ? firstSize : STEPS_PER_CHUNK) chunks.push(stepItems.slice(i, i + (i === 0 ? firstSize : STEPS_PER_CHUNK)).flat());
+  const startGroup = stepItems.length - used.length;
+  const together = (i: number) => i < stepItems.length && !!used[i - startGroup]?.with_previous;
+  for (let i = 0, end; i < stepItems.length; i = end) {
+    const firstStep = i === 0 ? startGroup : i, full = firstStep + STEPS_PER_CHUNK;
+    end = full;
+    while (together(end)) end++;
+    if (end > full + EXTRA_STEPS) {
+      let before = full;
+      while (before > firstStep && together(before)) before--;
+      if (before > firstStep) end = before;
+    }
+    chunks.push(stepItems.slice(i, end).flat());
+  }
   if (mode === "observe") chunks[chunks.length - 1].push(...splitsJs(meta.map((m) => m.id), KEY.obs).map(js));
   chunks[chunks.length - 1].push(js(collectJs(meta.length, lastId, false)));
 
