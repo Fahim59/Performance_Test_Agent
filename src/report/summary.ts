@@ -5,7 +5,7 @@ import { loadYamlLoose } from "../validate.js";
 import { BUCKET_S } from "../run/stats.js";
 import { isEvaluated } from "../run/runner.js";
 import { BACKGROUND, inBackground, leastMs, measuredText, stepRange, stepTime } from "../chrome/duration.js";
-import { browserUserNotes, machineText, stepRows, stuckCustomers, vitalsText } from "./browser.js";
+import { browserUserNotes, firstVisitTexts, machineText, stepRows, stuckCustomers, visitorText, vitalsText } from "./browser.js";
 import { STATEMENT_TITLE, customerStatement } from "./statement.js";
 import { BASELINE_HEAD, baselineCells, baselineGroups, baselineNotes, notableRows } from "./baseline.js";
 import { finalVerdict, finished, resultText, browserLimitUnsure, cutOffNote, ranOutsideLoad, verdictWhy, phaseLimitFailures, isBelowSuccessLimit, type ObservationStep, type ReportData } from "./summarize.js";
@@ -111,7 +111,9 @@ function browserUsersHtml(d: ReportData): string {
   const rows = stepRows(d, secs, (s) => (s.ms ?? s.slowest_ms ?? 1000) >= 300 || (s.slowest_ms ?? 0) >= 300 || s.ms === null).filter(([id]) => o.list[0].steps.find((s) => s.id === id)?.kind === "measured");
   return `<p>${o.total} browser journey${o.total === 1 ? "" : "s"}: ${o.complete} finished, ${o.incomplete} did not.</p>` +
     (stuck ? `<p class="no" style="white-space:normal">${stuck.stuck} of ${stuck.of} customers could not finish: ${esc(stuck.what)}.</p>` : "") +
-    (rows.length ? `<table><thead><tr>${STEP_HEAD.map((h) => `<th>${h}</th>`).join("")}</tr></thead><tbody>${rows.map(([id, ...c]) => `<tr><td>${esc(human(id))}</td>${c.map((x) => `<td>${esc(x)}</td>`).join("")}</tr>`).join("")}</tbody></table><p class="note">Times are medians; steps that never took 0.3 s are left out. ${SPLIT_NOTE}</p>` : "<p>No measured step took 0.3 s or more.</p>");
+    (rows.length ? `<table><thead><tr>${STEP_HEAD.map((h) => `<th>${h}</th>`).join("")}</tr></thead><tbody>${rows.map(([id, ...c]) => `<tr><td>${esc(human(id))}</td>${c.map((x) => `<td>${esc(x)}</td>`).join("")}</tr>`).join("")}</tbody></table><p class="note">Times are medians; steps that never took 0.3 s are left out. ${SPLIT_NOTE}</p>` : "<p>No measured step took 0.3 s or more.</p>") +
+    `<p class="note">${esc(visitorText(d))}</p>` +
+    (firstVisitTexts(d).length ? `<h3>First visit</h3><p>${firstVisitTexts(d).map(esc).join(" ")}</p>` : "");
 }
 
 export function renderSummaryHtml(d: ReportData): string {

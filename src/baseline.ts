@@ -103,12 +103,13 @@ export function baselineTime({ meta, list, invalid, incomplete }: Baseline): Chr
   return { setup_s: Math.max(0, ...setups) / 1000, journey_s: Math.max(...times.map((t) => t.to - t.from)) / 1000, source: "baseline" };
 }
 
-/** The baseline of the k6 browser users: the same users, pace and steps as during load. Ends early on `stop`. */
+/** The baseline of the k6 browser users: the same users, first visits, pace and steps as during load. Ends early on `stop`. */
 export async function takeBaseline(b: Bundle, runId: string, command?: string[]): Promise<BrowserUsersResult> {
   const bo = b.profile.browser_observation;
   const list = starts(bo.browser_users, "baseline", { count: baselineJourneys(b.profile) });
-  const users = await startBrowserUsers({ folder: baselineId(runId), journey: observedJourney(b.profile), env: b.env, users: bo.browser_users, starts: list, phase: "baseline", max_s: list.at(-1)!.at_s + 300, command });
+  const users = await startBrowserUsers({ folder: baselineId(runId), journey: observedJourney(b.profile), env: b.env, users: Math.min(bo.browser_users, list.length), phase: "baseline", max_s: list.at(-1)!.at_s + 300, command });
   const timer = setInterval(() => existsSync(paths.runFile(runId, "STOP")) && users.stop("stopped by the human"), 500);
+  void users.ready.then((problem) => (problem ? users.stop(problem) : users.go(list))); // not one record for a baseline that cannot be used
   return users.done.finally(() => clearInterval(timer));
 }
 

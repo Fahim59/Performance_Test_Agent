@@ -15,6 +15,7 @@ import { precheck, precheckInputs, journeyValidationStatus } from "./precheck.js
 import { baselineId, baselineJourneys, baselineTime, doesNotFit, notARun, prepareBaseline, readBaseline, runBlocked, takeBaseline } from "./baseline.js";
 import { approveBrowserLogin, browserLoginStatus } from "./browser/login.js";
 import { isK6Browser, plannedJourneys } from "./browser/pace.js";
+import { visitText } from "./browser/users.js";
 import { summarize, describeLoad } from "./report/summarize.js";
 import { compareRunIds } from "./report/compare.js";
 import { writeReport, observationSentence } from "./report/render.js";
@@ -375,8 +376,9 @@ async function main() {
       const commits = plan.steps.some((s) => s.commits);
       console.log(`Baseline plan: ${paths.runFile(id, "chrome-plan.json")} (${plan.steps.length} steps, no load${commits ? ", each journey creates one real record" : ""})`);
       if (isK6Browser(b.profile)) {
-        console.log(`The k6 browser users do ${baselineJourneys(b.profile)} journeys without load now...`);
+        console.log(`The k6 browser users open the start page once each, then do ${baselineJourneys(b.profile)} journeys without load now...`);
         const r = await takeBaseline(b, runId);
+        for (const v of r.first_visits ?? []) console.log(`  first visit of user ${v.user}: ${visitText(v)}`);
         console.log(`Browser users ${r.state}: ${r.started} of ${r.planned} journeys started${r.error ? ` (${r.error})` : ""}. Load machine CPU ${r.machine?.cpu_avg_percent ?? "?"}% on average.`);
         console.log(`NEXT: baseline-check ${runId} ${args[0]} --project ${project}`);
         return;

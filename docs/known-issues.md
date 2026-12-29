@@ -25,6 +25,17 @@ Small problems that are known and not fixed. As far as we know, none of them giv
 - If the runner itself is killed (not k6, not a normal stop), its hidden Chromes and the folder `perf-browser-*` in the temp folder can stay
   behind. Nothing is closed later by itself, because only the runner that started them knows them. Unlikely.
 - k6 0.53 has no real mouse or keyboard here: the saved steps click and type by script, the same way as with Claude in Chrome.
+- The first visit opens only the start page. What only a later page needs is downloaded in the first journey of each user. In the baseline
+  every journey is a user's first, during load most are not, so such a step can look slower without load than it is and hide a slowdown.
+  The report gives the downloaded size on both sides and says when it differs clearly. Medium for apps that load their pages one by one.
+- The downloaded size counts only hosts that tell the page about it: the site itself always does, an API or a map on another host often does not. Low.
+- Cookies, localStorage, sessionStorage and IndexedDB are removed between the journeys of a user. Not removed: service workers and their
+  caches (a returning customer has them too), and what a frame of another site stored. After a journey whose page froze, IndexedDB can stay. Low.
+- An app that empties the whole sessionStorage and then opens a new document in the same journey loses its localStorage there, except the sign-in. Low.
+- When a browser crashes, its user cannot get a new one: a new browser would be a first-time visitor. Its other journeys are broken off too,
+  and the run is INCONCLUSIVE. Low.
+- When a first visit fails before the load, the browser users end at once, and the load still runs without them (INCONCLUSIVE). Low.
+- `compare` does not say when one run had returning customers and the other, older one first-time visitors. Medium for runs from before the first visits.
 - A browser user signs in again only when its session is 10 minutes old. If an app's token lives shorter than that, a later journey ends at
   its first step and counts as a failed customer (FAIL). The failure screenshot then shows the sign-in page. Unlikely: few tokens live that short.
 - The time of the first page open is usually a range, as with Claude in Chrome, so it gets no ratio.

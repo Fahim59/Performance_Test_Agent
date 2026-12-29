@@ -111,40 +111,44 @@ export async function runTest(b: Bundle, runId: string, commands: { k6?: string[
     observe_phases: b.observePhases,
   });
 
-  const apiPort = await freePort();
-  const child = startK6({ script, options, env: b.env, runDir: dir, mode: "load", runId, apiPort, command: commands.k6 }, onLog);
   const k6Browser = isK6Browser(b.profile);
-  const machine = k6Browser ? sampleMachine() : null;
-  let users: Promise<BrowserUsers | null> | null = null;
   let live: BrowserUsers | null = null;
   let usersResult: BrowserUsersResult | null = null;
   /** Hidden k6 browsers in a process of their own: whatever happens to them, the load goes on. */
   const openBrowserUsers = (phase: string, window_s: number) => {
     const journey_s = (baselineJourneys(b.profile) ? journeySeconds(runId) : undefined) ?? JOURNEY_GUESS_S;
     const list = starts(bo.browser_users, phase, { window_s, journey_s });
-    if (!list.length) return emit("browser_error", { message: "no time left in the phase for a browser journey" });
+    if (!live || usersResult) return emit("browser_error", { message: `no browser journey starts: ${usersResult?.error ?? "the browser users could not start"}` });
+    if (!list.length) return live.stop("no time was left in the phase for a browser journey");
     emit("browser_users_start", { phase, users: bo.browser_users, planned: list.length });
-    users = startBrowserUsers({ folder: runId, journey: observedJourney(b.profile), env: b.env, users: bo.browser_users, starts: list, phase, max_s: Math.round(window_s + 2 * BROWSER_WAIT_S), emit, command: commands.browser }).then(
-      (u) => {
-        live = u;
-        if (stopRequested) u.stop("stopped by the human");
-        void u.done.then((r) => {
-          usersResult = r;
-          emit("browser_users_end", { state: r.state, planned: r.planned, started: r.started, skipped: r.skipped.length, error: r.error });
-        });
-        return u;
-      },
-      (e) => (emit("browser_error", { message: `the browser users could not start: ${String(e?.message ?? e).slice(0, 200)}` }), null),
-    );
+    live.go(list);
+  };
+  /**
+   * The browser users open the start page once each before k6 starts, so that their downloads do not disturb the load.
+   * When that does not work the load goes on without them, and the report says so.
+   */
+  const firstVisits = async () => {
+    const beat = setInterval(() => writeStatus("starting", 0), 5000); // or `watch` reports a lost runner
+    try {
+      const u = await startBrowserUsers({ folder: runId, journey: observedJourney(b.profile), env: b.env, users: bo.browser_users, phase: b.observePhases[0], max_s: Math.round(b.timeline.total_s + 2 * BROWSER_WAIT_S), emit, command: commands.browser });
+      live = u;
+      void u.done.then((r) => {
+        usersResult = r;
+        emit("browser_users_end", { state: r.state, planned: r.planned, started: r.started, skipped: r.skipped.length, error: r.error });
+      });
+      const ask = setInterval(() => existsSync(stopFile) && u.stop("stopped by the human"), 500);
+      const problem = await u.ready;
+      clearInterval(ask);
+      if (problem) emit("browser_error", { message: problem });
+    } catch (e) {
+      emit("browser_error", { message: `the browser users could not start: ${String((e as Error)?.message ?? e).slice(0, 200)}` });
+    }
+    clearInterval(beat);
   };
   let exitCode: number | null = null;
   /** When load ended early: the stop request, or k6 exiting on a failure. Null while running and after a normal end. */
   let endedMs: number | null = null;
   const endedAt = () => (endedMs === null ? null : Math.max(0, (endedMs - (t0 ?? firstPointMs ?? endedMs)) / 1000));
-  child.on("close", (c) => {
-    exitCode = c ?? 1;
-    if (exitCode !== 0 && exitCode !== 99) endedMs ??= Date.now();
-  });
 
   const tail = new Tail(paths.runFile(runId, "k6.json"));
   const ingest = () => {
@@ -226,6 +230,7 @@ export async function runTest(b: Bundle, runId: string, commands: { k6?: string[
             phase_ends_in_s: Math.round(ph.end_s - elapsed),
           });
         } else {
+          live?.stop("the planned load was not reached");
           emit("observation_skipped", {
             phase: ph.name,
             reason: "load_not_reached",
@@ -267,25 +272,40 @@ export async function runTest(b: Bundle, runId: string, commands: { k6?: string[
   };
 
   const stopFile = paths.runFile(runId, "STOP");
-  const timer = setInterval(() => {
-    if (!stopRequested && existsSync(stopFile)) {
-      stopRequested = true;
-      endedMs = Date.now();
-      emit("stop_requested", { by: readFileSync(stopFile, "utf8").trim() || "human" });
-      live?.stop("stopped by the human");
-      void stopK6(child, apiPort).then((killed) => {
-        if (killed) emit("k6_error", { message: "k6 did not stop in time and was killed: there is no k6 summary" });
-      });
-    }
-    step(false);
-  }, 1000);
-  await new Promise<void>((res) => (exitCode === null ? child.on("close", () => res()) : res()));
-  clearInterval(timer);
+  const askedToStop = () => {
+    if (stopRequested || !existsSync(stopFile)) return false;
+    stopRequested = true;
+    endedMs = Date.now();
+    emit("stop_requested", { by: readFileSync(stopFile, "utf8").trim() || "human" });
+    live?.stop("stopped by the human");
+    return true;
+  };
+  if (k6Browser) await firstVisits();
+  let machine: ReturnType<typeof sampleMachine> | null = null;
+  // A stop during the first visits: no load is sent at all.
+  if (!askedToStop()) {
+    machine = k6Browser ? sampleMachine() : null;
+    const apiPort = await freePort();
+    const child = startK6({ script, options, env: b.env, runDir: dir, mode: "load", runId, apiPort, command: commands.k6 }, onLog);
+    child.on("close", (c) => {
+      exitCode = c ?? 1;
+      if (exitCode !== 0 && exitCode !== 99) endedMs ??= Date.now();
+    });
+    const timer = setInterval(() => {
+      if (askedToStop())
+        void stopK6(child, apiPort).then((killed) => {
+          if (killed) emit("k6_error", { message: "k6 did not stop in time and was killed: there is no k6 summary" });
+        });
+      step(false);
+    }, 1000);
+    await new Promise<void>((res) => child.on("close", () => res()));
+    clearInterval(timer);
+  }
   await new Promise((r) => setTimeout(r, 500));
   step(true);
-  if (users) {
+  if (live) {
     const alive = setInterval(() => writeStatus("running", b.timeline.total_s), 5000); // or `watch` reports a lost runner
-    await endBrowserUsers(await users, endedAt() !== null, () => existsSync(stopFile));
+    await endBrowserUsers(live, endedAt() !== null || !readied.size, () => existsSync(stopFile));
     clearInterval(alive);
   }
   if (machine) writeJson(paths.runFile(runId, "machine.json"), machine.stop());
@@ -322,8 +342,7 @@ export async function runTest(b: Bundle, runId: string, commands: { k6?: string[
 }
 
 /** Load that ended early leaves nothing to observe; after a normal end the last journeys may finish. */
-async function endBrowserUsers(u: BrowserUsers | null, early: boolean, stopAsked: () => boolean): Promise<void> {
-  if (!u) return;
+async function endBrowserUsers(u: BrowserUsers, early: boolean, stopAsked: () => boolean): Promise<void> {
   if (early) u.stop(stopAsked() ? "stopped by the human" : "stopped because the load had ended early");
   const cut = setTimeout(() => u.stop(`stopped because the journey was still running ${BROWSER_WAIT_S}s after the load had ended`), BROWSER_WAIT_S * 1000);
   const ask = setInterval(() => stopAsked() && u.stop("stopped by the human"), 500);

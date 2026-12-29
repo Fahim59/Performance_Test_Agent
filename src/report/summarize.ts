@@ -55,6 +55,7 @@ export interface Observation extends Partial<MeasuredTime> {
   /** k6 browser users only. */
   user?: number;
   browser_gone?: boolean;
+  downloaded_kb?: number;
 }
 
 export interface ReportData {

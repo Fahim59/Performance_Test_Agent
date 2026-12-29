@@ -11,13 +11,18 @@ export function signIn(
   send: Send,
   env: Record<string, string>,
 ): { ok: true; state: LoginState } | { ok: false; refused: boolean; status?: number; error: string };
-export function signedInJs(baseUrl: string, state: LoginState): string;
+export const TIDY_JS: string;
+export function signedInJs(baseUrl: string, state: LoginState, n?: number): string;
 export interface Timers { set(f: (v?: any) => void, ms: number): any; clear(id: any): void }
 export function within<T>(p: Promise<T>, ms: number, timers: Timers): Promise<T>;
 export function isGone(why: string, connected: boolean): boolean;
+export interface Page { goto(url: string, o: object): Promise<unknown>; evaluate(code: string): Promise<unknown>; close(): Promise<unknown>; url(): string }
+export interface Plan { chunks: { name: string; input: Record<string, any> }[][]; steps: { n: number; id: string; kind: string; commits?: boolean; max_wait_ms: number }[] }
+export function firstVisitPlan(plan: Plan): Plan;
+export function firstVisit(o: { page: Page; plan: Plan; idle: () => Promise<unknown>; connected: () => boolean; timers: Timers; guardMs?: number }): Promise<{ error: string | null; ms?: number; at_most?: boolean; kb?: number }>;
 export function runJourney(o: {
-  page: { goto(url: string, o: object): Promise<unknown>; evaluate(code: string): Promise<unknown>; close(): Promise<unknown>; url(): string };
-  plan: { chunks: { name: string; input: Record<string, any> }[][]; steps: { n: number; id: string; kind: string; max_wait_ms: number }[] };
+  page: Page;
+  plan: Plan;
   say: (out: string) => void;
   shot: (id: string) => Promise<void> | void;
   connected: () => boolean;

@@ -14,10 +14,11 @@ import { toK6Options, vuSizing, mixedScript } from "../src/mapping/k6.js";
 import { buildTimeline, expectedJourneys, resolveObservePhases, phaseAt, phasesRun, defaultObservePhases } from "../src/phases.js";
 import { parseDuration } from "../src/util/duration.js";
 import { Stats } from "../src/run/stats.js";
-import { baselineJourneys, baselineTime, notARun, prepareBaseline, readBaseline, runBlocked } from "../src/baseline.js";
+import { baselineJourneys, baselineTime, notARun, prepareBaseline, readBaseline, runBlocked, takeBaseline } from "../src/baseline.js";
 import { baselineCells, baselineGroups, baselineNotes, notableRows } from "../src/report/baseline.js";
 import { writeChromePlan } from "../src/chrome/write.js";
 import { summarize, proposeVerdict, TOOLING, finalVerdict, stuckAt, type ReportData } from "../src/report/summarize.js";
+import { firstVisitTexts, visitorText } from "../src/report/browser.js";
 import { compareRuns } from "../src/report/compare.js";
 import { loadReached, runTest, summarizeObservation } from "../src/run/runner.js";
 import { isK6Browser, starts } from "../src/browser/pace.js";
@@ -25,7 +26,7 @@ import { approveBrowserLogin, browserLoginStatus } from "../src/browser/login.js
 import { cleanUp, ourProcesses, type Proc } from "../src/browser/processes.js";
 import { judgeMachine, tooBusy } from "../src/browser/machine.js";
 import { browserEnv, startBrowserUsers } from "../src/browser/users.js";
-import { cleanOutput, isGone, redactor, runJourney, secretValues, signIn, signedInJs } from "../lib/browser-core.js";
+import { cleanOutput, firstVisit, firstVisitPlan, isGone, redactor, runJourney, secretValues, signIn, signedInJs } from "../lib/browser-core.js";
 import { silenceMs, statusLine } from "../src/run/watch.js";
 import { customerStatement, PART_MIN_PERCENT, SLOWER_MIN_MS, SLOWER_MIN_PERCENT, STATEMENT_TITLE } from "../src/report/statement.js";
 import { thresholdRow, renderSummaryHtml, splitCells, callCells, hasSplit } from "../src/report/summary.js";
@@ -37,7 +38,7 @@ import { appHosts } from "../src/chrome/split.js";
 import { PAGE_PROPERTY, installJs } from "../src/chrome/page.js";
 import { estimateChromeTime, fitProblems } from "../src/chrome/fit.js";
 import { boundRanges, measuredTime, stepRange, stepTime } from "../src/chrome/duration.js";
-import { lintChromeSteps, lintK6Script, lintK6Warnings, loadBundle, type Bundle } from "../src/validate.js";
+import { lintChromeSteps, lintK6Script, lintK6Warnings, loadBundle, loadChromeSteps, type Bundle } from "../src/validate.js";
 import { assembleObservation, keepScreenshot, readObservations } from "../src/chrome/observation.js";
 import { ChromeSteps } from "../src/schema/journey.js";
 
@@ -2287,15 +2288,71 @@ describe("k6 browser users", () => {
   });
   it("puts the sign-in only into the site's own pages, and keeps what the page already has", () => {
     const js = signedInJs("https://App.test:443/x", { localStorage: { a: "1", b: "2" } });
-    const run = (origin: string) => {
-      const m = new Map([["b", "own"]]);
-      const store = { getItem: (k: string) => m.get(k) ?? null, setItem: (k: string, v: string) => void m.set(k, v) };
-      new Function("location", "localStorage", "sessionStorage", js)({ origin }, store, store);
-      return Object.fromEntries(m);
-    };
-    expect(run("https://app.test")).toEqual({ a: "1", b: "own" });
-    expect(run("https://maps.test")).toEqual({ b: "own" });
+    const { local, tab, open } = storage({ b: "own" });
+    open("https://maps.test", js);
+    expect([local(), tab()]).toEqual([{ b: "own" }, {}]);
+    open("https://app.test", js);
+    expect(local()).toEqual({ a: "1", b: "2" });
     expect(secretNames({ required_env_vars: ["PERF_USER", "LOGIN_EMAIL", "PERF_PASSWORD", "API_KEY"] })).toEqual(["PERF_PASSWORD", "API_KEY"]);
+  });
+
+  // ---- returning customers
+  /** The storage of one browser, and of its open tab. */
+  const storage = (first: Record<string, string> = {}) => {
+    const store = (o: Record<string, string>) => { const m = new Map(Object.entries(o)); return { m, getItem: (k: string) => m.get(k) ?? null, setItem: (k: string, v: string) => void m.set(k, String(v)), clear: () => m.clear() }; };
+    const l = store(first), deleted: string[] = [];
+    let s = store({});
+    return { l, s: () => s, deleted, local: () => Object.fromEntries(l.m), tab: () => Object.fromEntries(s.m), newTab: () => { s = store({}); },
+      open: (origin: string, ...scripts: string[]) => { for (const js of scripts) new Function("location", "localStorage", "sessionStorage", "indexedDB", js)({ origin }, l, s, { deleteDatabase: (d: string) => deleted.push(d) }); } };
+  };
+  it("a new journey starts without what the journey before left; inside a journey nothing is removed", () => {
+    const one = signedInJs("https://app.test", { localStorage: { token: "t1" }, sessionStorage: { s: "s1" } }, 1);
+    const b = storage();
+    b.open("https://app.test", one);
+    b.l.setItem("draft", "x"); b.l.setItem("token", "renewed"); b.s().setItem("s", "mine");
+    b.open("https://app.test", one); // the next page of the same journey
+    expect([b.local(), b.tab()]).toEqual([{ token: "renewed", draft: "x" }, { perf_session: "1", s: "mine" }]);
+    b.l.setItem("perf_databases", '["drafts"]');
+    b.newTab();
+    b.open("https://app.test", one);
+    expect([b.local(), b.tab(), b.deleted]).toEqual([{ token: "t1" }, { perf_session: "1", s: "s1" }, ["drafts"]]);
+    // A new sign-in: the old one's script is still there and runs first, but it must not win, on any page.
+    const two = signedInJs("https://app.test", { localStorage: { token: "t2" }, sessionStorage: { s: "s2" } }, 2);
+    b.newTab();
+    b.open("https://app.test", one, two);
+    expect([b.local(), b.tab()]).toEqual([{ token: "t2" }, { perf_session: "2", s: "s2" }]);
+    b.l.m.delete("token");
+    b.open("https://app.test", one, two);
+    expect(b.local().token).toBe("t2");
+  });
+  it("the first visit only opens the start page: no click, no typing, no record", () => {
+    put(paths.environment("buenv"), "name: buenv\nbase_url: https://x.test\nmax_journeys_per_minute: 120\n");
+    const planOf = (steps: string) => { put(paths.journeyChrome("bu"), chromeMd.replace(/steps:\n[\s\S]*---\n$/, `steps:\n${steps}---\n`)); const cs = loadChromeSteps("bu"); if (!cs.ok) throw new Error(cs.report); return firstVisitPlan(buildChromePlan(cs.value, "https://x.test", 30, 20)); };
+    const text = (p: any) => JSON.stringify(p.chunks);
+    const save = '  - { id: save, kind: measured, do: save, action: click, selector: "#s", expect_text: done, commits: true }\n';
+    const nav = (url: string, more = "") => `  - { id: open, kind: setup, do: open, action: navigate, url: "{{base_url}}/${url}", expect_text: ready${more} }\n`;
+    const opens = planOf(nav("new") + save);
+    expect(opens.chunks[0].filter((x) => x.name === "navigate")).toHaveLength(1);
+    expect(text(opens)).toContain("ready");
+    for (const p of [planOf(save), planOf(nav("other") + save), planOf(nav("new", ", commits: true") + save)]) {
+      expect(p.chunks[0].map((x) => x.name)).toEqual(["navigate", "computer", "javascript_tool"]);
+      expect(p.chunks[0][0].input.url).toBe("https://x.test/new");
+      expect(p.chunks[0][2].input.text).not.toMatch(/\bstep\(\{n:/);
+    }
+    for (const p of [opens, planOf(save)]) expect(p.chunks.flat().map((x) => x.input.text ?? "").join()).not.toContain("click:[");
+  });
+  it("the first visit gives its time and size, and says why it did not work", async () => {
+    const visit = (rec: any, page: any = {}) => firstVisit({
+      page: { goto: async () => null, url: () => "https://x.test/", close: async () => {}, evaluate: async (c: string) => (c.includes("transferSize") ? 3000 : c.includes("loadEventEnd") ? 700 : rec), ...page },
+      plan: { steps: [{ n: 1, id: "a", kind: "setup", max_wait_ms: 60 }], chunks: [[{ name: "navigate", input: { url: "https://x.test/" } }, { name: "javascript_tool", input: { text: rec === "journey start" ? "P.begin()" : "P.step({n:1,nav:true})" } }]] },
+      idle: async () => {}, connected: () => true, timers, guardMs: 40,
+    });
+    expect(await visit('{"id":"a","result":"ok","duration_ms":900}')).toEqual({ error: null, ms: 900, at_most: false, kb: 3000 });
+    expect(await visit('{"id":"a","result":"ok","duration_ms":null,"duration_range_ms":[100,1200]}')).toEqual({ error: null, ms: 1200, at_most: true, kb: 3000 });
+    expect(await visit("journey start")).toEqual({ error: null, ms: 700, at_most: false, kb: 3000 });
+    expect((await visit('{"id":"a","result":"timeout","error":"not visible"}')).error).toBe("the start page was not ready: not visible");
+    expect((await visit('{"no_script":"a"}')).error).toContain("the test script was not in the page");
+    expect((await visit("", { url: () => "chrome-error://x/" })).error).toContain("did not open");
   });
 
   // ---- one journey in the page
@@ -2396,8 +2453,11 @@ describe("k6 browser users", () => {
     const folder = `bu-users-${++n}`;
     writeChromePlan("bu", env(), folder, 30, 20);
     const events: string[] = [];
-    const u = await startBrowserUsers({ folder, journey: "bu", env: env(), users: 3, starts: starts(3, "steady", { count }), phase: "steady", max_s: 60, command: fake(mode), emit: (e, d) => events.push(`${e} ${d.id ?? ""}`.trim()) });
-    return { folder, u, events, obs: () => readObservations(folder) };
+    const u = await startBrowserUsers({ folder, journey: "bu", env: env(), users: 3, phase: "steady", max_s: 60, command: fake(mode), emit: (e, d) => events.push(`${e} ${d.id ?? ""}`.trim()) });
+    const problem = await u.ready;
+    expect(u.live()).toContain("of 3 first visits done");
+    u.go(starts(3, "steady", { count }));
+    return { folder, u, problem, events, obs: () => readObservations(folder) };
   };
   it("writes one observation per journey, counts skipped starts, and keeps secrets out of the log", async () => {
     const { folder, u, events, obs } = await users("browser");
@@ -2405,6 +2465,9 @@ describe("k6 browser users", () => {
     expect(r).toMatchObject({ state: "finished", planned: 3, started: 2, skipped: ["steady-03"], not_started: 0, error: null });
     expect(r.machine === null || r.machine.samples > 0).toBe(true);
     expect(obs().map((o) => [o.obs_id, o.user, o.status, o.error])).toEqual([["steady-01", 1, "complete", null], ["steady-02", 2, "incomplete", expect.stringContaining("expected result not visible")]]);
+    expect(r.first_visits).toEqual([1, 2, 3].map((user) => ({ user, ms: 2000 + user, at_most: user === 1, kb: 3000, error: null })));
+    expect(obs()[0].downloaded_kb).toBe(12);
+    expect(events.splice(0, 3)).toEqual(Array(3).fill("browser_first_visit"));
     expect(events).toEqual(["browser_journey steady-01", "browser_journey steady-02", "browser_skip steady-03"]);
     const log = readFileSync(paths.runFile(folder, "browser.log"), "utf8");
     expect(log).toContain("failed for [secret]");
@@ -2417,7 +2480,9 @@ describe("k6 browser users", () => {
     writeChromePlan("bu", env(), folder, 30, 20);
     mkdirSync(paths.runFile(folder, "observations/steady-02.json"), { recursive: true }); // the failed customer's file cannot be written
     const events: string[] = [];
-    const u = await startBrowserUsers({ folder, journey: "bu", env: env(), users: 3, starts: starts(3, "steady", { count: 3 }), phase: "steady", max_s: 60, command: fake("browser"), emit: (e) => events.push(e) });
+    const u = await startBrowserUsers({ folder, journey: "bu", env: env(), users: 3, phase: "steady", max_s: 60, command: fake("browser"), emit: (e) => events.push(e) });
+    await u.ready;
+    u.go(starts(3, "steady", { count: 3 }));
     expect(await u.done).toMatchObject({ state: "failed", started: 2, lost: 1, error: expect.stringContaining("could not be saved") });
     expect(events).toContain("browser_error");
   });
@@ -2460,6 +2525,21 @@ describe("k6 browser users", () => {
     expect(await u.done).toMatchObject({ state: "stopped", error: "stopped by the human" });
     expect(obs()[1]).toMatchObject({ status: "incomplete", error: "tooling: stopped by the human" });
   });
+  it("a failed first visit ends the browser users at once: nobody else signs in, no journey starts", async () => {
+    const { u, problem, obs } = await users("browser-visit-fails");
+    expect(problem).toBe("the first visit of user 2 did not work: the start page was not ready for [secret]");
+    expect(await u.done).toMatchObject({ state: "stopped", started: 0, error: problem });
+    expect((await u.done).first_visits).toHaveLength(2); // user 3 never got its turn
+    expect(obs()).toEqual([]);
+    expect((await users("browser-visit-crash")).problem).toContain("ended before their first visits were over");
+  });
+  it("a baseline whose first visit failed creates no record", async () => {
+    const { b } = bundle();
+    const id = `bu-base-${++n}`;
+    writeChromePlan("bu", b.env, `${id}-baseline`, 30, 20);
+    expect(await takeBaseline(b, id, fake("browser-visit-fails"))).toMatchObject({ state: "stopped", planned: 0, started: 0, error: expect.stringContaining("first visit of user 2") });
+    expect(readObservations(`${id}-baseline`)).toEqual([]);
+  });
   const LOAD = { load: "{ journeys_per_minute: 60, duration: 70s }", bo: "{ driver: k6_browser, baseline_journeys: 0 }" };
   const runBoth = async (load: string, browser: string, during?: (id: string) => void) => {
     const id = `bu-load-${++n}`;
@@ -2477,6 +2557,25 @@ describe("k6 browser users", () => {
     const r = await runBoth("load-crash", "browser-hang");
     expect(r).toMatchObject({ code: 107, meta: { state: "failed" }, users: { state: "stopped", error: "stopped because the load had ended early" } });
     expect(readObservations(r.id)[0].status).toBe("complete");
+  }, 20000);
+  it("the load starts only after all first visits; when they fail it goes on without the browser users", async () => {
+    const at = (events: string, name: string) => events.split("\n").filter(Boolean).map((l) => JSON.parse(l)).filter((e) => e.event === name).map((e) => Date.parse(e.at));
+    const good = await runBoth("load", "browser");
+    const t0 = at(good.events, "phase_start")[0];
+    expect(at(good.events, "browser_first_visit")).toHaveLength(3);
+    expect(Math.max(...at(good.events, "browser_first_visit"))).toBeLessThanOrEqual(t0);
+    const bad = await runBoth("load", "browser-visit-crash");
+    expect(bad).toMatchObject({ code: 0, meta: { state: "finished" }, users: { state: "failed", started: 0 } });
+    expect(bad.events).toContain("browser_error");
+    expect(bad.events).not.toContain("browser_users_start");
+    expect(summarize(bad.id).verdict_proposal.verdict).toBe("INCONCLUSIVE");
+  }, 30000);
+  it("a stop during the first visits sends no load at all", async () => {
+    const r = await runBoth("load", "browser-visit-hang", (id) => void setTimeout(() => writeFileSync(paths.runFile(id, "STOP"), "human"), 800));
+    expect(r).toMatchObject({ meta: { state: "stopped", k6_exit_code: null, t0_ms: null }, users: { state: "stopped" } });
+    expect(existsSync(paths.runFile(r.id, "k6.log"))).toBe(false);
+    expect(r.events).toContain("run_end");
+    expect(summarize(r.id).verdict_proposal.verdict).toBe("INCONCLUSIVE");
   }, 20000);
   it("one stop ends both", async () => {
     const r = await runBoth("load-hang", "browser-hang", (id) => {
@@ -2563,6 +2662,23 @@ describe("k6 browser users", () => {
     const hidden = data([...load(4), obs(5, [st("save_order", 9000, { tab_visible: false })])], many(3, 400));
     expect(customerStatement(hidden)).toContain("could be chance");
     expect(customerStatement(data(many(5, 420), many(3, 400)))).toContain("No clear slowdown");
+  });
+  it("first visits are reported apart, and never change a time, the ratio, the statement or the verdict", () => {
+    const visit = (ms: number, x: S = {}): S => ({ user: 1, ms, at_most: false, kb: 3072, error: null, ...x });
+    const plain = data(many(5, 1500), many(3, 400));
+    const d = data(many(5, 1500).map((o) => ({ ...o, downloaded_kb: 5 })), many(3, 400).map((o) => ({ ...o, downloaded_kb: 400 })), { first_visits: [visit(9000), visit(9900), visit(9500, { at_most: true })], baseline: { machine: M(20), web_vitals: {}, first_visits: [visit(8000), visit(1, { ms: null, kb: null, error: "x" })] } });
+    expect(d.verdict_proposal).toEqual(plain.verdict_proposal);
+    expect(customerStatement(d)).toBe(customerStatement(plain));
+    expect(baselineGroups(d, (ms) => `${ms} ms`)).toEqual(baselineGroups(plain, (ms) => `${ms} ms`));
+    const t = firstVisitTexts(d).join(" ");
+    expect(t).toContain("before the journeys without load: 8 s median, slowest 8 s, 1 user, about 3.0 MB downloaded each (1 did not work: x)");
+    expect(t).toContain("before the load started: at most 9.5 s median, slowest 9.9 s, 3 users");
+    expect(t).toContain("400 KB without load, 5 KB during load. The journeys without load downloaded clearly more");
+    expect(visitorText(d)).toContain("returning customers");
+    expect(baselineNotes(d).join()).toContain("returning customers");
+    // A run from before the first visits.
+    expect(visitorText(plain)).toContain("first-time visitors");
+    expect(firstVisitTexts(plain)).toEqual([]);
   });
   it("a machine that was too busy: said in the report, no ratio, no cause, same verdict", () => {
     expect([M(79), M(80), M(30, 0.1), M(30, 0.11)].map(tooBusy)).toEqual([false, true, false, true]);

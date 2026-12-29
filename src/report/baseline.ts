@@ -1,7 +1,7 @@
 import { BACKGROUND, inBackground, leastMs, mostMs, stepRange, stepTime, timeText } from "../chrome/duration.js";
 import { MIN_SPLIT_MS, hasSplit, human } from "./summary.js";
 import { MIN_BASELINE, MIN_LOAD } from "../browser/pace.js";
-import { busyInBaseline, busyInLoad } from "./browser.js";
+import { busyInBaseline, busyInLoad, visitorText } from "./browser.js";
 import { SLOWER_MIN_MS, SLOWER_MIN_PERCENT } from "./statement.js";
 import { TOOLING, phasesOf, type Observation, type ObservationStep, type ReportData } from "./summarize.js";
 
@@ -58,7 +58,7 @@ type Fmt = (ms: number) => string;
 /** The middle one of a sorted list, or the middle two. */
 const middle = <T>(s: T[]): T[] => s.slice((s.length - 1) >> 1, (s.length >> 1) + 1);
 const mean = (v: number[]) => Math.round(v.reduce((a, b) => a + b, 0) / v.length);
-const median = (v: number[]) => mean(middle([...v].sort((a, b) => a - b)));
+export const median = (v: number[]) => mean(middle([...v].sort((a, b) => a - b)));
 
 /** From the shortest any of them can have taken to the longest. */
 const spread = (ran: ObservationStep[], fmt: Fmt): string => {
@@ -175,7 +175,7 @@ export function baselineNotes(d: ReportData): string[] {
   if (!groups.length) out.push("Chrome did no step during the load, so there is nothing to compare.");
   else
     out.push(
-      "The baseline always runs first, so a cold cache can make it look slower. The table shows what was slower or faster during load, not why.",
+      `${d.browser_users ? visitorText(d) : "The baseline always runs first, so a cold cache can make it look slower."} The table shows what was slower or faster during load, not why.`,
       `A ratio is shown only when both times are exact and differ by at least ${MIN_CHANGE_MS} ms.`,
       `The answer at the top names a slowdown only from ${SLOWER_MIN_MS} ms and ${SLOWER_MIN_PERCENT}%; this table also shows smaller changes.`,
     );

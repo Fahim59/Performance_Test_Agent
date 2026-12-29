@@ -9,7 +9,7 @@ import { measuredText, stepTime } from "../chrome/duration.js";
 import { BASELINE_HEAD, baselineCells, baselineGroups, baselineNotes } from "./baseline.js";
 import { STATEMENT_LIMITS, STATEMENT_TITLE, customerStatement } from "./statement.js";
 import { observationSentence } from "./render.js";
-import { browserUserNotes, machineText, stepRows, vitalsText } from "./browser.js";
+import { browserUserNotes, firstVisitTexts, machineText, stepRows, visitorText, vitalsText } from "./browser.js";
 
 /**
  * Full technical report as HTML, same look as report.html: banner, cards, test details, contents list,
@@ -126,7 +126,7 @@ export function renderTechnicalHtml(d: ReportData): string {
   const obsTable = tbl(["Observation", "Requested phase", "Phases spanned", "Status", "Measured time", "Success condition", "Business result", "Error"], o.list.map((x) => [esc(x.obs_id), esc(x.phase_requested), esc((x.phases_spanned ?? []).join(" → ")), finished(x) ? "complete" : "<b>incomplete</b>", x.measured_ms ? measuredText(x, (ms) => `${(ms / 1000).toFixed(2)} s`) : "-", resultText(x) === "met" ? "met" : `<b>${resultText(x)}</b>`, esc(typeof x.business_result === "string" ? x.business_result : JSON.stringify(x.business_result ?? null)), esc(x.failure_cause ? `${x.failure_cause}: ${x.error ?? ""}` : "")]));
   const usersHtml = d.browser_users && o.list.length
     ? "<h3>Steps of all browser journeys during load</h3>" + tbl(STEP_HEAD, stepRows(d, (ms) => `${ms} ms`).map((r) => r.map(esc))) +
-      `<p class="note">Median, slowest and number of journeys. ${SPLIT_NOTE}</p><p>${esc(machineText(d))}</p>${vitalsText(d) ? `<p>${esc(vitalsText(d))}</p>` : ""}` +
+      `<p class="note">Median, slowest and number of journeys. ${SPLIT_NOTE}</p><p>${esc(visitorText(d))}</p>${firstVisitTexts(d).length ? `<h3>First visit</h3><p>${firstVisitTexts(d).map(esc).join(" ")}</p>` : ""}<p>${esc(machineText(d))}</p>${vitalsText(d) ? `<p>${esc(vitalsText(d))}</p>` : ""}` +
       (browserUserNotes(d).length ? `<ul>${browserUserNotes(d).map((n) => `<li>${esc(n)}</li>`).join("")}</ul>` : "") +
       `<p class="note">Every journey step by step is in <code>report-data.json</code> in the run folder. Below are only the journeys that did not finish.</p>`
     : "";

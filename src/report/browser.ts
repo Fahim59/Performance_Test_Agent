@@ -1,9 +1,9 @@
 import { MIN_BASELINE, MIN_LOAD } from "../browser/pace.js";
 import { BUSY_AVG_PERCENT, BUSY_PEAK_PERCENT, BUSY_PEAK_SHARE, tooBusy, type Machine } from "../browser/machine.js";
-import type { BrowserUsersResult } from "../browser/users.js";
+import { sizeText, type BrowserUsersResult, type FirstVisit } from "../browser/users.js";
 import { baselineId } from "../baseline.js";
 import { paths, readJson } from "../util/paths.js";
-import { manySide, type Side } from "./baseline.js";
+import { manySide, median, type Side } from "./baseline.js";
 import { finished, phasesOf, ranOutsideLoad, stuckAt, type Observation, type ObservationStep, type ReportData } from "./summarize.js";
 import { human, secs } from "./summary.js";
 
@@ -19,7 +19,9 @@ export interface BrowserUsersData {
   error: string | null;
   machine: Machine | null;
   web_vitals: BrowserUsersResult["web_vitals"];
-  baseline: { machine: Machine | null; web_vitals: BrowserUsersResult["web_vitals"] } | null;
+  /** Undefined when every journey began with an empty cache (runs from before the first visits). */
+  first_visits?: FirstVisit[];
+  baseline: { machine: Machine | null; web_vitals: BrowserUsersResult["web_vitals"]; first_visits?: FirstVisit[] } | null;
 }
 
 export function browserUsersOf(runId: string, profile: any, saved: number): BrowserUsersData | undefined {
@@ -31,7 +33,8 @@ export function browserUsersOf(runId: string, profile: any, saved: number): Brow
     users: bo.browser_users, planned: r?.planned ?? 0, started: r?.started ?? 0, skipped: r?.skipped.length ?? 0, not_started: r?.not_started ?? 0,
     lost: r ? Math.max(r.lost ?? 0, r.started - saved) : saved ? 1 : 0,
     error: r ? r.error : saved ? "the record of the browser users is missing" : "the browser users did not run", machine: r?.machine ?? null, web_vitals: r?.web_vitals ?? {},
-    baseline: b ? { machine: b.machine, web_vitals: b.web_vitals } : null,
+    ...(r?.first_visits ? { first_visits: r.first_visits } : {}),
+    baseline: b ? { machine: b.machine, web_vitals: b.web_vitals, ...(b.first_visits ? { first_visits: b.first_visits } : {}) } : null,
   };
 }
 
@@ -78,6 +81,36 @@ export function browserUserNotes(d: ReportData): string[] {
   ].filter((x): x is string => !!x);
 }
 
+/** Whose times the steps are. Both sides of a comparison are always the same. */
+export function visitorText(d: ReportData): string {
+  if (!d.browser_users) return "";
+  return d.browser_users.first_visits
+    ? "The step times are for returning customers: each browser user had already opened the start page once and kept what its browser had downloaded. Cookies and stored data of the journey before were removed."
+    : "The step times are for first-time visitors: every browser journey started with an empty cache.";
+}
+
+/** The first visits, apart from every step time. They are read by nothing but the report. */
+export function firstVisitTexts(d: ReportData): string[] {
+  const b = d.browser_users;
+  if (!b?.first_visits) return [];
+  const one = (list: FirstVisit[] | undefined, when: string) => {
+    if (!list?.length) return "";
+    const good = list.filter((v) => v.ms !== null), kb = good.flatMap((v) => v.kb ?? []);
+    const time = good.length ? `${good.some((v) => v.at_most) ? "at most " : ""}${secs(median(good.map((v) => v.ms!)))} median, slowest ${secs(Math.max(...good.map((v) => v.ms!)))}, ${plural(good.length, "user")}${kb.length ? `, about ${sizeText(median(kb))} downloaded each` : ""}` : "none worked";
+    return `${when}: ${time}${good.length < list.length ? ` (${list.length - good.length} did not work: ${list.find((v) => v.error)!.error})` : ""}`;
+  };
+  const rows = [one(b.baseline?.first_visits, "before the journeys without load"), one(b.first_visits, "before the load started")].filter(Boolean);
+  const kb = (list: { downloaded_kb?: number }[] | undefined) => (list ?? []).flatMap((o) => o.downloaded_kb ?? []);
+  const base = kb(d.baseline?.list), load = kb(d.observations.list);
+  const [x, y] = [base, load].map((l) => (l.length ? median(l) : null));
+  return [
+    ...(rows.length ? [`Opening the start page with an empty cache, ${rows.join("; ")}. This is not part of any step time, ratio or the verdict.`] : []),
+    ...(x !== null || y !== null ? [`Downloaded in one journey after that (median): ${[x !== null && `${sizeText(x)} without load`, y !== null && `${sizeText(y)} during load`].filter(Boolean).join(", ")}.${x !== null && y !== null && x > 2 * y && x - y > UNEVEN_KB ? " The journeys without load downloaded clearly more, because pages after the start page were new to them. That makes their times longer and can hide a slowdown." : ""}`] : []),
+  ];
+}
+/** From this difference on, the two sides did not have the same amount to download. */
+const UNEVEN_KB = 100;
+
 const inLoad = (s: ObservationStep) => phasesOf(s).length > 0 && s.end_phase !== "after_test";
 /** Every step of the journey over all browser journeys during load. */
 export function loadSides(d: ReportData, fmt: (ms: number) => string): { id: string; kind: ObservationStep["kind"]; side: Side }[] {
@@ -112,7 +145,7 @@ export function vitalsText(d: ReportData): string {
     const w = b!.web_vitals[k], n = b!.baseline?.web_vitals[k];
     return `${name} ${w.med_ms} ms (slowest ${w.max_ms} ms, ${plural(w.count, "page load")})${n ? `, without load ${n.med_ms} ms` : ""}`;
   });
-  return rows.length ? `Opening the first page, median: ${rows.join("; ")}.${busyInLoad(d) ? " Not reliable: the load machine was too busy." : ""}` : "";
+  return rows.length ? `Opening the first page of a journey, median: ${rows.join("; ")}.${busyInLoad(d) ? " Not reliable: the load machine was too busy." : ""}` : "";
 }
 
 export const enoughSamples = (base: number, load: number): boolean => base >= MIN_BASELINE && load >= MIN_LOAD;

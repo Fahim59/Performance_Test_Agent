@@ -1,6 +1,6 @@
 // Stands in for k6 in the tests. node k6.cjs <mode> run ... --address <host:port>
 const { appendFileSync } = require("node:fs");
-const { createServer } = require("node:http");
+const { createServer, get } = require("node:http");
 const [mode, ...args] = process.argv.slice(2);
 const out = (e) => console.log(JSON.stringify({ level: "info", source: "console", msg: typeof e === "string" ? e : `PERF_BROWSER ${JSON.stringify(e)}` }));
 const [host, port] = args[args.indexOf("--address") + 1].split(":");
@@ -23,7 +23,21 @@ createServer((q, r) => { q.resume(); r.end("{}"); setTimeout(() => process.exit(
     out(`PERF_RESULT ${JSON.stringify({ ok: false, failures: [{ check: "c", evidence: pw }] })}`);
     process.exit(0);
   }
-  const { starts } = JSON.parse(process.env.PERF_BROWSER);
+  browser(JSON.parse(process.env.PERF_BROWSER));
+});
+
+async function browser({ users, gate }) {
+  // Like the real script: each user waits for its turn, opens the start page, then waits for the starts.
+  const ask = (user) => new Promise((r) => get(`${gate}/${user}`, (q) => { let t = ""; q.on("data", (d) => (t += d)).on("end", () => r(JSON.parse(t))); }));
+  const told = async (user, what) => { for (;;) { const v = (await ask(user))[what]; if (v) return v; await new Promise((r) => setTimeout(r, 50)); } };
+  if (mode === "browser-visit-hang") return;
+  if (mode === "browser-visit-crash") process.exit(2);
+  const bad = mode === "browser-visit-fails" ? 2 : 0;
+  for (let u = 1; u <= users; u++) {
+    await told(u, "visit");
+    out(u === bad ? { ev: "visit", user: u, error: `the start page was not ready for ${process.env.BU_PASSWORD}` } : { ev: "visit", user: u, error: null, ms: 2000 + u, at_most: u === 1, kb: 3000 });
+  }
+  const { starts } = await told(1, "go");
   const step = (id, result = "ok", more = {}) => JSON.stringify({ n: 1, id, kind: "measured", started_at_ms: Date.now(), ended_at_ms: Date.now() + 5, duration_ms: 5, t_end_source: "change", result, error: result === "ok" ? null : "expected result not visible", tab_visible: true, ...more });
   const journey = (s, ...outs) => { out({ ev: "start", id: s.id, user: s.user }); for (const o of outs) out({ ev: "out", id: s.id, out: o }); };
   const [a, b, c] = starts;
@@ -37,7 +51,7 @@ createServer((q, r) => { q.resume(); r.end("{}"); setTimeout(() => process.exit(
     process.exit(3);
   }
   journey(a, step("fill"), step("save", "ok", { success: true }));
-  out({ ev: "end", id: a.id, error: null });
+  out({ ev: "end", id: a.id, error: null, kb: 12 });
   if (mode === "browser") {
     console.log(JSON.stringify({ level: "error", source: "browser-console-api", msg: "app says TOPSECRET-token-of-the-page" }));
     console.log(JSON.stringify({ level: "error", msg: `failed for ${process.env.BU_PASSWORD}` }));
@@ -49,4 +63,4 @@ createServer((q, r) => { q.resume(); r.end("{}"); setTimeout(() => process.exit(
   if (mode === "browser-crash") setTimeout(() => process.exit(2), 100);
   if (mode === "browser-refused") { out({ ev: "refused", status: 401 }); setTimeout(() => process.exit(108), 100); }
   // browser-hang: runs until it is stopped
-});
+}

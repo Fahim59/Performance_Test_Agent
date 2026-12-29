@@ -1,5 +1,6 @@
 import { existsSync, statSync } from "node:fs";
 import { summarizeObservation, Tail } from "./runner.js";
+import { visitText } from "../browser/users.js";
 import { paths, readJson } from "../util/paths.js";
 
 const U = (e: any) => (e.unit === "users" ? " users" : "/min");
@@ -26,6 +27,8 @@ export function formatEvent(e: any): string | null {
       return `${time} PHASE_END ${e.name} | ${e.interrupted ? "INTERRUPTED (not evaluated)" : e.reached ? "LOAD_REACHED" : "LOAD_NOT_REACHED"} ${e.achieved_percent}% (${
         e.unit === "users" ? `active ${e.active_users ?? "-"}/${e.target_users} users, ${e.started}${e.planned_iterations ? `/${e.planned_iterations}` : ""} journeys` : `${e.started}/${e.expected}`
       }) dropped ${e.dropped_percent}% | p95 ${e.p95_ms ?? "-"}ms | biz fails ${e.business_failed}/${e.business_total}`;
+    case "browser_first_visit":
+      return `${time} BROWSER_FIRST_VISIT user ${e.user} | ${visitText(e)}`;
     case "browser_users_start":
       return `${time} BROWSER_USERS_START phase=${e.phase} | ${e.users} k6 browser users | ${e.planned} journeys planned`;
     case "browser_journey":

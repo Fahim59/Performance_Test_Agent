@@ -12,7 +12,7 @@ All runner output is compact; do not re-read files the runner already summarised
    (phases, rates, observed phases, thresholds, load tolerance, warnings). Always repeat the `baseline:` warning when it
    is there: each baseline journey creates one more real record, on top of the load, the precheck and the observations.
    Always repeat the `Chrome tab:` warning too: only the human can put Claude's tab in front.
-   With `driver: k6_browser` there is no such warning. Repeat the lines `browser users:`, `extra records:`,
+   With `driver: k6_browser` there is no such warning. Repeat the lines `browser users:`, `first visits:`, `extra records:`,
    `extra third-party calls:` and `extra sign-ins:` instead, before you ask for "Start test".
 4. Ask the human with AskUserQuestion: "Start <type> test for <j> (project <project>) with this plan against <base_url>?"
    Options: "Start test", "I will edit the profile first", "Cancel".
@@ -66,6 +66,8 @@ with the same kind of message: ask in the same way.
      `project=<project> run_id=<id> obs_id=<p>-1 phase=<p> journeys=<n> mode=load`. One observer at a time; if one is still
      running, do not start another: tell the human the phase was not observed because the observer was busy.
      Tell the human at once to click Claude's new tab once and then leave Chrome alone.
+   - `BROWSER_FIRST_VISIT` (only `driver: k6_browser`): a browser user opened the start page once, before the load. These lines come before the
+     first `PHASE_START`, so the load starts up to about a minute later than `RUN_START`. Relay as one short line.
    - `BROWSER_USERS_START`, `BROWSER_JOURNEY`, `BROWSER_SKIP`, `BROWSER_USERS_END`, `BROWSER_ERROR` (only `driver: k6_browser`):
      relay as one short line each. The runner does these journeys itself: never spawn the observer, never start them again.
      The load goes on when the browser users fail, and the report says so.

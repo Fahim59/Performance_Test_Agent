@@ -33,7 +33,7 @@ When showing the plan, point out to the human:
 - The baseline: before the load, Chrome does the journey `browser_observation.baseline_journeys` times without load (default 1).
   Each time creates one more real record.
 - The browser: `driver: claude_in_chrome` (default) or `k6_browser` (hidden browsers driven by k6, 3 users by default, one journey
-  per minute each). It is the human's choice. For `k6_browser` repeat the plan's lines about the browser users, the extra records, the
+  per minute each). It is the human's choice. For `k6_browser` repeat the plan's lines about the browser users, the first visits, the extra records, the
   extra third-party calls and the extra sign-ins. A slowdown is only called one with 3 good journeys without load and 5 during it.
 - The steady duration should be long enough for the settle window plus one observation (the runner warns).
 - The rate must stay under the environment's `max_journeys_per_minute` cap (B, C, D: estimated as

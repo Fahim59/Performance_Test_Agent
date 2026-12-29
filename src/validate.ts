@@ -130,6 +130,7 @@ function browserUserPlan(b: Pick<Bundle, "profile" | "timeline" | "observePhases
   const calls = thirdPartyCalls(observedJourney(b.profile));
   return [
     `browser users: ${bo.browser_users} hidden Chrome${bo.browser_users === 1 ? "" : "s"} driven by k6, with a temporary profile (never your own Chrome). Each starts one journey per minute: about ${load} during the load${base ? `, after ${base} without load` : ""}. Nothing to click.`,
+    `first visits: before the journeys without load and again before the load, each browser user opens the start page once, signed in, and keeps its cache. That creates no record, is reported apart, and is over before the load starts.`,
     commits ? `extra records: about ${all} more real records (${base} without load + ${load} during it), on top of the load and the precheck.` : "extra records: no saved step is marked commits: true, so the browser users should create none.",
     calls === null ? `extra third-party calls: not known, the last validation did not count them. Every one of the about ${all} browser journeys calls the third-party services its steps use.` : `extra third-party calls: about ${calls * all} (${calls} per browser journey in the last validation).`,
     `extra sign-ins: ${base ? `${Math.min(base, bo.browser_users)} before the load and ` : ""}${bo.browser_users} during it, one per browser user, again after 10 minutes. A refused sign-in is not tried again.`,

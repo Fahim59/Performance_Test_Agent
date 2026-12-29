@@ -5,7 +5,7 @@ import { finalVerdict, finished, ranOutsideLoad, resultText, type ReportData } f
 import { renderSummaryHtml, splitCells, callCells, hasBackground, hasSplit, hasRange, BACKGROUND_NOTE, SPLIT_HEAD, STEP_HEAD, SPLIT_NOTE, CALLS_NOTE, RANGE_NOTE } from "./summary.js";
 import { measuredText, stepTime } from "../chrome/duration.js";
 import { BASELINE_HEAD, baselineCells, baselineGroups, baselineNotes } from "./baseline.js";
-import { browserUserNotes, machineText, stepRows, vitalsText } from "./browser.js";
+import { browserUserNotes, firstVisitTexts, machineText, stepRows, visitorText, vitalsText } from "./browser.js";
 import { STATEMENT_TITLE, customerStatement } from "./statement.js";
 import { renderTechnicalHtml } from "./technical.js";
 
@@ -118,6 +118,8 @@ export function renderMarkdown(d: ReportData): string {
         "**Steps of all browser journeys during load** (median, slowest, number of journeys)",
         table(STEP_HEAD, stepRows(d, (ms) => `${ms}ms`)),
         `_${SPLIT_NOTE}_`,
+        visitorText(d),
+        firstVisitTexts(d).length ? `**First visit**\n\n${firstVisitTexts(d).join(" ")}` : "",
         machineText(d),
         vitalsText(d),
         browserUserNotes(d).map((n) => `- ${n}`).join("\n"),
