@@ -172,16 +172,17 @@ let actionError = ${o.readClickError ? `S.getItem(${q(KEY.clickErr)}) || null; S
 try { ${o.action} } catch (e) { actionError = String(e && e.message || e); }
 const ok = () => { try { return ${o.cond}; } catch (e) { return false; } };
 let tEnd = Date.now(), byTimer = false, range = null, late = 0;
-const look = performance.now(), firstCheck = !actionError && ok(), firstRest = performance.now() + (performance.now() - look) * ${CHECK_REST};
+const look = performance.now(), firstCheck = !actionError && ok(), firstRest = (performance.now() - look) * ${CHECK_REST};
 // Look when the page changes: Chrome slows timers to about 1 s in a hidden tab, but not this. The timer finds what is
 // no page change (a stylesheet, a typed value) and ends the wait.
 const found = firstCheck || !actionError && await new Promise((done) => {
-  let next = firstRest, later = 0, lastLook = Date.now();
+  let rest = firstRest, next = performance.now() + rest, later = 0, lastLook = Date.now();
   const end = (v) => { seen.disconnect(); clearInterval(timer); clearTimeout(later); done(v); };
   const watch = () => seen.observe(document, { subtree: true, childList: true, characterData: true, attributes: true });
-  // atOnce: called by the first page change since the last look, so the result cannot have been there before.
-  const check = (t, atOnce) => { if (later) { clearTimeout(later); later = 0; watch(); } const s = performance.now(); tEnd = Date.now(); if (ok()) { byTimer = t; late = atOnce ? 0 : tEnd - lastLook; if (late > ${LATE_MS}) range = [Math.round(lastLook - t0), Math.round(tEnd - t0)]; end(true); return true; }
-    lastLook = Date.now(); next = performance.now() + (performance.now() - s) * ${CHECK_REST}; };
+  // atOnce: called by the first page change since the last look, so the result was not there before. Only a result that
+  // is no page change can have been: the timer finds that one, unless the script had to rest for longer than the timer.
+  const check = (t, atOnce) => { if (later) { clearTimeout(later); later = 0; watch(); } const s = performance.now(); tEnd = Date.now(); if (ok()) { byTimer = t; late = atOnce && rest <= ${FALLBACK_MS} ? 0 : tEnd - lastLook; if (late > ${LATE_MS}) range = [Math.round(lastLook - t0), Math.round(tEnd - t0)]; end(true); return true; }
+    lastLook = Date.now(); rest = (performance.now() - s) * ${CHECK_REST}; next = performance.now() + rest; };
   // Many changes in a row: stop watching for the rest, because Chrome's note of every change costs the page time too.
   const seen = new MutationObserver(() => { const wait = next - performance.now(); if (wait <= 0) return check(false, true); seen.disconnect(); later = setTimeout(() => check(false), wait); });
   watch();
@@ -196,7 +197,7 @@ const error = actionError || (found ? null : 'expected result not visible within
 const r = { ...meta, started_at_ms: Math.round(t0), ended_at_ms: tEnd, ...(range ? { duration_ms: null, duration_range_ms: range, t_end_source: late ? 'late' : 'range' } : { duration_ms: tEnd - Math.round(t0), t_end_source: byTimer ? 'poll' : 'change' }),
   ...(found && !(range && !late) ? { late_ms: late } : {}), result: found ? 'ok' : (actionError ? 'failed' : 'timeout'), error, path: location.pathname.slice(0, 80) };
 ${o.capture ? `if (found) { try { r.capture = String(${o.capture}); } catch (e) { r.capture = null; } }` : ""}
-${o.success ? `r.success = found && (() => { try { return ${o.success.cond}; } catch (e) { return false; } })();${o.success.capture ? ` if (r.success) { try { r.business_result = String(${o.success.capture}); } catch (e) { r.business_result = null; } }` : ""}` : ""}
+${o.success ? `r.success = found;${o.success.capture ? ` if (r.success) { try { r.business_result = String(${o.success.capture}); } catch (e) { r.business_result = null; } }` : ""}` : ""}
 if (!found) r.evidence = (document.body?.innerText || '').replace(/\\s+/g, ' ').slice(0, 300);
 ${o.nav ? `const n = opened; if (n) r.nav = { ttfb_ms: Math.round(n.responseStart), first_paint_ms: firstPaint, dom_ms: Math.round(n.domContentLoadedEventEnd), load_ms: Math.round(n.loadEventEnd) };` : ""}
 const drawnAfter = await drawn(), states = [${o.nav ? "" : "drawnBefore, "}drawnAfter];
@@ -280,11 +281,13 @@ export function buildChromePlan(cs: ChromeSteps, baseUrl: string, maxWaitCapS: n
 
   const stepItems = used.map((s, i): BatchItem[] => {
     const m = meta[i];
-    const cond = condition(s.expect_text ? jsText(s.expect_text, vars) : undefined, s.expect_selector);
+    const own = condition(s.expect_text ? jsText(s.expect_text, vars) : undefined, s.expect_selector);
     const success =
       mode === "observe" && i === last
         ? { cond: condition(cs.success.text ? jsText(cs.success.text, vars) : undefined, cs.success.selector), capture: cs.success.capture_js }
         : undefined;
+    // The customer is done when the final result is there, so the last step ends then: the wait for it is part of its time.
+    const cond = success ? `(${own}) && (${success.cond})` : own;
     const base = { meta: { n: m.n, id: m.id, kind: m.kind }, cond, maxMs: m.max_wait_ms, capture: s.capture_js, success, install, continueOnFailure: mode === "dry-run" };
     if (s.action === "navigate") return [{ name: "navigate", input: { url: subst(s.url!, vars), tabId: TAB } }, SETTLE, js(stepJs({ ...base, tStart: "performance.timeOrigin", action: "", nav: true }))];
     if (s.action === "click" && s.navigates)

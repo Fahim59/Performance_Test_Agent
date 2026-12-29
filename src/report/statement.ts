@@ -46,9 +46,12 @@ function notMeasured(d: ReportData): string {
     const s = o.list.map(stuckAt).find((x) => x);
     return `Chrome ran only outside the load${s ? `, and it could not finish there either (${human(s.id)})` : ""}`;
   }
-  if (o.list.some((x) => x.status !== "complete")) return "the browser tool failed before the journey was finished";
-  if (o.list.some((x) => (x.steps ?? []).some(inBackground))) return "Chrome's tab was in the background, so its times are not reliable";
-  return "no measured Chrome step ran during the load";
+  const inside = o.list.filter((x) => !ranOutsideLoad(x));
+  const why = [
+    inside.some((x) => x.failure_cause === "tooling" && !finished(x)) && "the browser tool failed before the journey was finished",
+    inside.some((x) => (x.steps ?? []).some(inBackground)) && "Chrome's tab was in the background, so its times are not reliable",
+  ].filter(Boolean);
+  return why.length ? why.join(", and ") : "no measured Chrome step ran during the load";
 }
 
 const WHY: Record<NonNullable<Side["why"]>, (many: boolean) => string> = {
@@ -98,7 +101,7 @@ export function customerStatement(d: ReportData): string {
   }
 
   const verdict = finalVerdict(d).verdict;
-  const groups = baselineGroups({ ...d, observations: { ...d.observations, list: usable } });
+  const groups = baselineGroups(d);
   const rows = groups.flatMap((g) => g.rows.filter((r) => r.kind === "measured").map((r) => ({ ...r, phases: g.phases })));
   const compared = rows.filter((r) => r.diff_ms !== null);
   const notes: (string | false)[] = (["range", "background", "failed", "not run"] as const).map((why) => {

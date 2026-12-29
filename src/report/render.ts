@@ -1,7 +1,7 @@
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { paths, ensureDir } from "../util/paths.js";
 import { formatDuration } from "../util/duration.js";
-import { finalVerdict, ranOutsideLoad, resultText, type ReportData } from "./summarize.js";
+import { finalVerdict, finished, ranOutsideLoad, resultText, type ReportData } from "./summarize.js";
 import { renderSummaryHtml, splitCells, callCells, hasBackground, hasSplit, hasRange, BACKGROUND_NOTE, SPLIT_HEAD, SPLIT_NOTE, CALLS_NOTE, RANGE_NOTE } from "./summary.js";
 import { measuredText, stepTime } from "../chrome/duration.js";
 import { BASELINE_HEAD, baselineCells, baselineGroups, baselineNotes } from "./baseline.js";
@@ -101,7 +101,7 @@ export function renderMarkdown(d: ReportData): string {
       o.obs_id,
       o.phase_requested,
       (o.phases_spanned ?? []).join(" → "),
-      o.status === "complete" ? "complete" : "**incomplete**",
+      finished(o) ? "complete" : "**incomplete**",
       o.measured_ms ? measuredText(o, (ms) => `${(ms / 1000).toFixed(2)}s`) : "-",
       resultText(o) === "met" ? "met" : `**${resultText(o)}**`,
       typeof o.business_result === "string" ? o.business_result : JSON.stringify(o.business_result ?? null),

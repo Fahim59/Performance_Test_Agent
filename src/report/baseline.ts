@@ -1,7 +1,7 @@
 import { BACKGROUND, inBackground, leastMs, mostMs, stepRange, stepTime, timeText } from "../chrome/duration.js";
 import { MIN_SPLIT_MS, hasSplit, human } from "./summary.js";
 import { SLOWER_MIN_MS, SLOWER_MIN_PERCENT } from "./statement.js";
-import { phasesOf, type Observation, type ObservationStep, type ReportData } from "./summarize.js";
+import { TOOLING, phasesOf, type Observation, type ObservationStep, type ReportData } from "./summarize.js";
 
 /**
  * Each browser step without load (the baseline) next to the same step during load. It only informs: nothing here is
@@ -63,7 +63,8 @@ const spread = (ran: ObservationStep[], fmt: Fmt): string => {
 };
 
 function side(steps: ObservationStep[], fmt: Fmt): Side {
-  const ran = steps.filter((s) => s.result !== "not_run");
+  // A step the browser tool broke off says nothing about the app.
+  const ran = steps.filter((s) => s.result !== "not_run" && !(s.result !== "ok" && TOOLING.test(s.error ?? "")));
   const none = { ms: null, app: "-", samples: ran.length, parts: null };
   if (!ran.length) return { ...none, text: "-", why: "not run" };
   const failed = ran.filter((s) => s.result !== "ok").length;

@@ -953,6 +953,29 @@ describe("end of a step and tab state", () => {
     // A result that is no page change is found by the timer, still as one number.
     expect((await step((show) => setTimeout(show, 330))).duration_range_ms).toBeUndefined();
   });
+  it("a result that is no page change, found by an unrelated change after a long rest: a range too", async () => {
+    let on = 0, looked = 0, fired = false;
+    fakePage({ "#a": { text: "a", onClick: () => { on = Date.now(); } } }, () => { if (!on) return ""; const e = performance.now() + 40; while (performance.now() < e); looked = Date.now(); return Date.now() - on >= 100 ? "Done" : ""; });
+    const t = setInterval(() => { if (looked && !fired && Date.now() - looked >= 362) { fired = true; g.__changed?.(); } }, 1);
+    const s = (await runChunks(plan("9s"))).steps[0];
+    clearInterval(t);
+    expect(s).toMatchObject({ result: "ok", duration_ms: null, t_end_source: "late" });
+    expect(s.duration_range_ms[0]).toBeLessThanOrEqual(100);
+    expect(s.duration_range_ms[1]).toBeGreaterThan(300);
+  });
+  it("the last step ends when the final result is there, so a wait for it is in the step's time", async () => {
+    const final = (max: string) => buildChromePlan(ChromeSteps.parse({ journey: "demo", start_url: "{{base_url}}/create", stop_rule: "stop", success: { text: "Order saved" }, steps: [{ id: "a", kind: "measured", do: "a", action: "click", selector: "#a", expect_text: "Done", max_wait: max }] }), "https://x.test", 2, 50);
+    let text = "";
+    fakePage({ "#a": { text: "a", onClick: () => { text = "Done"; setTimeout(() => { text = "Done. Order saved"; }, 200); } } }, () => text);
+    const o = await runChunks(final("1s"));
+    expect(o.success_condition_met).toBe(true);
+    expect(o.steps[0].duration_ms).toBeGreaterThanOrEqual(190);
+    expect(o.steps[0].duration_ms).toBeLessThan(300);
+    fakePage({ "#a": { text: "a", onClick: () => { text = "Done"; } } }, () => text);
+    const never = await runChunks(final("300ms"));
+    expect(never).toMatchObject({ status: "incomplete", success_condition_met: false });
+    expect(never.steps[0]).toMatchObject({ result: "timeout", success: false }); // stored like any other step that got stuck
+  });
   it("the same real time with light and with slow looks is not called a slowdown", async () => {
     const at = (s: any) => ({ ...s, start_phase: "steady", end_phase: "steady" });
     const light = at(await seen(300, () => 0)), heavy = at(await seen(300, (n) => (n === 0 ? 100 : 0)));
@@ -1333,7 +1356,7 @@ describe("customer statement at the top of the report", () => {
   it("1. a stuck step after the load, or a browser tool error, is not a stuck customer", () => {
     const after = { start_phase: "after_test", end_phase: "after_test" };
     expect(say(null, [obs([st("a", 0, 0, 0, { result: "timeout", ...after })])], "FAIL")).toMatch(/was not measured: Chrome ran only outside the load, and it could not finish there either \(A\)\./);
-    expect(say(null, [obs([st("a", 0, 0, 0, { result: "failed", error: "tooling: Detached while handling command" })])], "INCONCLUSIVE")).toMatch(/was not measured: the browser tool failed/);
+    expect(say(null, [obs([st("a", 0, 0, 0, { result: "failed", error: "tooling: Detached while handling command" })], "steady", { failure_cause: "tooling" })], "INCONCLUSIVE")).toMatch(/was not measured: the browser tool failed/);
   });
   it("2. not measured: Chrome off, no journey, outside the load, tab not reliable", () => {
     const end = ". The other results come from simulated customers only.";
@@ -1409,6 +1432,14 @@ describe("customer statement at the top of the report", () => {
     expect(baselineGroups(data(base, run("recovery", "recovery"))).map((g) => [g.phase, g.samples, g.rows.map((r) => r.id)])).toEqual([["peak", 1, ["open"]], ["recovery", 1, ["save"]]]);
     // Planned for peak, but every step ran in recovery: peak was not measured.
     expect(say(base, [obs([st("open", 100, 0, 0, { start_phase: "recovery", end_phase: "recovery" }), st("save", 500, 0, 0, { start_phase: "recovery", end_phase: "recovery" })], "peak")])).toContain("Peak was not measured");
+  });
+  it("the statement and the table use the same journeys, also one that the tool broke off", () => {
+    const d = data([[st("fill", 500), st("save", 100)]], [obs([st("fill", 1000), st("save", 100)], "steady"), obs([st("fill", 400), st("save", 0, 0, 0, { result: "failed", error: "tooling: Detached", duration_ms: null })], "steady", { status: "incomplete", success_condition_met: false, failure_cause: "tooling" })]);
+    const rows = baselineGroups(d)[0].rows;
+    expect(rows[0]).toMatchObject({ load: { ms: 700 }, diff_ms: 200 });
+    expect(rows[1].load).toMatchObject({ ms: 100, samples: 1 }); // the broken-off step is no app failure
+    expect(customerStatement(d)).not.toContain("slower during load");
+    expect(customerStatement(d)).toContain("No clear slowdown");
   });
   it("a step that ran through three phases names all of them", () => {
     const run = [obs([st("save", 2000, 0, 0, { start_phase: "peak", end_phase: "recovery", phases: ["peak", "ramp_down", "recovery"] })], "peak")];
@@ -1752,6 +1783,64 @@ describe("baseline without load", () => {
     expect(row([1200, 3400], 1)).toEqual(["FAIL", expect.stringMatching(/1\.2 s to 3\.4 s\|+✘ Fail/)]);
     const none = journeys([{ steps: [{ id: "fill" }], tool: "tooling: x" }], 5);
     expect(renderSummaryHtml(none)).toMatch(/no finished journey<\/td><td class="no">Not measured/);
+  });
+  it("a step still running when the load ends ran through every phase that was left, and all of them count for the verdict", () => {
+    const s = setup();
+    finished(s, { fill: 10, save: 10 });
+    const file = (f: string) => paths.runFile(s.id, f), tl = JSON.parse(readFileSync(file("timeline.json"), "utf8")), ph = JSON.parse(readFileSync(file("phases.json"), "utf8"));
+    const steady = tl.phases.find((p: any) => p.name === "steady"), start = T + 300_000 + (steady.end_s - 5) * 1000;
+    tl.phases.push({ ...steady, name: "ramp_down", start_s: steady.end_s, end_s: steady.end_s + 10 }, { ...steady, name: "recovery", start_s: steady.end_s + 10, end_s: steady.end_s + 20 });
+    put(file("timeline.json"), JSON.stringify(tl));
+    const of = (recovery: boolean) => {
+      const own = ph.find((p: any) => p.name === "steady");
+      put(file("phases.json"), JSON.stringify([...ph, { ...own, name: "ramp_down" }, { ...own, name: "recovery", reached: recovery, achieved_percent: recovery ? 100 : 50 }]));
+      put(file("observations/steady-1.json"), JSON.stringify({ obs_id: "steady-1", phase_requested: "steady", outputs: [JSON.stringify({ id: "fill", result: "ok", started_at_ms: start - 100, ended_at_ms: start, duration_ms: 100 }), JSON.stringify({ id: "save", result: "timeout", error: "expected result not visible within 45s", started_at_ms: start, ended_at_ms: start + 45_000, duration_ms: 45_000 })] }));
+      return summarize(s.id);
+    };
+    const d = of(false);
+    expect(d.observations.list[0].phases_spanned).toEqual(["steady", "ramp_down", "recovery", "after_test"]);
+    expect(d.customer_statement).toContain("during load (Steady, Ramp Down and Recovery)");
+    expect(d.verdict_proposal.verdict).toBe("INCONCLUSIVE"); // recovery missed its load and the step was stuck there too
+    expect(of(true).verdict_proposal.verdict).toBe("FAIL");
+  });
+  it("a journey whose result the page confirmed counts as finished, also when the tool failed after it", () => {
+    const after = { steps: good, tool: "tooling: Detached while handling command" };
+    const one = journeys([after]);
+    expect(one.verdict_proposal.verdict).toBe("PASS");
+    expect(one.verdict_proposal.reasons.join()).not.toContain("no usable browser observation");
+    expect(one.verdict_proposal.reasons.join()).toContain("browser tooling error");
+    const two = journeys([{ steps: good }, after]);
+    expect(two.observations).toMatchObject({ complete: 2, incomplete: 0 });
+    expect(renderSummaryHtml(two)).toContain("2 real-user sessions in Chrome: 2 finished, 0 did not");
+    expect(renderMarkdown(two)).not.toContain("**incomplete**");
+    expect(journeys([{ ...after, at: 400_000 }]).verdict_proposal.verdict).toBe("INCONCLUSIVE"); // outside the load it is still no evidence
+  });
+  it("names a hidden tab as the reason, not a tool that did not fail", () => {
+    const hid = good.map((s) => ({ ...s, tab_visible: false })), late = { at: 400_000, steps: [{ id: "fill", result: "timeout", error: "expected result not visible within 30s" }] };
+    const text = journeys([{ steps: hid }, late]).customer_statement!;
+    expect(text).toContain("Chrome's tab was in the background");
+    expect(text).not.toContain("browser tool failed");
+  });
+  it("files in the oldest format: the statement and the cause agree with what the observer wrote", () => {
+    const old = (o: object) => {
+      const s = setup(), t = T + 360_000;
+      finished(s, { fill: 10, save: 10 });
+      put(paths.runFile(s.id, "observations/steady-1.json"), JSON.stringify({ obs_id: "steady-1", phase_requested: "steady", success_condition_met: false, steps: ["fill", "save"].map((id, i) => ({ id, kind: "measured", result: "ok", started_at_ms: t + i * 100, ended_at_ms: t + i * 100 + 100, duration_ms: 100 })), ...o }));
+      return summarize(s.id);
+    };
+    const missing = old({ status: "complete" });
+    expect(missing.verdict_proposal.verdict).toBe("FAIL");
+    expect(missing.customer_statement).toContain("The customer could not finish: the expected result did not appear after Save");
+    // Broken off: a failure only when a step recorded one of the app.
+    const last = (x: object) => ({ steps: [{ id: "fill", kind: "measured", result: "ok", started_at_ms: T + 360_000, ended_at_ms: T + 360_100, duration_ms: 100 }, { id: "save", kind: "measured", result: "failed", started_at_ms: T + 360_100, ended_at_ms: T + 360_200, duration_ms: 100, ...x }] });
+    const app = old({ status: "incomplete", error: "step save failed", ...last({ error: "click target not found" }) });
+    expect(app.verdict_proposal.verdict).toBe("FAIL");
+    expect(app.customer_statement).toContain("The customer could not finish: Save failed");
+    for (const o of [{ error: "CDP sendCommand Runtime.evaluate timed out after 45000ms" }, { error: "Save button never enabled" }, { error: "step save failed", ...last({ error: "Detached while handling command" }) }, { error: null, ...last({ error: "tooling: x" }) }]) {
+      const d = old({ status: "incomplete", ...o });
+      expect(d.verdict_proposal.verdict).toBe("INCONCLUSIVE");
+      expect(d.customer_statement).toContain("the browser tool failed before the journey was finished");
+    }
   });
   it("a lost tool output is not a failure of the app", () => {
     for (const steps of [[{ id: "fill" }], [{ id: "save", success: true }]]) {

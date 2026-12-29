@@ -26,7 +26,7 @@ export interface ObservationStep extends StepSplit, StepTime {
   evidence?: string | null;
   start_phase?: string | null;
   end_phase?: string | null;
-  /** Every phase the step ran in, when there are more than its first and last. */
+  /** Every load phase the step ran in, when there is more than one. */
   phases?: string[];
   /** Last step only: was the journey's final result there? */
   success?: boolean;
@@ -47,6 +47,8 @@ export interface Observation extends Partial<MeasuredTime> {
   phases_spanned?: string[];
   /** "app" when the page did not show the expected result; "tooling" when the browser tooling failed. */
   failure_cause?: "app" | "tooling" | null;
+  /** The page looked for the final result and it was not there. */
+  result_missing?: boolean;
 }
 
 export interface ReportData {
@@ -132,10 +134,12 @@ export function summarize(runId: string): ReportData {
       for (const s of o.steps ?? []) {
         if (t0 && s.started_at_ms) s.start_phase = phaseOf(s.started_at_ms);
         if (t0 && s.ended_at_ms) s.end_phase = phaseOf(s.ended_at_ms);
-        const [from, to] = [s.start_phase, s.end_phase].map((p) => tl.phases.findIndex((x) => x.name === p));
-        if (from >= 0 && to > from + 1) s.phases = tl.phases.slice(from, to + 1).map((p) => p.name);
+        // Still running when the load ended: it also ran through every phase that was left.
+        const ran = tl.phases.filter((p) => p.start_s < (meta.ended_early_s ?? Infinity)).map((p) => p.name);
+        const from = ran.indexOf(s.start_phase ?? ""), to = s.end_phase === "after_test" ? ran.length - 1 : ran.indexOf(s.end_phase ?? "");
+        if (from >= 0 && to > from) s.phases = ran.slice(from, to + 1);
       }
-      o.phases_spanned = [...new Set((o.steps ?? []).flatMap((s) => s.phases ?? [s.start_phase, s.end_phase]).filter(Boolean) as string[])];
+      o.phases_spanned = [...new Set((o.steps ?? []).flatMap((s) => [s.start_phase, ...(s.phases ?? []), s.end_phase]).filter(Boolean) as string[])];
       Object.assign(o, measuredTime(o.steps ?? []));
       judge(o);
       list.push(o);
@@ -192,8 +196,8 @@ export function summarize(runId: string): ReportData {
     observations: {
       planned_phases: tl.observe_phases ?? [],
       total: list.length,
-      complete: list.filter((o) => o.status === "complete").length,
-      incomplete: list.filter((o) => o.status !== "complete").length,
+      complete: list.filter(finished).length,
+      incomplete: list.filter((o) => !finished(o)).length,
       skipped,
       browser_limit_s: browserLimit,
       worst_measured_s: worst === null ? null : Math.round(worst * 1000) / 1000,
@@ -233,20 +237,21 @@ export const phasesOf = (s: ObservationStep): string[] => s.phases ?? [...new Se
 export const NO_RESULT = "the expected final result did not appear";
 
 /** Every step worked, but the page itself recorded that the journey's final result was not there. */
-export function resultMissing(o: Pick<Observation, "status" | "success_condition_met"> & { steps?: ObservationStep[] }): boolean {
+export function resultMissing(o: Pick<Observation, "status" | "success_condition_met" | "result_missing"> & { steps?: ObservationStep[] }): boolean {
   const last = o.steps?.at(-1);
+  if (o.result_missing) return true;
   return last?.success !== undefined ? last.result === "ok" && !last.success : o.status === "complete" && o.success_condition_met === false;
 }
 
 /** The step where the customer got stuck, as the page recorded it. A browser tooling error says nothing about the app. */
-export function stuckAt(o: Pick<Observation, "status" | "success_condition_met"> & { steps?: ObservationStep[] }): ObservationStep | undefined {
+export function stuckAt(o: Pick<Observation, "status" | "success_condition_met" | "result_missing"> & { steps?: ObservationStep[] }): ObservationStep | undefined {
   const bad = o.steps?.find((s) => s.result === "failed" || s.result === "timeout");
   if (bad) return TOOLING.test(bad.error ?? "") ? undefined : bad;
   return resultMissing(o) ? o.steps?.at(-1) : undefined;
 }
 
 /** The journey ran to its end and the page confirmed the result, so its time counts, also when the tool failed after that. */
-export const finished = (o: Observation): boolean => o.status === "complete" || (o.failure_cause === "tooling" && o.success_condition_met && o.steps.every((s) => s.result === "ok"));
+export const finished = (o: Observation): boolean => o.status === "complete" || (o.failure_cause === "tooling" && o.success_condition_met && (o.steps ?? []).every((s) => s.result === "ok"));
 
 /** The final result in words. After a tool error nobody looked, which is not the same as "not there". */
 export const resultText = (o: Observation): "met" | "not met" | "could not be checked" => (o.success_condition_met ? "met" : o.failure_cause === "tooling" ? "could not be checked" : "not met");
@@ -259,6 +264,7 @@ function judge(o: Observation): void {
     o.failure_cause = o.status === "complete" ? null : "tooling";
     return;
   }
+  o.result_missing = resultMissing(o) || undefined;
   const own = stuck && stuck.result !== "ok" ? (stuck.error ?? stuck.result) : NO_RESULT;
   o.error = o.error && TOOLING.test(o.error) ? `${own}; after that the browser tool failed too (${o.error})` : own;
   o.status = "incomplete";
@@ -292,7 +298,7 @@ export function isBelowSuccessLimit(d: ReportData): boolean {
  */
 export function browserPhaseNotes(d: ReportData): string[] {
   return d.observations.list
-    .filter((o) => o.status === "complete" && o.phase_requested && o.phases_spanned?.some((p) => p !== o.phase_requested))
+    .filter((o) => finished(o) && o.phase_requested && o.phases_spanned?.some((p) => p !== o.phase_requested))
     .map((o) => `browser not fully measured in ${o.phase_requested}: observation ${o.obs_id} ran in ${o.phases_spanned!.join(" and ")}`);
 }
 
@@ -404,7 +410,7 @@ export function proposeVerdict(d: ReportData): { verdict: Verdict; reasons: stri
   const limitBroken = failedThresholds.length > 0 || phaseFailures.length > 0;
   const incomplete = d.observations.list.filter((o) => (o.status !== "complete" || resultMissing(o)) && o.failure_cause !== "tooling");
   const toolingFailed = d.observations.list.filter((o) => o.status !== "complete" && o.failure_cause === "tooling");
-  const usable = d.observations.list.filter((o) => o.status === "complete" || o.failure_cause !== "tooling");
+  const usable = d.observations.list.filter((o) => finished(o) || o.failure_cause !== "tooling");
   const slow = d.observations.browser_limit_s !== null && d.observations.worst_measured_s !== null && d.observations.worst_measured_s > d.observations.browser_limit_s;
 
   if (notReached.length) {
