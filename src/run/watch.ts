@@ -1,5 +1,5 @@
 import { existsSync, statSync } from "node:fs";
-import { Tail } from "./runner.js";
+import { summarizeObservation, Tail } from "./runner.js";
 import { paths, readJson } from "../util/paths.js";
 
 const U = (e: any) => (e.unit === "users" ? " users" : "/min");
@@ -75,7 +75,7 @@ export async function watch(runId: string, fromStart: boolean): Promise<void> {
 export function statusLine(runId: string): string {
   const s = readJson(paths.runFile(runId, "status.json"));
   if (!s) return `no status yet for ${runId}`;
-  const obs = s.observation ? `${s.observation.obs_id} step ${s.observation.step_index}/${s.observation.step_total} ${s.observation.step_id ?? ""}` : "idle";
+  const obs = summarizeObservation(s.observation) ?? "idle";
   const lines = [
     `run ${s.run_id} [${s.state}] ${s.elapsed_s}s/${s.total_s}s phase=${s.phase ?? "-"}`,
     s.unit === "users"

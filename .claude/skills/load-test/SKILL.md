@@ -30,6 +30,8 @@ Default observation: one journey in `steady`.
 C, D = all planned journeys started (and users active, if k6 sampled them).
 
 When showing the plan, point out to the human:
+- The baseline: before the load, Chrome does the journey `browser_observation.baseline_journeys` times without load (default 1).
+  Each time creates one more real record.
 - The steady duration should be long enough for the settle window plus one observation (the runner warns).
 - The rate must stay under the environment's `max_journeys_per_minute` cap (B, C, D: estimated as
   users x 60 / `virtual_users.expected_journey_seconds`).

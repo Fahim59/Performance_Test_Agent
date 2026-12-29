@@ -1,13 +1,16 @@
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { paths, ensureDir } from "../util/paths.js";
 import { formatDuration } from "../util/duration.js";
-import { ranOutsideLoad, type ReportData } from "./summarize.js";
-import { renderSummaryHtml } from "./summary.js";
+import { finalVerdict, finished, ranOutsideLoad, resultText, type ReportData } from "./summarize.js";
+import { renderSummaryHtml, splitCells, callCells, hasBackground, hasSplit, hasRange, BACKGROUND_NOTE, SPLIT_HEAD, SPLIT_NOTE, CALLS_NOTE, RANGE_NOTE } from "./summary.js";
+import { measuredText, stepTime } from "../chrome/duration.js";
+import { BASELINE_HEAD, baselineCells, baselineGroups, baselineNotes } from "./baseline.js";
+import { STATEMENT_TITLE, customerStatement } from "./statement.js";
 import { renderTechnicalHtml } from "./technical.js";
 
 const table = (head: string[], rows: (string | number | null | undefined)[][]) =>
   rows.length
-    ? [`| ${head.join(" | ")} |`, `|${head.map(() => "---").join("|")}|`, ...rows.map((r) => `| ${r.map((c) => (c ?? "-").toString().replace(/\|/g, "\\|")).join(" | ")} |`)].join("\n")
+    ? [`| ${head.join(" | ")} |`, `|${head.map(() => "---").join("|")}|`, ...rows.map((r) => `| ${r.map((c) => (c ?? "-").toString().trim().replace(/\s*[\r\n]\s*/g, " ").replace(/\|/g, "\\|")).join(" | ")} |`)].join("\n")
     : "_none_";
 
 const pct = (v: number | null) => (v === null ? "-" : `${Math.round(v * 10000) / 100}%`);
@@ -98,9 +101,9 @@ export function renderMarkdown(d: ReportData): string {
       o.obs_id,
       o.phase_requested,
       (o.phases_spanned ?? []).join(" → "),
-      o.status === "complete" ? "complete" : "**incomplete**",
-      o.measured_ms ? `${(o.measured_ms / 1000).toFixed(2)}s` : "-",
-      o.success_condition_met ? "met" : "**not met**",
+      finished(o) ? "complete" : "**incomplete**",
+      o.measured_ms ? measuredText(o, (ms) => `${(ms / 1000).toFixed(2)}s`) : "-",
+      resultText(o) === "met" ? "met" : `**${resultText(o)}**`,
       typeof o.business_result === "string" ? o.business_result : JSON.stringify(o.business_result ?? null),
       o.failure_cause ? `${o.failure_cause}: ${o.error ?? ""}` : "",
     ]),
@@ -110,12 +113,19 @@ export function renderMarkdown(d: ReportData): string {
       (o) =>
         `**${o.obs_id} steps**\n\n` +
         table(
-          ["#", "Step", "Kind", "Started in", "Ended in", "Duration", "Result", "Evidence"],
-          o.steps.map((s, i) => [i + 1, s.id, s.kind, s.start_phase, s.end_phase, `${s.duration_ms}ms`, s.result === "ok" ? "ok" : `**${s.result}**`, (s.error ?? s.evidence ?? "").slice(0, 160)]),
+          ["#", "Step", "Kind", "Started in", "Ended in", "Duration", ...(hasSplit(o.steps) ? [...SPLIT_HEAD, "Calls (app + third party)", "Slowest call"] : []), "Result", "Evidence"],
+          o.steps.map((s, i) => [i + 1, s.id, s.kind, s.start_phase, s.end_phase, stepTime(s, (ms) => `${ms}ms`), ...(hasSplit(o.steps) ? [...splitCells(s), ...callCells(s)] : []), s.result === "ok" ? "ok" : `**${s.result}**`, (s.error ?? s.evidence ?? "").slice(0, 160)]),
         ) +
+        (hasSplit(o.steps) ? `\n\n_${SPLIT_NOTE} ${CALLS_NOTE}_` : "") +
+        (hasRange(o.steps) ? `\n\n_${RANGE_NOTE}_` : "") +
+        (hasBackground(o.steps) ? `\n\n_${BACKGROUND_NOTE}_` : "") +
         (o.screenshot ? `\n\nFailure screenshot: \`${o.screenshot}\`` : ""),
     )
     .join("\n\n");
+  const notes = baselineNotes(d);
+  const baseline = notes.length
+    ? ["### With and without load", ...baselineGroups(d).map((g) => `**${g.phase}**\n\n` + table(BASELINE_HEAD, g.rows.map((r) => [r.id, ...baselineCells(r)]))), `_${notes.join(" ")}_`].join("\n\n")
+    : "";
   const skipped = d.observations.skipped.length
     ? d.observations.skipped.map((s) => `- ${s.phase}: ${s.reason} (achieved ${s.achieved_percent}% of target). Chrome was not opened.`).join("\n")
     : "_none_";
@@ -123,6 +133,7 @@ export function renderMarkdown(d: ReportData): string {
     ? table(["Check", "Count (sampled)", "Example evidence"], d.failed_samples.map((f) => [f.check, f.count, JSON.stringify(f.example).slice(0, 200)]))
     : "_none_";
 
+  const fv = finalVerdict(d);
   const vars: Record<string, string> = {
     journey: d.journey,
     test_type: d.test_type,
@@ -134,7 +145,9 @@ export function renderMarkdown(d: ReportData): string {
     state: d.state,
     k6_exit_code: String(d.k6_exit_code),
     generated_at: new Date().toISOString(),
-    verdict: d.verdict_proposal.verdict,
+    verdict: fv.verdict,
+    verdict_note: fv.downgraded ? ` (the automatic checks gave ${fv.mechanical}; the investigation lowered it: ${fv.why})` : "",
+    customer_statement: `**${STATEMENT_TITLE}** ${customerStatement(d)}`,
     observation_sentence: observationSentence(d),
     load_table: loadTable,
     load_model: d.load_model,
@@ -147,6 +160,7 @@ export function renderMarkdown(d: ReportData): string {
     k6_errors: d.k6_errors.length ? d.k6_errors.map((e) => `- \`${e}\``).join("\n") : "_none_",
     observation_table: obsTable,
     observation_steps: obsSteps,
+    baseline_section: baseline,
     skipped_list: skipped,
     verdict_reasons: d.verdict_proposal.reasons.length ? "\n\n" + d.verdict_proposal.reasons.map((r) => `- ${r}`).join("\n") : "none",
     analysis,

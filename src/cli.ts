@@ -1,4 +1,5 @@
 #!/usr/bin/env -S npx tsx
+import { stepTime } from "./chrome/duration.js";
 import { existsSync, copyFileSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 import { loadBundle, loadJourneyRecord, loadChromeSteps, lintK6Script, lintK6Warnings, lintChromeSteps, estimatedPeakRate } from "./validate.js";
@@ -10,7 +11,8 @@ import { Environment } from "./schema/environment.js";
 import { runTest } from "./run/runner.js";
 import { watch, statusLine } from "./run/watch.js";
 import { runSmoke, validationVerdict, type SmokeResult, type ValidationVerdict } from "./run/smoke.js";
-import { precheck, precheckInputs, staleInputs, journeyValidationStatus } from "./precheck.js";
+import { precheck, precheckInputs, journeyValidationStatus } from "./precheck.js";
+import { baselineId, baselineJourneys, baselineTime, doesNotFit, notARun, prepareBaseline, readBaseline, runBlocked } from "./baseline.js";
 import { summarize, describeLoad } from "./report/summarize.js";
 import { compareRunIds } from "./report/compare.js";
 import { writeReport, observationSentence } from "./report/render.js";
@@ -49,7 +51,14 @@ Journeys
 Runs
   precheck <profile.yaml> [--run-id <id>]       environment, test data, journey validation, 1 API smoke journey
   new-run-id <profile.yaml>                     print a fresh run id
-  run <profile.yaml> --run-id <id>              start k6 and emit phase events (run in background)
+  baseline <profile.yaml> --run-id <id>         after precheck, before run: prepare runs/<id>-baseline/ (the same Chrome journey
+                                                without load; browser_observation.baseline_journeys, 0 = off)
+  baseline-check <run-id> [<profile.yaml>]      print each baseline step; exit 0 when complete, 3 when not (ask the human);
+                                                with the profile: also 3 when Chrome would not fit into the observed phase
+  run <profile.yaml> --run-id <id> [--without-baseline] [--chrome-may-not-fit]
+                                                start k6 and emit phase events (run in background); refuses without a complete
+                                                baseline, or when Chrome would end less than 30s before its phase
+                                                does. Each flag skips one check, only after the human said yes
   watch <run-id> [--from-start]                 stream one line per event until the run ends (Monitor command)
   status <run-id>                               live summary table
   stop <run-id>                                 ask the runner to end k6 early (human request only)
@@ -91,6 +100,9 @@ function envOrExit(name: string) {
   return r.value;
 }
 
+const stepLine = (s: any) =>
+  `${String(s.result).padEnd(8)} ${String(s.id).padEnd(24)} ${s.result === "ok" ? stepTime(s, (ms) => `${ms}ms`) : `${s.error ?? ""}${s.evidence ? ` | page: ${String(s.evidence).slice(0, 120)}` : ""}`}`;
+
 async function main() {
   const argv = process.argv.slice(2);
   const at = argv.indexOf("--project");
@@ -104,6 +116,12 @@ async function main() {
     }
     loadDotEnv();
   }
+  // A baseline folder is not a run: no command may read it, stop it or start load in it as one.
+  if (["precheck", "baseline", "baseline-check", "run", "watch", "status", "stop", "summarize", "report", "compare", "dry-run-report", "validation-verdict"].includes(cmd ?? ""))
+    for (const a of args.filter((a) => /-baseline$/.test(a) && !a.startsWith("--"))) {
+      const why = notARun(a);
+      if (why) fail(why, 2);
+    }
   switch (cmd) {
     case "init-project": {
       try {
@@ -225,7 +243,7 @@ async function main() {
       const runId = `dryrun-${j}-${timestampId()}`;
       let plan: ChromePlan;
       try {
-        plan = writeChromePlan(j, env.base_url, runId, 10, 50, "dry-run");
+        plan = writeChromePlan(j, env, runId, 10, 50, "dry-run");
       } catch (e) {
         fail(String((e as Error).message ?? e), 2);
       }
@@ -241,10 +259,7 @@ async function main() {
       const o: any = readObservations(runId).find((x) => x.obs_id === "dry-1") ?? fail(`no observations/dry-1.json in ${paths.run(runId)}`);
       const steps: any[] = o.steps ?? [];
       const failed = steps.filter((s) => s.result !== "ok" && s.result !== "not_run");
-      for (const s of steps)
-        console.log(
-          `${String(s.result).padEnd(8)} ${String(s.id).padEnd(24)} ${s.result === "ok" ? `${s.duration_ms}ms` : `${s.error ?? ""}${s.evidence ? ` | page: ${String(s.evidence).slice(0, 120)}` : ""}`}`,
-        );
+      for (const s of steps) console.log(stepLine(s));
       if (o.error && !steps.some((s) => s.result !== "not_run")) console.log(`observation error: ${o.error}`);
       console.log(
         failed.length
@@ -266,7 +281,7 @@ async function main() {
       const runId = `validate-${j}-${timestampId()}`;
       ensureDir(paths.runFile(runId, "observations"));
       try {
-        writeChromePlan(j, env.base_url, runId, 30, 50);
+        writeChromePlan(j, env, runId, 30, 50);
       } catch (e) {
         fail(`Chrome steps cannot be planned: ${String((e as Error).message ?? e)}`, 2);
       }
@@ -325,16 +340,49 @@ async function main() {
       ensureDir(paths.run(runId));
       writeJson(paths.runFile(runId, "precheck.json"), { passed: ok, checked_at: new Date().toISOString(), inputs, checks: lines });
       console.log(ok ? `PRECHECK PASSED run-id: ${runId}` : "PRECHECK FAILED: do not start k6 or Chrome");
+      if (ok && baselineJourneys(b.profile)) console.log(`NEXT: baseline ${args[0]} --run-id ${runId} --project ${project}`);
       process.exit(ok ? 0 : 3);
+    }
+    case "baseline": {
+      const b = bundleOrExit(args[0]);
+      const runId = arg("run-id", args) ?? fail("baseline needs --run-id (from precheck)");
+      if (!baselineJourneys(b.profile)) {
+        console.log("NO BASELINE NEEDED: Chrome is off or baseline_journeys is 0. Start the run.");
+        return;
+      }
+      let plan: ChromePlan;
+      try {
+        plan = prepareBaseline(b, profileArg(args[0]), runId);
+      } catch (e) {
+        fail((e as Error).message, 3);
+      }
+      const id = baselineId(runId);
+      const commits = plan.steps.some((s) => s.commits);
+      console.log(`Baseline plan: ${paths.runFile(id, "chrome-plan.json")} (${plan.steps.length} steps, no load${commits ? ", each journey creates one real record" : ""})`);
+      console.log(`NEXT: run the chrome-observer with project=${project} run_id=${id} obs_id=baseline-1 phase=baseline journeys=${baselineJourneys(b.profile)} mode=baseline, then: baseline-check ${runId} ${args[0]} --project ${project}`);
+      return;
+    }
+    case "baseline-check": {
+      const runId = args[0] ?? fail("usage: baseline-check <run-id>");
+      const r = readBaseline(runId);
+      for (const o of r.list) {
+        console.log(`${o.obs_id}: ${o.status}, expected result ${o.success_condition_met ? "appeared" : "did not appear"}`);
+        for (const s of o.steps) console.log(`  ${stepLine(s)}`);
+      }
+      const problem = r.invalid ?? r.incomplete;
+      console.log(problem ? `BASELINE FAILED: ${problem}. Do not start load and do not repeat it: show this to the human and ask` : `BASELINE COMPLETE run-id: ${runId}`);
+      const time = baselineTime(r);
+      if (time) console.log(`Chrome needed ${Math.round(time.setup_s)}s to start and ${Math.round(time.journey_s)}s for the journey`);
+      const late = !problem && args[1] ? doesNotFit(bundleOrExit(args[1]), runId) : null;
+      if (late) console.log(`CHROME DOES NOT FIT: ${late}. Do not start load: show this to the human and ask`);
+      process.exit(problem || late ? 3 : 0);
     }
     case "run": {
       const b = bundleOrExit(args[0]);
       const runId = arg("run-id", args) ?? fail("run needs --run-id (from precheck)");
       if (existsSync(paths.runFile(runId, "events.jsonl"))) fail(`run ${runId} already has events; use a new run id`);
-      const pc = readJson(paths.runFile(runId, "precheck.json"));
-      if (!pc?.passed) fail(`run ${runId} has no passed precheck; run precheck first and use the run id it prints`, 3);
-      const stale = staleInputs(pc.inputs, precheckInputs(profileArg(args[0]), b));
-      if (stale) fail(`precheck ${runId} ${stale}. Run precheck again and use the new run id`, 3);
+      const blocked = runBlocked(b, profileArg(args[0]), runId, args.includes("--without-baseline"), args.includes("--chrome-may-not-fit"));
+      if (blocked) fail(blocked, 3);
       const code = await runTest(b, runId);
       console.log(`run ${runId} finished, k6 exit code ${code}`);
       return;

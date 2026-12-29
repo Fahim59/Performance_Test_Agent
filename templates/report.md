@@ -11,7 +11,10 @@
 | k6 state | {{state}} (exit code {{k6_exit_code}}) |
 | Report generated | {{generated_at}} |
 
-> **Proposed verdict: {{verdict}}**
+> **Proposed verdict: {{verdict}}**{{verdict_note}}
+>
+> {{customer_statement}}
+>
 > {{observation_sentence}}
 > Release, risk and rerun decisions stay with the human reviewer (see the last section).
 
@@ -48,6 +51,8 @@ This is checked first. If the target load was not reached, the thresholds below 
 {{observation_table}}
 
 {{observation_steps}}
+
+{{baseline_section}}
 
 ### Skipped observations
 

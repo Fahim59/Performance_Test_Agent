@@ -25,4 +25,7 @@ Special reporting notes for spike:
   question: say whether the numbers returned to the normal-phase level.
 - Short ramps are often too short to observe; do not add them to `observe_during` unless the human asks.
 
+Before the load, Chrome does the journey `browser_observation.baseline_journeys` times without load (default 1): say in the
+plan that each time creates one more real record.
+
 Now follow `docs/run-procedure.md` with `<type>` = `spike` and `<j>` = the argument.

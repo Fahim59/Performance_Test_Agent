@@ -7,6 +7,8 @@ import { validateYamlFile, validateYamlText, formatErrors, type FriendlyError } 
 import { buildTimeline, defaultObservePhases, resolveObservePhases, type Timeline } from "./phases.js";
 import { paths } from "./util/paths.js";
 import { buildChromePlan, firstDataRow } from "./chrome/plan.js";
+import { appHosts } from "./chrome/split.js";
+import { estimateChromeTime, fitProblems, type ChromeTime } from "./chrome/fit.js";
 
 export interface Bundle {
   profile: Profile;
@@ -14,11 +16,9 @@ export interface Bundle {
   timeline: Timeline;
   observePhases: string[];
   warnings: string[];
+  /** How long one Chrome journey takes, from the size of its plan. Not set when Chrome is off or the plan cannot be made. */
+  chromeTime?: ChromeTime;
 }
-
-/** Measured on 5 real load-run observations (23 steps): 56-70s from OBSERVE_NOW to the first step, then about 4s per step. */
-const OBSERVER_START_S = 60;
-const OBSERVER_STEP_S = 4;
 
 export type Checked<T> = { ok: true; value: T } | { ok: false; report: string };
 
@@ -61,6 +61,7 @@ export function loadBundle(profileFile: string): Checked<Bundle> {
     errs.push(`browser_observation.journey is only for mixed tests; remove it (Chrome follows "${profile.journey}")`);
 
   let observePhases: string[] = [];
+  let chromeTime: ChromeTime | undefined;
   if (bo.enabled) {
     const requested = bo.observe_during ?? defaultObservePhases(timeline, profile.test_type);
     const r = resolveObservePhases(timeline, requested);
@@ -73,18 +74,24 @@ export function loadBundle(profileFile: string): Checked<Bundle> {
     }
     observePhases = r.phases;
     const cs = loadChromeSteps(observedJourney(profile));
-    const steps = cs.ok ? cs.value.steps.length : 0;
-    for (const name of observePhases) {
-      const ph = timeline.phases.find((p) => p.name === name)!;
-      const dur = ph.end_s - ph.start_s;
-      const settle = Math.min(bo.settle, dur * 0.2);
-      const need = settle + Math.max(bo.max_wait_for_result * bo.journeys_per_phase, OBSERVER_START_S + OBSERVER_STEP_S * steps * bo.journeys_per_phase);
-      if (need > dur) {
-        warnings.push(
-          `phase "${name}" lasts ${dur}s but its Chrome observation needs about ${Math.round(need)}s (settle + observer start + ${steps} steps). Steps will probably end in a later phase, so the browser timing will not describe this phase. Use a longer phase, or do not observe it.`,
-        );
-      }
+    const n = bo.baseline_journeys;
+    if (n)
+      warnings.push(
+        `baseline: before the load, Chrome does the whole journey ${n === 1 ? "once" : `${n} times`} without load. ${
+          cs.ok && !cs.value.steps.some((s) => s.commits) ? "No saved step is marked commits: true, so it should create no record" : "Each time creates one more real record"
+        } (baseline_journeys: 0 turns it off).`,
+      );
+    warnings.push(
+      "Chrome tab: Claude cannot put its own tab in front. When its new tab opens, click that tab once so it is in front, then leave it alone until the journey is done. Keep the window open: not minimised and not covered. A step measured in a background tab is marked not reliable and gets no ratio; the verdict does not change.",
+    );
+    const rec = loadJourneyRecord(observedJourney(profile));
+    try {
+      // A run id of the usual length: only the size of the plan matters here.
+      if (cs.ok) chromeTime = estimateChromeTime(buildChromePlan(cs.value, env.base_url, bo.max_wait_for_result, bo.max_steps, { runId: "x".repeat(40), appHosts: appHosts(env), dataRow: rec.ok ? firstDataRow(rec.value.test_data.file) : {} }));
+    } catch {
+      // The plan itself reports what is wrong with it, when it is written.
     }
+    if (chromeTime) warnings.push(...fitProblems({ profile, timeline, observePhases }, chromeTime).map((p) => `Chrome may not fit: ${p}, or it should not be observed.`));
   }
 
   for (const j of journeysOf(profile))
@@ -93,7 +100,7 @@ export function loadBundle(profileFile: string): Checked<Bundle> {
     errs.push(`Chrome steps missing: ${paths.journeyChrome(observedJourney(profile))}`);
 
   if (errs.length) return { ok: false, report: `Profile ${profileFile} has problems:\n  - ${errs.join("\n  - ")}` };
-  return { ok: true, value: { profile, env, timeline, observePhases, warnings } };
+  return { ok: true, value: { profile, env, timeline, observePhases, warnings, chromeTime } };
 }
 
 /** users x 60 / expected journey seconds: rough journeys per minute a closed-model test produces. */

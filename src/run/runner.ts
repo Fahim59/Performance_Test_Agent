@@ -4,14 +4,12 @@ import { toK6Options, mixedScript } from "../mapping/k6.js";
 import { profileName, observedJourney, journeysOf } from "../schema/profile.js";
 import { startK6, stopK6, freePort, type LogEvent } from "./k6.js";
 import { Stats, type Point, type PhaseStats } from "./stats.js";
-import { phaseAt, phasesRun } from "../phases.js";
+import { LAG_S, phaseAt, phasesRun } from "../phases.js";
 import { paths, ensureDir, writeJson, appendJsonl, readJson, sha256File } from "../util/paths.js";
 import { formatDuration } from "../util/duration.js";
 import { writeChromePlan } from "../chrome/write.js";
 
 const KEEP = new Set(["journey_started", "dropped_iterations", "http_req_duration", "business_success", "http_req_failed", "vus"]);
-/** k6's JSON output flushes about once per second; wait this long before judging a time window. */
-const LAG_S = 3;
 
 /** Incrementally read new complete lines from a growing file. */
 export class Tail {
@@ -70,7 +68,7 @@ export async function runTest(b: Bundle, runId: string): Promise<number> {
   const script = b.profile.test_type === "mixed" ? paths.runFile(runId, "mixed.k6.js") : paths.journeyK6(b.profile.journey);
   if (b.profile.test_type === "mixed") writeFileSync(script, mixedScript(b.profile), "utf8");
   if (b.profile.browser_observation.enabled) {
-    writeChromePlan(observedJourney(b.profile), b.env.base_url, runId, b.profile.browser_observation.max_wait_for_result, b.profile.browser_observation.max_steps);
+    writeChromePlan(observedJourney(b.profile), b.env, runId, b.profile.browser_observation.max_wait_for_result, b.profile.browser_observation.max_steps);
   }
 
   // Taken before k6 starts: `compare` uses it to refuse runs of different scripts.
@@ -283,10 +281,11 @@ export async function runTest(b: Bundle, runId: string): Promise<number> {
   return exitCode ?? 1;
 }
 
+/** The steps run inside one browser call, so how far the journey is cannot be known: only running or done. */
 export function summarizeObservation(o: any): string | null {
   if (!o) return null;
   if (o.state === "done") return `${o.obs_id}: done (${o.status})`;
-  return `${o.obs_id}: step ${o.step_index}/${o.step_total} ${o.step_id ?? ""}`.trim();
+  return `${o.obs_id}: running`;
 }
 
 export function thresholdResults(summary: any): { metric: string; rule: string; ok: boolean }[] {

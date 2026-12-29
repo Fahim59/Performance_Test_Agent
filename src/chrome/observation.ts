@@ -2,6 +2,8 @@ import { copyFileSync, existsSync, readdirSync } from "node:fs";
 import { extname } from "node:path";
 import { paths, readJson } from "../util/paths.js";
 import type { ChromePlan } from "./plan.js";
+import { boundRanges } from "./duration.js";
+import { parseSplits } from "./split.js";
 
 /**
  * The chrome-observer writes `observations/<obs_id>.json` with the raw tool outputs of the plan, in order, under
@@ -54,21 +56,29 @@ function parse(o: unknown): any {
 export function assembleObservation(raw: RawObservation, plan: Pick<ChromePlan, "mode" | "steps" | "stopped_before"> | undefined): AssembledObservation {
   if (Array.isArray(raw.steps) && !raw.outputs) return raw as unknown as AssembledObservation;
   const byId = new Map<string, any>();
+  const splits = new Map<string, object>();
+  let noScript: string | undefined;
   for (const out of raw.outputs ?? []) {
     const v = parse(out);
     if (!v || typeof v !== "object") continue;
+    if (typeof v.no_script === "string") noScript ??= v.no_script;
+    for (const [id, s] of parseSplits(v)) splits.set(id, s);
     // step records; a recovery `collect` call returns { records: [...] }
     for (const r of Array.isArray(v.records) ? v.records : [v]) if (r && typeof r.id === "string" && typeof r.result === "string") byId.set(r.id, r);
   }
   const meta = plan?.steps ?? [...byId.values()].map((r) => ({ n: r.n, id: r.id, kind: r.kind }));
   const steps = meta.map((m) => {
     const r = byId.get(m.id);
-    return r ? { ...r, n: m.n, kind: m.kind, ...("max_wait_ms" in m ? { max_wait_ms: m.max_wait_ms } : {}) } : { n: m.n, id: m.id, kind: m.kind, result: "not_run" };
+    return r ? { ...r, ...splits.get(m.id), n: m.n, kind: m.kind, ...("max_wait_ms" in m ? { max_wait_ms: m.max_wait_ms } : {}) } : { n: m.n, id: m.id, kind: m.kind, result: "not_run" };
   });
   const ran = steps.filter((s) => s.result !== "not_run" && typeof s.started_at_ms === "number");
   const bad = steps.find((s) => s.result !== "ok");
   const last = steps[steps.length - 1];
-  const toolingError = raw.error ? String(raw.error) : null;
+  const toolingError = raw.error
+    ? String(raw.error)
+    : noScript
+      ? `tooling: the test script was no longer in the page at step ${noScript}, so this step and the ones after it did not run. The page was probably loaded again; if a step before it opens a new page, mark that step navigates: true`
+      : null;
   const dry = plan?.mode === "dry-run";
   return {
     obs_id: raw.obs_id,
@@ -81,7 +91,7 @@ export function assembleObservation(raw: RawObservation, plan: Pick<ChromePlan, 
     steps,
     success_condition_met: !dry && !!last && last.success === true,
     business_result: last?.business_result ?? null,
-    error: toolingError ?? (bad ? (bad.error ?? (bad.result === "not_run" ? "step not run (no record returned)" : bad.result)) : null),
+    error: toolingError ?? (bad ? (bad.error ?? (bad.result === "not_run" ? `step ${bad.id} not run (no record returned)` : bad.result)) : null),
     screenshot: raw.screenshot ?? null,
     tool_calls: raw.tool_calls,
     ...(dry
@@ -112,5 +122,6 @@ export function readObservations(runId: string): AssembledObservation[] {
       const r = readJson<RawObservation>(`${dir}/${f}`);
       return r ? [{ ...r, screenshot: keepScreenshot(r.screenshot, `${dir}/${f.slice(0, -".json".length)}`) }] : [];
     })
-    .map((r) => assembleObservation(r, plan));
+    .map((r) => assembleObservation(r, plan))
+    .map((o) => ({ ...o, steps: boundRanges(o.steps ?? []) }));
 }

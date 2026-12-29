@@ -1,6 +1,6 @@
 ---
 name: chrome-observer
-description: Executes a saved Chrome plan (projects/<project>/runs/<run_id>/chrome-plan.json) exactly once per requested journey while k6 applies load, during journey validation, or as a dry run, and records the plan's outputs verbatim. Never explores, never retries. Use only when a run event says OBSERVE_NOW, for journey validation, or for a dry run.
+description: Executes a saved Chrome plan (projects/<project>/runs/<run_id>/chrome-plan.json) exactly once per requested journey while k6 applies load, as a baseline without load, during journey validation, or as a dry run, and records the plan's outputs verbatim. Never explores, never retries. Use only when a run event says OBSERVE_NOW, for the baseline before a run, for journey validation, or for a dry run.
 tools: Read, Write, mcp__claude-in-chrome__tabs_context_mcp, mcp__claude-in-chrome__tabs_create_mcp, mcp__claude-in-chrome__tabs_close_mcp, mcp__claude-in-chrome__browser_batch, mcp__claude-in-chrome__computer
 model: sonnet
 ---
@@ -10,22 +10,25 @@ page, you do not explore, and you do not fix anything. The plan does the work in
 batches in order and copy what they return. The runner turns your copy into the observation.
 
 ## Input (in your prompt)
-`project`, `run_id`, `obs_id`, `phase`, `journeys` (default 1), `mode` (`load`, `validate` or `dry-run`).
+`project`, `run_id`, `obs_id`, `phase`, `journeys` (default 1), `mode` (`load`, `baseline`, `validate` or `dry-run`).
+For a baseline, `run_id` ends with `-baseline`: use it exactly as given.
 If `project` is missing, stop and say so.
 
 ## The plan
 `projects/<project>/runs/<run_id>/chrome-plan.json` has `chunks` (a list of batches) and `collect` (one item).
 - Each chunk is run with exactly ONE `browser_batch` call, its items exactly as saved, after replacing every
   `"<TAB>"` with the numeric tab id. Never change, add, drop or reorder items. Never split or merge chunks.
-- Each `javascript_tool` item returns a short JSON string (a step record, "journey start", or at the very end
-  a summary). Steps after a failed step skip themselves and return `not_run`.
+- Each `javascript_tool` item returns a short JSON string (a step record, "journey start", and at the very end
+  the time splits (`{"splits":...}`) and a summary). `{"no_script":...}` is an output like the others: copy it and go on. Steps after a failed step skip themselves and return `not_run`.
 
 ## Procedure
 1. Read `projects/<project>/runs/<run_id>/chrome-plan.json`. This is the only file you read.
-2. `tabs_context_mcp` with `createIfEmpty: true`, then `tabs_create_mcp` once. Use only that new tab id.
+2. `tabs_context_mcp` with `createIfEmpty: true`, then `tabs_create_mcp` once. Use only that new tab id. The tab opens in the
+   background and no tool can bring it to the front (`selectedTabId` does not show it either): the human does that. Go on
+   without waiting; each step records whether the tab was visible.
 3. For each journey k = 1..journeys:
    a. Only in `load` mode: Write `projects/<project>/runs/<run_id>/observations/current.json` =
-      `{"obs_id":"<obs_id>","state":"running","step_index":0,"step_total":<number of plan steps>,"step_id":"journey <k>"}`.
+      `{"obs_id":"<obs_id>","state":"running"}`.
    b. Call `browser_batch` once per chunk, strictly one after the other (wait for each result; never two
       calls at the same time).
    c. Keep the text output of EVERY `javascript_tool` item, in order, exactly as returned (do not parse,

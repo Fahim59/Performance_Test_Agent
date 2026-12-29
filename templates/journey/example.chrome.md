@@ -57,7 +57,8 @@ steps:
 The journey-preparation agent writes `journeys/<name>/chrome.md` in this shape.
 The runner turns the front matter into `runs/<run-id>/chrome-plan.json`; the chrome-observer
 follows that plan once per observed phase, with no exploring. The steps run back to back inside the page
-(1-3 browser calls per journey); after a failed step the rest record `not_run`.
+(one browser call for about 12 steps); after a failed step the rest record `not_run`. One call may last at most about
+2 minutes.
 
 - `action`: `navigate` | `click` | `type` | `none`
 - `{{base_url}}` comes from the environment file; `{{data.<column>}}` from the first CSV row.
@@ -66,8 +67,12 @@ follows that plan once per observed phase, with no exploring. The steps run back
   steps of that journey. Use it in `value`, `expect_text` or `success.text` when the Chrome user creates data that
   must be unique and found again, e.g. `value: "PERF TEST {{uid}}"`. Not allowed in URLs.
 - An unknown placeholder stops plan generation with an error; it is never typed literally.
-- `navigates: true` only on a click that loads a NEW DOCUMENT. Single-page-app route changes (the URL changes
+- `navigates: true` on every click that loads a NEW DOCUMENT, and only there. The runner's script is gone after a page load
+  and is put back only at these steps; without it the journey stops with a tool error. Single-page-app route changes (the URL changes
   without a page load) must leave it false, or the timing is taken from the old page load.
+- `with_previous: true` on a step that needs what the step before it left open: an option in a dropdown, a day in a
+  calendar, a button in a dialog. The journey is sent in a few browser calls with a pause between them, and an open list
+  can close in that pause. The runner never puts the pause right before such a step.
 - `commits: true` on the step that creates or changes data (Save, Submit, Pay). `chrome-dry-run` stops before it.
 - `success` is checked after the LAST step: use something that stays on the page (e.g. the new row in a list),
   not a toast or message that disappears.

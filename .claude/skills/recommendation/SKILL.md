@@ -163,7 +163,7 @@ say "Not eligible: needs a second prepared and validated journey in <env>". Neve
   `max_steps` >= number of Chrome steps in `chrome.md` (max 50), `max_wait_for_result` >= largest step
   `max_wait` (max 60s), `settle` <= 20% of the shortest observed phase, `observe_during` uses real phase names
   of that profile (load: steady; stress: first_step, last_step; spike: peak, recovery; custom: your stage
-  names). Say which ones you changed and why.
+  names). Say which ones you changed and why. `baseline_journeys` stays as in the template; each one creates a real record.
 
 ## 7. Write and check (no k6, no Chrome)
 For each eligible type:

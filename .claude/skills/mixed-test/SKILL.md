@@ -33,6 +33,9 @@ Reporting notes for mixed:
 - With journeys_per_minute, the load counts as reached only if EVERY journey reached its own rate.
   With users, k6 only reports active users for the whole mix, so per-journey reachability is not checked.
 
+Before the load, Chrome does its chosen journey `browser_observation.baseline_journeys` times without load (default 1): say in the
+plan that each time creates one more real record.
+
 Now follow `docs/run-procedure.md` with `<type>` = `mixed` and `<j>` = the mix name, with these changes:
 step 1.1 checks the validation of every journey in `mixed.journeys` (after the profile exists), and
 step 1.2 is `npm run -s perf -- init-profile <mix-name> mixed --project <project>`; the human then fills in the journeys.

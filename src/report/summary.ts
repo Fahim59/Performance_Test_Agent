@@ -4,7 +4,10 @@ import { formatDuration } from "../util/duration.js";
 import { loadYamlLoose } from "../validate.js";
 import { BUCKET_S } from "../run/stats.js";
 import { isEvaluated } from "../run/runner.js";
-import { finalVerdict, cutOffNote, ranOutsideLoad, verdictWhy, phaseLimitFailures, isBelowSuccessLimit, type ReportData } from "./summarize.js";
+import { BACKGROUND, inBackground, leastMs, measuredText, stepRange, stepTime } from "../chrome/duration.js";
+import { STATEMENT_TITLE, customerStatement } from "./statement.js";
+import { BASELINE_HEAD, baselineCells, baselineGroups, baselineNotes, notableRows } from "./baseline.js";
+import { finalVerdict, finished, resultText, browserLimitUnsure, cutOffNote, ranOutsideLoad, verdictWhy, phaseLimitFailures, isBelowSuccessLimit, type ObservationStep, type ReportData } from "./summarize.js";
 
 /**
  * Plain-language one-page summary for people who do not read k6 output:
@@ -19,6 +22,7 @@ export const pct = (v: number | null) => (v === null ? "-" : `${Math.round(v * 1
 const TEST_NAME: Record<string, string> = { load: "Load", stress: "Stress", spike: "Spike", custom: "Custom stages", mixed: "Mixed" };
 
 const CSS = `
+.answer{background:#eff6ff;border-left:6px solid #2563eb;border-radius:10px;padding:14px 20px;margin:14px 0}
 body{margin:0;background:#f8fafc;color:#111827;font:16px/1.6 system-ui,-apple-system,Segoe UI,sans-serif}
 main{max-width:900px;margin:0 auto;padding:32px 20px 60px}
 h1{font-size:28px;margin:0 0 4px}h2{font-size:20px;margin:36px 0 8px}.sub{color:#6b7280;margin:0 0 20px}
@@ -65,6 +69,37 @@ export function thresholdRow(t: ReportData["thresholds"][number]): [string, stri
   return [m, t.rule];
 }
 
+export const SPLIT_HEAD = ["App API", "Third party", "Browser and other"];
+/** Below this a step is too short to say what took its time. */
+export const MIN_SPLIT_MS = 100;
+export const SPLIT_NOTE = `App API and third party mean that such a call was running during that time, not that the user waited for it. When both ran at the same moment, the time counts as app API only. Browser and other is the rest of the step: page loading, scripts, drawing and waiting. Steps under ${MIN_SPLIT_MS} ms are too short to name a cause.`;
+export const CALLS_NOTE = "The slowest call is the one that ran longest inside the step. Carried over: the call had already started in an earlier step. Method not known: the call was made before the measuring script was in the page.";
+export const RANGE_NOTE = "A range (or \"at least\") or \"not known\" means the exact time is not known. Either the result was already visible at the first check after the page opened: then the time lies between the moment the page could first show anything and that check. Or the page was so busy that the script could not look often: then it lies between two looks. Do not compare a range with another time.";
+export const BACKGROUND_NOTE = "Tab was in the background: for that step the tab was hidden or not being drawn (another tab in front, or the window minimised or covered). Chrome slows such a page, so the time is not reliable, is not compared and names no cause. It does not change the verdict.";
+export const hasBackground = (steps: ObservationStep[]) => steps.some(inBackground);
+export const hasRange = (steps: ObservationStep[]) => steps.some((s) => stepRange(s) !== null);
+const tooShort = (s: ObservationStep) => s.duration_ms !== null && s.duration_ms < MIN_SPLIT_MS;
+export const hasSplit = (steps: ObservationStep[]) => steps.some((s) => s.split_unknown || s.other_ms !== undefined);
+
+/** Where a step's time went, for SPLIT_HEAD. Runs recorded before the split existed show "-". */
+export function splitCells(s: ObservationStep, fmt: (ms: number) => string = (ms) => `${ms} ms`): string[] {
+  if (inBackground(s)) return ["-", "-", hasSplit([s]) ? "not reliable" : "-"];
+  if (s.split_unknown) return ["unknown", "unknown", `unknown (${s.split_unknown})`];
+  if (s.other_ms !== undefined && tooShort(s)) return ["-", "-", "too short"];
+  return s.other_ms === undefined ? ["-", "-", "-"] : [fmt(s.app_api_ms!), fmt(s.third_party_ms!), fmt(s.other_ms)];
+}
+
+/** Calls (app + third party) and the slowest one. */
+export function callCells(s: ObservationStep): string[] {
+  if (s.other_ms === undefined) return ["-", "-"];
+  const c = s.slowest_call;
+  const count = `${s.app_calls} + ${s.third_party_calls}${s.carried_calls ? `, ${s.carried_calls} carried over` : ""}`;
+  if (!c || tooShort(s) || inBackground(s)) return [count, "-"];
+  const time = c.in_step_ms === undefined || c.in_step_ms === c.ms ? `${c.ms} ms` : `${c.in_step_ms} ms in this step, ${c.ms} ms in all`;
+  const method = c.method === undefined ? "" : `${c.method || "(method not known)"} `;
+  return [count, `${method}${c.path} ${time} (${c.party}${c.carried ? ", carried over" : ""})`];
+}
+
 export function renderSummaryHtml(d: ReportData): string {
   const fv = finalVerdict(d);
   const v = fv.verdict;
@@ -84,7 +119,8 @@ export function renderSummaryHtml(d: ReportData): string {
   const failedN = d.load.journeys_started && bsr !== null ? Math.round((1 - bsr) * (d.overall.iterations ?? 0)) : 0;
 
   const bannerText =
-    fv.downgraded ? "The numbers k6 measured passed their limits, but the test did not collect enough evidence to call the system a pass. The reason is given below."
+    fv.downgraded && v === "FAIL" ? "The numbers k6 measured passed their limits, but the investigation found a failure. The reason is given below."
+    : fv.downgraded ? "The numbers k6 measured passed their limits, but the test did not collect enough evidence to call the system a pass. The reason is given below."
     : v === "PASS" ? "The tested flow handled the planned traffic. Every check we agreed on was met."
     : v === "FAIL" ? "One or more agreed limits were not met. See the table below for which ones."
     : "We cannot say whether the system meets the limits: the test did not run as planned.";
@@ -111,7 +147,12 @@ export function renderSummaryHtml(d: ReportData): string {
   for (const f of phaseLimitFailures(d)) rows.push(`<tr><td>Limits during ${esc(human(f.phase))}</td><td>Same limits as above</td><td>${esc(f.problems.join("; "))}</td><td class="no">✘ Fail</td></tr>`);
   const minPct = d.profile?.load_tolerance?.min_achieved_percent;
   rows.push(`<tr><td>Planned load actually delivered</td><td>${minPct ? `At least ${minPct}%` : "-"}</td><td>${reachPct === null ? "-" : reachPct + "%"}</td><td class="${reached ? "ok" : "no"}">${reached ? "✔ Pass" : cutOffNote(d) && judged.every((p) => p.reached) ? "✘ Not fully tested" : "✘ Not reached"}</td></tr>`);
-  if (o.browser_limit_s !== null) rows.push(`<tr><td>Real-user journey time</td><td>Under ${o.browser_limit_s} s</td><td>${o.worst_measured_s ?? "-"} s</td><td class="${o.worst_measured_s !== null && o.worst_measured_s > o.browser_limit_s ? "no" : "ok"}">${o.worst_measured_s !== null && o.worst_measured_s > o.browser_limit_s ? "✘ Fail" : "✔ Pass"}</td></tr>`);
+  const over = o.browser_limit_s !== null && o.worst_measured_s !== null && o.worst_measured_s > o.browser_limit_s;
+  const unsure = over ? undefined : browserLimitUnsure(d)[0];
+  // The journey that may have taken longest. "Pass" only when all of its range is under the limit.
+  const most = (x: ReportData["observations"]["list"][number]) => (over ? (x.measured_ms ?? 0) : x.measured_max_ms === null ? Infinity : (x.measured_max_ms ?? x.measured_ms ?? 0));
+  const longest = unsure ?? o.list.filter(finished).sort((a, b) => most(b) - most(a))[0];
+  if (o.browser_limit_s !== null) rows.push(`<tr><td>Real-user journey time</td><td>Under ${o.browser_limit_s} s</td><td>${longest ? measuredText(longest, secs) : "no finished journey"}</td><td class="${over || unsure || !longest ? "no" : "ok"}">${over ? "✘ Fail" : unsure ? "Not known" : longest ? "✔ Pass" : "Not measured"}</td></tr>`);
 
   const ts = d.timeseries;
   const slow = ts.filter((b) => b.p95_ms !== null).sort((a, b) => (b.p95_ms ?? 0) - (a.p95_ms ?? 0))[0];
@@ -129,14 +170,28 @@ export function renderSummaryHtml(d: ReportData): string {
   else {
     const ob = o.list[0];
     const meas = ob.steps.filter((s) => s.kind === "measured" && s.result === "ok");
-    const big = meas.filter((s) => s.duration_ms >= 300).sort((a, b) => b.duration_ms - a.duration_ms);
-    const small = meas.filter((s) => s.duration_ms < 300);
-    const stepRows = [...big.map((s) => `<tr><td>${esc(human(s.id))}</td><td class="n">${secs(s.duration_ms)}</td></tr>`), small.length ? `<tr><td>${small.length} other steps</td><td class="n">${secs(small.reduce((a, s) => a + s.duration_ms, 0))} in total, each under ${secs(Math.max(...small.map((s) => s.duration_ms)) + 1)}</td></tr>` : ""].join("");
+    const big = meas.filter((s) => leastMs(s) >= 300 || stepRange(s)).sort((a, b) => leastMs(b) - leastMs(a));
+    const exact = big.filter((s) => !stepRange(s) && !inBackground(s));
+    const small = meas.filter((s) => !big.includes(s));
+    const split = hasSplit(big);
+    const stepRows = [...big.map((s) => `<tr><td>${esc(human(s.id))}</td><td class="n">${stepTime(s, secs)}</td>${split ? splitCells(s, secs).map((c) => `<td>${esc(c)}</td>`).join("") : ""}</tr>`), small.length ? `<tr><td>${small.length} other steps</td><td class="n">${secs(small.reduce((a, s) => a + leastMs(s), 0))} in total, each at most ${secs(Math.ceil(Math.max(...small.map(leastMs)) / 10) * 10)}${hasBackground(small) ? ` (${BACKGROUND})` : ""}</td>${split ? `<td colspan="3"></td>` : ""}</tr>` : ""].join("");
     const okSteps = ob.steps.filter((s) => s.result === "ok").length;
-    real = `<p>${o.total} real-user session${o.total === 1 ? "" : "s"} in Chrome: ${o.complete} finished, ${o.incomplete} did not. In the first session ${okSteps} of ${ob.steps.length} steps worked and the measured system time was about <b>${secs(ob.measured_ms)}</b> (without the time a person spends typing).${ob.success_condition_met ? " The expected result appeared." : " <b>The expected result did not appear.</b>"}</p>` +
+    real = `<p>${o.total} real-user session${o.total === 1 ? "" : "s"} in Chrome: ${o.complete} finished, ${o.incomplete} did not. In the first session ${okSteps} of ${ob.steps.length} steps worked and the measured system time was about <b>${measuredText(ob, secs)}</b> (without the time a person spends typing).${resultText(ob) === "met" ? " The expected result appeared." : resultText(ob) === "not met" ? " <b>The expected result did not appear.</b>" : " <b>It could not be checked whether the expected result appeared.</b>"}</p>` +
       (ob.status !== "complete" ? `<p class="no">${esc(ob.failure_cause === "tooling" ? "The browser tool failed (not the system): " : "The system did not show the expected result: ")}${esc(ob.error ?? "")}</p>` : "") +
-      (stepRows ? `<table><thead><tr><th>Slowest steps</th><th>Time</th></tr></thead><tbody>${stepRows}</tbody></table>` : "") +
-      (big.length ? `<p class="note">${esc(human(big[0].id))} was the slowest step (${secs(big[0].duration_ms)})${big[1] ? `, then ${esc(human(big[1].id))} (${secs(big[1].duration_ms)})` : ""}. They are the first places to look if we want to speed things up.</p>` : "");
+      (stepRows ? `<table><thead><tr><th>Slowest steps</th><th>Time</th>${split ? SPLIT_HEAD.map((h) => `<th>${h}</th>`).join("") : ""}</tr></thead><tbody>${stepRows}</tbody></table>${split ? `<p class="note">${SPLIT_NOTE}</p>` : ""}${hasRange(big) ? `<p class="note">${RANGE_NOTE}</p>` : ""}${hasBackground(meas) ? `<p class="note">${BACKGROUND_NOTE}</p>` : ""}` : "") +
+      (exact.length ? `<p class="note">${esc(human(exact[0].id))} was the slowest step${exact.length < big.length ? " with an exact, reliable time" : ""} (${secs(exact[0].duration_ms)})${exact[1] ? `, then ${esc(human(exact[1].id))} (${secs(exact[1].duration_ms)})` : ""}. They are the first places to look if we want to speed things up.</p>` : "");
+  }
+
+  const notes = baselineNotes(d);
+  if (notes.length) {
+    const tables = baselineGroups(d, secs).map((g) => {
+      const shown = notableRows(g);
+      const rest = g.rows.filter((r) => r.kind === "measured" && r.load.text !== "-").length - shown.length;
+      const missing = g.rows.filter((r) => r.kind === "measured" && r.load.text === "-").length;
+      const more = [rest ? `${rest} other step${rest === 1 ? "" : "s"} took under 0.3 s${g.rows.some((r) => r.base.background_ms !== undefined || r.load.background_ms !== undefined) ? "" : " and changed by less than 0.1 s"}` : "", missing ? `${missing} step${missing === 1 ? "" : "s"} did not run during the load` : ""].filter(Boolean).join("; ");
+      return `<p><b>${esc(g.phases.map(human).join(" and "))}</b></p>` + (shown.length ? `<table><thead><tr>${BASELINE_HEAD.map((h) => `<th>${h}</th>`).join("")}</tr></thead><tbody>${shown.map((r) => `<tr><td>${esc(human(r.id))}</td>${baselineCells(r, secs).map((c) => `<td>${esc(c)}</td>`).join("")}</tr>`).join("")}</tbody></table>` : "") + (more ? `<p class="note">${more}.</p>` : "");
+    });
+    real += `<h3>With and without load</h3>${tables.join("")}<p class="note">${notes.map(esc).join(" ")}</p>`;
   }
 
   const good: string[] = [];
@@ -166,6 +221,7 @@ export function renderSummaryHtml(d: ReportData): string {
 <h1>${esc(title)} – Performance Test Summary</h1>
 <p class="sub">Tested on ${esc(date)} · Environment: ${esc(human(d.environment))} · ${esc(testName)}</p>
 <div class="banner" style="--c:${pal.c};--bg:${pal.bg};--bd:${pal.bd}"><b>${pal.i} Result: ${pal.t}</b><br>${bannerText}<br><span class="note">${fv.downgraded ? `The automatic checks gave ${fv.mechanical}; the investigation lowered it to ${v}. ` : ""}Proposed by the test tool. The decision is at the end of this page.</span>${why ? `<br><b>${v === "PASS" ? "Note" : "Why"}:</b> ${esc(why)}` : ""}</span></div>
+<p class="answer"><b>${STATEMENT_TITLE}</b><br>${esc(customerStatement(d))}</p>
 <div class="cards">${cards.map(([big, lbl, bad]) => `<div class="card"><div class="big${bad ? " bad" : ""}">${esc(big)}</div><div class="lbl">${lbl}</div></div>`).join("")}</div>
 <h2>What did we test?</h2>${what}
 <h2>Did the system pass?</h2>

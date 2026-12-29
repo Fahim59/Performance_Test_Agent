@@ -274,7 +274,7 @@ Agree `max_journeys_per_minute` with whoever owns the environment (Acme dev: 100
 | 2 | `/prepare_journey <journey> --project <project>` | AI writes the test files and checks them | once per journey (again after edits) |
 | 3 (optional) | `/recommendation <journey> --project <project>` and/or `--repo <path>` | AI proposes starting values as draft profiles, and with `--repo` lists the critical flows; you may skip this | when you want a starting point |
 | 4 | `/load_test <journey> --project <project>` (or another test type) | **you set the load** in a YAML file | every test |
-| 5 | (you confirm "Start test") | prechecks, k6 runs, Chrome observes one user | every test |
+| 5 | (you confirm "Start test") | prechecks, Chrome does the journey once without load, k6 runs, Chrome observes one user | every test |
 | 6 | (automatic) | report with a proposed verdict; **you decide** | every test |
 
 ---
@@ -611,12 +611,15 @@ browser_observation:
   enabled: true             # false = no Chrome, k6 only
   observe_during: [steady]  # which phases Chrome watches
   journeys_per_phase: 1     # real-user journeys per watched phase (1 to 5)
+  baseline_journeys: 1      # real-user journeys without load, before the test (0 to 5, 0 = off)
   max_wait_for_result: 30s  # per step: give up after this long (1s to 60s)
   max_steps: 50             # safety limit on browser steps (order_creation has 23)
   settle: 30s               # wait after a phase starts before Chrome begins
   # journey: ...            # mixed tests only: which journey Chrome follows
 ```
 Each browser observation costs AI tokens. Keep `journeys_per_phase` at 1 unless you need more.
+Each baseline journey also creates **one more real record** (for example one order). A profile without
+`baseline_journeys` uses 1.
 
 ### 10.3 When the load counts as reached: `load_tolerance`
 ```yaml
@@ -645,7 +648,9 @@ live_summary_every: 30s
 
 ## 11. Step 5: Run the test
 
-After you choose **Start test**, everything runs automatically.
+After you choose **Start test**, Claude runs the steps below. You are needed for two things:
+- **Click Claude's new Chrome tab once** each time it opens: for the baseline, and again during the load (see 11.2).
+- **Decide if the baseline fails.** Claude then stops and asks you; it does not start the load by itself.
 
 ### 11.1 Prechecks
 If any precheck fails, the test stops. **No load is sent and Chrome is not opened.**
@@ -665,13 +670,23 @@ PRECHECK PASSED run-id: order_creation-load-20261205-230421
 If the profile, environment, journey files, test data or `lib/perf.js` change after this, the run does not start. The
 message names the changed file; run the precheck again.
 
-### 11.2 Live lines
+### 11.2 Baseline without load
+Before the load starts, Chrome does the same journey once without load (`baseline_journeys`). The report then shows, per
+step, the time without load next to the time during load. It never changes the verdict. If the baseline fails, Claude shows
+you the failed step and asks; it does not repeat it and does not start the load by itself.
+
+**Click Claude's new tab once when it opens, for the baseline and again during the load.** Claude cannot put its own tab
+in front. Then leave Chrome alone: not minimised, not covered by another window, no other tab in front. Chrome slows a
+page in the background, so the report marks such a step "tab was in the background, not reliable" and gives it no ratio.
+The verdict does not change.
+
+### 11.3 Live lines
 Claude shows short lines in chat while the test runs:
 ```
 23:04:53 PHASE_START warmup | target 0->30/min | 30s
 23:05:23 PHASE_START steady | target 30/min | 300s
 23:05:53 OBSERVE_NOW phase=steady journeys=1 ... | load 100% of target
-23:06:23 LIVE steady 1m30s/5m30s | target 30/min actual 30/min | p95 375ms | biz fails 0 | http fails 0 | chrome steady-1: step 9/23 open_residence_type
+23:06:23 LIVE steady 1m30s/5m30s | target 30/min actual 30/min | p95 375ms | biz fails 0 | http fails 0 | chrome steady-1: running
 23:10:24 PHASE_END steady | LOAD_REACHED 100% (150/150) dropped 0% | p95 377ms | biz fails 0/150
 23:10:24 RUN_END state=finished k6_exit=0 thresholds_passed=true load_reached_all=true
 ```
@@ -689,12 +704,12 @@ Claude shows short lines in chat while the test runs:
 
 Users tests show users instead, for example `users target 2 active 2 | journeys 24/min`.
 
-### 11.3 Stopping early
+### 11.4 Stopping early
 Type **stop** in chat. New journeys stop within about a second, and k6 ends within about 10 seconds. Phases that never started are left out, and the
 phase that was cut off is marked interrupted and not judged. The report is still written and says the run
 was stopped.
 
-### 11.4 No automatic retries
+### 11.5 No automatic retries
 - A failed browser step ends that observation as **incomplete**, with a screenshot as evidence.
 - A failed k6 run is reported, not restarted.
 - Running again is always **your** decision.
@@ -714,20 +729,21 @@ reports/order_creation/order_creation-load-<date>-<time>/technical.html
 | Section | What it tells you |
 |---|---|
 | Header | load model, which journey Chrome followed, run time, **proposed verdict** |
+| What did the customer feel? | under the verdict, at most two sentences by fixed rules: did the customer get stuck, which step was slower during load, and where the extra time went. A step counts as slower from +300 ms and +20%. It never changes the verdict |
 | 1. Was the target load achieved? | per phase: target vs actual. Mixed tests add one row per journey. Charts. |
 | 2. Thresholds | every rule you set, marked pass or **FAIL** |
 | 3. API results | response times, business success, HTTP errors, failed checks with examples |
-| 4. Real-user observations | each Chrome step: time, result, the phase it ran in; screenshot on failure |
+| 4. Real-user observations | each Chrome step: time, result, the phase it ran in; time without and during load; screenshot on failure |
 | 5. Verdict reasoning | why the verdict was proposed, plus a root-cause **hypothesis** from evidence only |
 | 6. Human decision | empty table for **your** release / risk / rerun decision |
 
 ### 12.2 Verdicts
 | Verdict | When |
 |---|---|
-| **PASS** | load reached in every phase, all thresholds passed, every browser observation complete |
+| **PASS** | load reached in every phase, all thresholds passed, every Chrome journey reached its result |
 | **PASS** with a note | as PASS, but Chrome ran partly outside its phase: "browser not fully measured in <phase>". Its timings do not describe that phase. |
-| **FAIL** | a threshold failed over the whole run or in any held phase (each stress step, peak, recovery), even if the load was not reached; the website did not show the expected result in Chrome, or Chrome was slower than `browser_journey_max_seconds` |
-| **INCONCLUSIVE** | load not reached with no threshold broken, k6 did not finish, no usable browser observation, or the browser tool itself failed |
+| **FAIL** | a threshold failed over the whole run or in any held phase (each stress step, peak, recovery), even if the load was not reached; the website did not show the expected result in Chrome, or Chrome was slower than `browser_journey_max_seconds`. A Chrome step that got stuck counts even if another phase missed its load |
+| **INCONCLUSIVE** | load not reached with no threshold broken, k6 did not finish, no usable browser observation, the browser tool failed before the result was checked, or a Chrome time is only known as a range and `browser_journey_max_seconds` lies inside it |
 
 The verdict is a **proposal**. The release decision is always yours.
 
@@ -816,6 +832,7 @@ The repository forces LF line endings (`.gitattributes`). Do not change this. On
 | `... is not inside project ...` | the profile belongs to another project | use a profile from the project you named |
 | `browser_observation.observe_during has unknown phase(s)` | wrong phase name | use a name listed in the plan |
 | `OBSERVATION_SKIPPED ... load_not_reached` | k6 could not reach the target | see report section 1; often too few k6 users (`virtual_users.max`) or a slow site |
+| `run ... has no usable baseline: ...` | the Chrome journey without load is missing, failed, or belongs to another precheck | take it with `baseline`, or tell Claude to start without one |
 | `test data exhausted` | not enough CSV rows for unique data | add rows to `data/<journey>.csv` |
 | Chrome observation incomplete, cause "tooling" | the browser extension failed, not the website | reconnect Claude in Chrome; rerun if you decide to |
 
@@ -908,6 +925,8 @@ npm run -s perf -- validation-status <j> --project <project>                # la
 npm run -s perf -- validate profiles/<j>/<type>.yaml --project <project>   # validate + phase plan
 npm run -s perf -- plan profiles/<j>/<type>.yaml --project <project>       # generated k6 options JSON
 npm run -s perf -- precheck profiles/<j>/<type>.yaml --project <project>
+npm run -s perf -- baseline profiles/<j>/<type>.yaml --run-id <id> --project <project>   # then the observer runs it; then:
+npm run -s perf -- baseline-check <id> --project <project>
 npm run -s perf -- run profiles/<j>/<type>.yaml --run-id <id> --project <project>
 npm run -s perf -- watch <id> --project <project>       # also: status <id>, stop <id>
 npm run -s perf -- summarize <id> --project <project>
@@ -915,7 +934,7 @@ npm run -s perf -- report <id> --project <project>
 ```
 For CI, `compare` exits 0 (no regression), 3 (slower or worse) or 2 (not comparable).
 
-Run artifacts in `runs/<id>/`:
+Run artifacts in `runs/<id>/` (the baseline has its own folder, `runs/<id>-baseline/`, which is not a run):
 - inputs: `profile.resolved.json`, `timeline.json`, `k6-options.json`, `chrome-plan.json`
 - run data: `k6.json` (raw), `summary.json`, `events.jsonl`, `phases.json`, `timeseries.json`, `observations/*.json`
 - report inputs: `report-data.json`, `analysis.md` (the final reports go to `reports/<journey>/<run-id>/`)

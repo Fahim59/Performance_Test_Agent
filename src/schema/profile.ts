@@ -182,6 +182,8 @@ export const BrowserObservation = z
     enabled: z.boolean().default(true),
     observe_during: z.array(z.string()).min(1, "observe_during needs at least one phase").optional(),
     journeys_per_phase: z.number().int().min(1).max(5, "journeys_per_phase is capped at 5 to control Chrome cost").default(1),
+    /** Journeys Chrome does without load, between the precheck and the run. 0 = no baseline. */
+    baseline_journeys: z.number().int().min(0).max(5, "baseline_journeys is capped at 5 to control Chrome cost").default(1),
     max_wait_for_result: durationField("max_wait_for_result")
       .refine((v) => v >= 1 && v <= 60, "max_wait_for_result must be between 1s and 60s (one in-page wait per step)")
       .default(30),
@@ -258,7 +260,7 @@ export function observedJourney(p: Profile): string {
 export const KNOWN_KEYS: string[] = [
   "test_type", "journey", "name", "environment", "virtual_users", "expected_journey_seconds", "max",
   "load_tolerance", "min_achieved_percent", "max_dropped_percent",
-  "browser_observation", "enabled", "observe_during", "journeys_per_phase", "max_wait_for_result", "max_steps", "settle",
+  "browser_observation", "enabled", "observe_during", "journeys_per_phase", "baseline_journeys", "max_wait_for_result", "max_steps", "settle",
   "thresholds", "response_time", "p95_ms", "p99_ms", "avg_ms", "business_success_rate_percent",
   "http_error_rate_max_percent", "browser_journey_max_seconds", "live_summary_every",
   "load", "journeys_per_minute", "duration", "warmup", "users", "iterations", "iterations_per_user", "max_duration",
