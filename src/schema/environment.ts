@@ -2,7 +2,7 @@ import { z } from "zod";
 
 /**
  * One precheck request. `path` is relative to base_url; `url` is a full URL instead, and may use
- * {{NAME}} for a key in `variables` (e.g. "{{API_BASE_URL}}/api/v1/Orders"), to check a separate backend.
+ * {{NAME}} for a key in `variables` (e.g. "{{API_BASE_URL}}/api/items"), to check a separate backend.
  */
 const HealthCheck = z
   .object({

@@ -5,8 +5,8 @@ prepares the test in Chrome, k6 sends the load, and a few browsers measure what 
 
 **New here, or not technical? Read only [section 1: How to use this tool](#1-how-to-use-this-tool-start-here).**
 
-The detailed sections (from section 3) use one example journey, **create a delivery order** (`order_creation`), on the dev
-environment of a fictional company, Acme (`acme`). Its files are not in this repository. This manual writes its
+The detailed sections (from section 3) use one example journey, **add an item to the catalogue** (`item_creation`), on the dev
+environment of an invented web shop, Acme (`acme`). Its files are not in this repository. This manual writes its
 addresses as `https://<acme-frontend>` and `https://<acme-backend>`.
 
 **Projects:** each system you test has its own folder, `projects/<project>/`. Paths in this manual such as
@@ -222,18 +222,18 @@ This example is the Acme file:
    base_url: https://<acme-frontend>
    health_check:                  # the tool runs every check before every test
      - name: frontend
-       path: /auth/login
+       path: /login
        expect_status: 200
        timeout_seconds: 10
      - name: backend              # no health endpoint exists; 401 without login = backend app is up
-       url: "{{API_BASE_URL}}/api/v1/Orders"
+       url: "{{API_BASE_URL}}/api/items"
        expect_status: 401
        timeout_seconds: 15
    max_journeys_per_minute: 100   # SAFETY CAP: the tool refuses any test above this
    required_env_vars: [PERF_USER, PERF_PASSWORD]   # names of secrets the test needs
    variables:                     # non-secret values, available as __ENV.<KEY> in k6
      API_BASE_URL: https://<acme-backend>
-   # source_repo: [C:/code/delivery-backend, C:/code/delivery-frontend]   # optional, see Step 3
+   # source_repo: [C:/code/shop-backend, C:/code/shop-frontend]   # optional, see Step 3
    ```
 
 **Why two health checks?** Acme's frontend and backend run on different hosts. A single-page app
@@ -261,7 +261,7 @@ Agree `max_journeys_per_minute` with whoever owns the environment (Acme dev: 100
 |---|---|---|
 | `environments/<site>.yaml` | create once per site | site address, health check, safety cap |
 | `.env` | create once | secret values |
-| `data/<journey>.csv` | create if needed | test data, e.g. `data/order_creation.csv` (recipient, phone, item, delivery date) |
+| `data/<journey>.csv` | create if needed | test data, e.g. `data/item_creation.csv` (name, category, price) |
 | `journeys/` | review and approve | journey files written by the AI |
 | `recommendations/<journey>/` | read (optional step) | proposed starting profiles; copy one to `profiles/` |
 | `recommendations/critical-flows.md` | read (optional, with `--repo`) | flows in the app that most need a load test |
@@ -289,34 +289,34 @@ Agree `max_journeys_per_minute` with whoever owns the environment (Acme dev: 100
 
 Type:
 ```
-/discover_journey order_creation acme --project acme
+/discover_journey item_creation acme --project acme
 ```
-- `order_creation` is the journey name. Use lowercase letters, digits and `_` only.
+- `item_creation` is the journey name. Use lowercase letters, digits and `_` only.
 - The first `acme` is the environment file name (without `.yaml`).
 - `--project acme` is the project folder in `projects/`.
 
 Claude asks for anything missing. Answer in plain business words:
-- **User story:** "As a signed-in Acme user, I open the create-order form, fill in package and delivery
-  details, and submit the order."
-- **Success:** "The order is confirmed and appears in the orders list."
+- **User story:** "As a signed-in Acme user, I open the form for a new item, fill in its name, category
+  and price, and save it."
+- **Success:** "The item is confirmed and appears in the item list."
 
 What happens next:
 1. The AI opens the site in Chrome **once** and follows the journey.
 2. It shows you:
-   - the **start** (`/orders/create`, the *Add Order* form) and the **end** (toast *Order created successfully*,
-     back on `/orders`),
+   - the **start** (`/items/new`, the *New item* form) and the **end** (message *Item saved*,
+     back on `/items`),
    - the **success condition** in 3 forms: business, what the screen shows, and what the API returns,
    - each **action**, marked **setup** (not timed) or **measured** (timed),
-   - the **API calls** behind each action (here: `POST /api/v1/Auth/Login`, `POST /api/v1/Orders`,
-     `GET /api/v1/orders`).
+   - the **API calls** behind each action (here: `POST /api/login`, `POST /api/items`,
+     `GET /api/items`).
 3. It asks only **business questions**. Example answers:
    - "Is login part of the measured time?" Answer: **Setup only**.
-   - "Is finding the new order in the list part of the timed journey?" Answer: **Verification only, not timed**.
-   - "The address *Validate* button calls a third-party geocoder. Load it with k6?" Answer:
-     **Chrome only**; k6 sends fixed latitude/longitude.
+   - "Is finding the new item in the list part of the timed journey?" Answer: **Verification only, not timed**.
+   - "The *Suggest price* button calls a third-party price service. Load it with k6?" Answer:
+     **Browser only**; k6 sends a fixed price.
 4. Choose **Approve** (or **Change something**).
 
-**Result:** `journeys/order_creation/journey.yaml`
+**Result:** `journeys/item_creation/journey.yaml`
 
 ---
 
@@ -324,31 +324,31 @@ What happens next:
 
 Type:
 ```
-/prepare_journey order_creation --project acme
+/prepare_journey item_creation --project acme
 ```
 
 What happens:
 1. The AI writes these files:
-   - `journeys/order_creation/k6.js`: the API calls k6 repeats under load (login once per k6 user, then
-     create an order and find it in the list)
-   - `journeys/order_creation/chrome.md`: the saved browser steps for the real user (23 steps: fill the form,
-     validate the address, add an item, Save, then find the order in the list)
-   - `journeys/order_creation/browser-login.js`: how the k6 browser users of a load test sign in. **You read and approve it**
+   - `journeys/item_creation/k6.js`: the API calls k6 repeats under load (login once per k6 user, then
+     create an item and find it in the list)
+   - `journeys/item_creation/chrome.md`: the saved browser steps for the real user (12 steps: fill the form,
+     suggest a price, Save, then find the item in the list)
+   - `journeys/item_creation/browser-login.js`: how the k6 browser users of a load test sign in. **You read and approve it**
      (see [10.2](#k6-browser-users-the-default-in-new-load-profiles))
 2. **Dry run in Chrome**: the saved browser steps run up to, but not including, the step that saves data
    (marked `commits: true`). Every step runs, even after a failure, so one dry run shows every broken
    selector. Nothing is saved. The AI fixes failing steps and dry-runs again (max 3 times).
-3. The journey runs **once through the API** and **once in Chrome**. This creates one real order each.
+3. The journey runs **once through the API** and **once in Chrome**. This creates one real item each.
 4. Both must meet the success condition:
    ```
-   Validation PASSED for order_creation
-     API: ok result={"recipientName":"PERF TEST validate-order_creation-...-v1-i0","orderNumber":204,"status":1}
-     UI : complete, success_condition_met=true, result="205 Ready for Pickup PERF TEST validate-order_creation-... 350 5th Ave 555-0101 Home Jan 15, 2027"
+   Validation PASSED for item_creation
+     API: ok result={"name":"PERF TEST validate-item_creation-...-v1-i0","id":204,"status":"active"}
+     UI : complete, success_condition_met=true, result="205 PERF TEST validate-item_creation-... Toys 12.50 Active"
    ```
-   The two orders have different numbers and recipient names (each run adds a unique suffix). That is fine:
-   both created an order that the list shows.
+   The two items have different numbers and names (each run adds a unique suffix). That is fine:
+   both created an item that the list shows.
 
-**Result:** `journeys/order_creation/validation.json`
+**Result:** `journeys/item_creation/validation.json`
 
 **If validation fails**, Claude stops and shows the failing step, the error, a page-text excerpt and a
 screenshot. Nothing runs under load until validation passes. You decide what is wrong: the journey, the
@@ -356,8 +356,8 @@ saved steps, or the website, and whether to rerun.
 
 If only the browser steps were wrong, the rerun does not need a new API journey:
 ```
-npm run -s perf -- chrome-dry-run order_creation --project acme          # check the fixed steps, nothing saved (stops before Save)
-npm run -s perf -- validate-journey order_creation --chrome-only --project acme
+npm run -s perf -- chrome-dry-run item_creation --project acme          # check the fixed steps, nothing saved (stops before Save)
+npm run -s perf -- validate-journey item_creation --chrome-only --project acme
 ```
 `--chrome-only` reuses the last passed API result as long as the `.k6.js` file is unchanged.
 
@@ -371,13 +371,13 @@ Give a journey name, `--repo`, or both. At least one is required:
 
 | You type | You get |
 |---|---|
-| `/recommendation order_creation --project acme` | draft profiles with starting values for `order_creation` |
-| `/recommendation --repo C:/code/delivery-backend --project acme` | `recommendations/critical-flows.md`: the flows in Acme that most need a load test (no journey needed) |
-| `/recommendation order_creation --repo C:/code/delivery-backend --project acme` | both |
+| `/recommendation item_creation --project acme` | draft profiles with starting values for `item_creation` |
+| `/recommendation --repo C:/code/shop-backend --project acme` | `recommendations/critical-flows.md`: the flows in Acme that most need a load test (no journey needed) |
+| `/recommendation item_creation --repo C:/code/shop-backend --project acme` | both |
 
 Type the journey name without `<` `>`. Separate backend and frontend code? Repeat `--repo`:
 ```
-/recommendation order_creation --repo C:/code/delivery-backend --repo C:/code/delivery-frontend --project acme
+/recommendation item_creation --repo C:/code/shop-backend --repo C:/code/shop-frontend --project acme
 ```
 The folder paths are examples: use where the Acme code is cloned on your machine.
 `/recommendation` with neither only shows these forms. An unknown journey name lists the folders in `journeys/`.
@@ -394,22 +394,22 @@ The folder paths are examples: use where the Acme code is cloned on your machine
    changes that code. No folder: this part is skipped.
 5. It writes draft profiles and checks each with `validate`.
 
-**Result:** `recommendations/order_creation/recommendation.md` plus `load.yaml`, `stress.yaml`,
+**Result:** `recommendations/item_creation/recommendation.md` plus `load.yaml`, `stress.yaml`,
 `spike.yaml`, `custom.yaml` (and `recommendations/<mix>/mixed.yaml` when two or more validated journeys exist).
 Every number shows where it came from: `measured`, `supplied`, `derived`, `assumed` or `code`.
 Thresholds are copied from your profile, never proposed.
-For `order_creation` with no traffic answers, expect a provisional normal rate of 10 orders/min
-(10% of the cap of 100), every rate at or below 100, `max_steps: 50` (the journey has 23 Chrome steps),
-and a note on how many orders each test will create on dev.
+For `item_creation` with no traffic answers, expect a provisional normal rate of 10 items/min
+(10% of the cap of 100), every rate at or below 100, `max_steps: 50` (the journey has 12 browser steps),
+and a note on how many items each test will create on dev.
 
-To use a draft: copy it to `profiles/order_creation/<test>.yaml`, edit it, then run Step 4.
+To use a draft: copy it to `profiles/item_creation/<test>.yaml`, edit it, then run Step 4.
 The drafts are only proposals; the final numbers are yours.
 
 ### 7.2 With `--repo`: critical flows
 Claude scans the whole project (read only) and writes `recommendations/critical-flows.md`:
-- the business flows (for Acme, for example create order, login, search orders, trips), ranked High / Medium / Low by business impact,
+- the business flows (for Acme, for example create item, login, search items, checkout), ranked High / Medium / Low by business impact,
   likely use and cost per request, with code evidence (`file:line`),
-- which flows already have a journey (`covered`, `partly`, `not covered`; create order is covered by `order_creation`),
+- which flows already have a journey (`covered`, `partly`, `not covered`; create item is covered by `item_creation`),
 - for each important flow without a journey, a ready draft for `/discover_journey` (name, user story, success
   condition, start page),
 - risks no flow covers, and what could not be determined.
@@ -423,7 +423,7 @@ With a journey and `--repo`, a failed Step 2 check still lets the critical-flows
 - `source_repo` in `environments/<site>.yaml` (one path or a list): used only for the journey cost check.
   It never starts the critical-flows scan.
   ```yaml
-  source_repo: [C:/code/delivery-backend, C:/code/delivery-frontend]
+  source_repo: [C:/code/shop-backend, C:/code/shop-frontend]
   ```
 - The path is for your machine only. If the folder was moved, Claude says so and asks whether to continue
   without it or stop so you can fix the path. Claude never edits the environment file.
@@ -434,18 +434,18 @@ With a journey and `--repo`, a failed Step 2 check still lets the critical-flows
 
 | Your question | Command | Profile file |
 |---|---|---|
-| Does it meet targets at **normal** load? | `/load_test order_creation --project acme` | `profiles/order_creation/load.yaml` |
-| At what load does it **stop** meeting targets? | `/stress_test order_creation --project acme` | `.../stress.yaml` |
-| Does it survive a **sudden burst** and recover? | `/spike_test order_creation --project acme` | `.../spike.yaml` |
-| How does it behave under **my own traffic shape**? | `/custom_test order_creation --project acme` | `.../custom.yaml` |
-| Do **several journeys together** meet targets? | `/mixed_test orders_mix --project acme` | `profiles/orders_mix/mixed.yaml` |
+| Does it meet targets at **normal** load? | `/load_test item_creation --project acme` | `profiles/item_creation/load.yaml` |
+| At what load does it **stop** meeting targets? | `/stress_test item_creation --project acme` | `.../stress.yaml` |
+| Does it survive a **sudden burst** and recover? | `/spike_test item_creation --project acme` | `.../spike.yaml` |
+| How does it behave under **my own traffic shape**? | `/custom_test item_creation --project acme` | `.../custom.yaml` |
+| Do **several journeys together** meet targets? | `/mixed_test items_mix --project acme` | `profiles/items_mix/mixed.yaml` |
 
 The first time, Claude copies a commented template into the profile file and shows you the plan.
 Choose **"I will edit the profile first"**, open the file, change the values, then tell Claude you are done.
 
 Claude checks the file and shows the plan again:
 ```
-OK  profiles/order_creation/load.yaml  (load, journey order_creation, env acme https://<acme-frontend>)
+OK  profiles/item_creation/load.yaml  (load, journey item_creation, env acme https://<acme-frontend>)
 Load model: 30 journeys/min for 300s after 30s warmup (k6 constant-arrival-rate)
 Total 5m30s, peak 30 journeys/min (env cap 100)
 Phases:
@@ -464,7 +464,7 @@ There are two ways to express load:
 
 | Way | Meaning | When to use |
 |---|---|---|
-| **journeys per minute** | k6 **starts** this many journeys every minute, even if the site slows down | Recommended. Matches business numbers such as "1,800 orders per hour = 30 per minute". |
+| **journeys per minute** | k6 **starts** this many journeys every minute, even if the site slows down | Recommended. Matches business numbers such as "1,800 new items per hour = 30 per minute". |
 | **users** (virtual users) | this many users repeat the journey back to back | When your target is stated as concurrent users. If the site slows down, fewer journeys start. |
 
 All numbers are whole numbers. Durations look like `30s`, `2m`, `1m30s`, `1h`.
@@ -476,7 +476,7 @@ In `load.yaml`, **keep exactly one option** and delete (or comment out with `#`)
 #### Option A: journeys per minute for a fixed time (recommended)
 ```yaml
 load:
-  journeys_per_minute: 30   # 30 orders are started every minute
+  journeys_per_minute: 30   # 30 new items are started every minute
   duration: 5m              # hold for 5 minutes
   warmup: 30s               # optional: ramp from 0 to 30 first
 ```
@@ -487,7 +487,7 @@ load:
 #### Option B: constant users for a fixed time
 ```yaml
 load:
-  users: 2                  # 2 users create orders again and again
+  users: 2                  # 2 users create items again and again
   duration: 5m
   warmup: 30s               # optional: add users gradually
 ```
@@ -499,7 +499,7 @@ load:
 ```yaml
 load:
   users: 2
-  iterations: 30            # 30 orders in total, then the test ends
+  iterations: 30            # 30 items in total, then the test ends
   max_duration: 5m          # safety stop (default 10m)
 ```
 - k6 executor: `shared-iterations`
@@ -510,7 +510,7 @@ load:
 ```yaml
 load:
   users: 2
-  iterations_per_user: 15   # each user creates 15 orders (30 in total)
+  iterations_per_user: 15   # each user creates 15 items (30 in total)
   max_duration: 5m
 ```
 - k6 executor: `per-vu-iterations`
@@ -553,7 +553,7 @@ spike:
 - Chrome observes `peak` and `recovery` by default. The report compares recovery with normal.
 
 ### 9.4 Custom stages: your own ramp-up / hold / ramp-down
-`/custom_test order_creation --project acme`
+`/custom_test item_creation --project acme`
 ```yaml
 custom:
   unit: journeys_per_minute   # or: users
@@ -573,22 +573,22 @@ browser_observation:
 - Default Chrome observation: the longest stage at the highest target.
 
 ### 9.5 Mixed: several journeys at the same time (scenarios)
-`/mixed_test orders_mix --project acme`
+`/mixed_test items_mix --project acme`
 
-The name after the command (`orders_mix`) names the **mix**, not a journey. Reports go to
-`reports/orders_mix/`. **Every journey in the mix must be prepared first** (Step 2). Here, a second
-journey `order_list` (search the orders list) is assumed to exist; it is not prepared yet.
+The name after the command (`items_mix`) names the **mix**, not a journey. Reports go to
+`reports/items_mix/`. **Every journey in the mix must be prepared first** (Step 2). Here, a second
+journey `item_list` (search the item list) is assumed to exist; it is not prepared yet.
 
 ```yaml
-name: orders_mix
+name: items_mix
 mixed:
   duration: 5m
   warmup: 30s
   journeys:
-    - { journey: order_list,     journeys_per_minute: 21 }   # 70% of traffic
-    - { journey: order_creation, journeys_per_minute: 9 }    # 30% of traffic
+    - { journey: item_list,     journeys_per_minute: 21 }   # 70% of traffic
+    - { journey: item_creation, journeys_per_minute: 9 }    # 30% of traffic
 browser_observation:
-  journey: order_creation   # the journey Chrome follows (default: the first)
+  journey: item_creation   # the journey Chrome follows (default: the first)
 ```
 - Use the **same unit** for every journey: all `journeys_per_minute`, or all `users`.
 - Each journey becomes its own k6 scenario (`constant-arrival-rate` or `constant-vus`).
@@ -631,12 +631,12 @@ browser_observation:
   journeys_per_phase: 1     # real-user journeys per watched phase (1 to 5)
   baseline_journeys: 1      # real-user journeys without load, before the test (0 to 5, 0 = off)
   max_wait_for_result: 30s  # per step: give up after this long (1s to 60s)
-  max_steps: 50             # safety limit on browser steps (order_creation has 23)
+  max_steps: 50             # safety limit on browser steps (item_creation has 12)
   settle: 30s               # wait after a phase starts before Chrome begins
   # journey: ...            # mixed tests only: which journey Chrome follows
 ```
 Each browser observation costs AI tokens. Keep `journeys_per_phase` at 1 unless you need more.
-Each baseline journey also creates **one more real record** (for example one order). A profile without
+Each baseline journey also creates **one more real record** (for example one item). A profile without
 `baseline_journeys` uses 1.
 
 #### k6 browser users: the default in new load profiles
@@ -685,7 +685,7 @@ If the load is not reached in a phase, Chrome skips that phase. The verdict is F
 ### 10.4 Load generator sizing: `virtual_users`
 ```yaml
 virtual_users:
-  expected_journey_seconds: 5   # rough time of one journey (order_creation API journey: about 3s)
+  expected_journey_seconds: 5   # rough time of one journey (item_creation API journey: about 3s)
   # max: 200                    # journeys-per-minute tests: cap on k6 virtual users
 ```
 - In journeys-per-minute tests, this sizes the pool of k6 virtual users.
@@ -710,15 +710,15 @@ If any precheck fails, the test stops. **No load is sent and Chrome is not opene
 ```
 PASS  k6 installed             k6 v0.53.0
 PASS  environment variables    2 required, all set
-PASS  environment reachable (frontend)  GET https://<acme-frontend>/auth/login -> 200 (expect 200)
-PASS  environment reachable (backend)   GET https://<acme-backend>/api/v1/Orders -> 401 (expect 401)
+PASS  environment reachable (frontend)  GET https://<acme-frontend>/login -> 200 (expect 200)
+PASS  environment reachable (backend)   GET https://<acme-backend>/api/items -> 401 (expect 401)
 PASS  journey record           approved by QA engineer
-PASS  k6 script lint           journeys/order_creation/k6.js
-PASS  chrome steps             23 saved steps
+PASS  k6 script lint           journeys/item_creation/k6.js
+PASS  chrome steps             12 saved steps
 PASS  journey validation       passed 2026-12-06T...
-PASS  test data                data/order_creation.csv: 20 rows
+PASS  test data                data/item_creation.csv: 20 rows
 PASS  api smoke (1 journey)    ok in 4271ms
-PRECHECK PASSED run-id: order_creation-load-20261205-230421
+PRECHECK PASSED run-id: item_creation-load-20261205-230421
 ```
 If the profile, environment, journey files, test data or `lib/perf.js` change after this, the run does not start. The
 message names the changed file; run the precheck again.
@@ -776,9 +776,9 @@ was stopped.
 
 Claude writes the report when the test ends:
 ```
-reports/order_creation/order_creation-load-<date>-<time>/report.html     <- open this one (summary)
-reports/order_creation/order_creation-load-<date>-<time>/technical.md   <- details for engineers
-reports/order_creation/order_creation-load-<date>-<time>/technical.html
+reports/item_creation/item_creation-load-<date>-<time>/report.html     <- open this one (summary)
+reports/item_creation/item_creation-load-<date>-<time>/technical.md   <- details for engineers
+reports/item_creation/item_creation-load-<date>-<time>/technical.html
 ```
 
 ### 12.1 Report sections
@@ -813,12 +813,12 @@ You only need it to check a number in the report.
 
 | You want to... | Do this |
 |---|---|
-| run the same test again | edit nothing (or change the YAML), then run `/load_test order_creation --project acme` again |
+| run the same test again | edit nothing (or change the YAML), then run `/load_test item_creation --project acme` again |
 | check if a new build got slower | run the same profile on both builds, then `/compare_runs <old-run-id> <new-run-id> --project <project>` |
-| change the load or rules | edit `profiles/order_creation/<test>.yaml`, then run the command again |
+| change the load or rules | edit `profiles/item_creation/<test>.yaml`, then run the command again |
 | try a different test type | run its command; a new profile is created next to the others |
 | change the journey itself | run `/discover_journey` again, then `/prepare_journey` |
-| edit `.k6.js` or `.chrome.md` by hand | run `/prepare_journey order_creation --project acme` again. The precheck refuses changed files that have not been revalidated. |
+| edit `.k6.js` or `.chrome.md` by hand | run `/prepare_journey item_creation --project acme` again. The precheck refuses changed files that have not been revalidated. |
 | test another website | same system: add `environments/<site>.yaml`; then start at Step 1. Another system: create a new project ([section 2.2](#22-new-project-from-start-to-first-report)) |
 
 Existing profiles are never overwritten.
@@ -952,23 +952,23 @@ npm run -s perf -- dry-run-report <run-id> --project <project>
 
 ### Check a profile without running it
 ```
-npm run -s perf -- validate profiles/order_creation/load.yaml --project acme
+npm run -s perf -- validate profiles/item_creation/load.yaml --project acme
 ```
 
 ### Files created for the Acme example
 | File | Created in |
 |---|---|
 | `environments/acme.yaml` | setup (you) |
-| `.env` (`PERF_USER`, `PERF_PASSWORD`) and `data/order_creation.csv` | setup (you) |
-| `journeys/order_creation/journey.yaml` | Step 1 |
-| `journeys/order_creation/k6.js` | Step 2 |
-| `journeys/order_creation/chrome.md` | Step 2 |
-| `journeys/order_creation/browser-login.js` | Step 2 (you approve) |
-| `journeys/order_creation/validation.json` | Step 2 |
-| `recommendations/order_creation/` | Step 3 (optional) |
+| `.env` (`PERF_USER`, `PERF_PASSWORD`) and `data/item_creation.csv` | setup (you) |
+| `journeys/item_creation/journey.yaml` | Step 1 |
+| `journeys/item_creation/k6.js` | Step 2 |
+| `journeys/item_creation/chrome.md` | Step 2 |
+| `journeys/item_creation/browser-login.js` | Step 2 (you approve) |
+| `journeys/item_creation/validation.json` | Step 2 |
+| `recommendations/item_creation/` | Step 3 (optional) |
 | `recommendations/critical-flows.md` | Step 3 (optional, with `--repo`) |
-| `profiles/order_creation/<test>.yaml` | Step 4 (you edit) |
-| `reports/order_creation/<run-id>/report.html`, `technical.md`, `technical.html` | Step 6 |
+| `profiles/item_creation/<test>.yaml` | Step 4 (you edit) |
+| `reports/item_creation/<run-id>/report.html`, `technical.md`, `technical.html` | Step 6 |
 
 ---
 

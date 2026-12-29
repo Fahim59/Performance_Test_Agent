@@ -27,13 +27,13 @@ You propose starting numbers. The human owns every final number (CLAUDE.md hard 
 ```
 projects/<project>/recommendations/
   critical-flows.md          only when --repo was given on the command (project-level, see step 3b)
-  <journey>/                 e.g. projects/<project>/recommendations/order_creation/
+  <journey>/                 e.g. projects/<project>/recommendations/item_creation/
     recommendation.md        gate, evidence table, per-type review/concerns/numbers/runner result
     load.yaml
     stress.yaml
     spike.yaml
     custom.yaml
-  <mix-name>/                only when mixed is eligible, e.g. projects/<project>/recommendations/orders_mix/
+  <mix-name>/                only when mixed is eligible, e.g. projects/<project>/recommendations/items_mix/
     mixed.yaml
 ```
 - YAML files: template keys in template order, no comment lines at all.
@@ -55,7 +55,7 @@ Order: `--repo` argument(s), else `source_repo` in `projects/<project>/environme
 
 ## 1. Ask before you compute (one AskUserQuestion, max 4 questions, all optional)
 Ask the human for workload facts you cannot read from code. Offer "I don't know, use conservative values".
-1. Expected normal traffic for this journey (e.g. orders/hour or per day, busiest hour).
+1. Expected normal traffic for this journey (e.g. items/hour or per day, busiest hour).
 2. Expected peak or campaign traffic (multiplier or absolute).
 3. Response-time / success targets already agreed (SLA/SLO), if any.
 4. Path to the application source repo (skip this question if step 0 already resolved one).
@@ -108,7 +108,7 @@ Purpose: tell the human which business flows in the whole project most need a lo
   queries without paging), auth/payment/checkout/order/booking code, scheduled/batch jobs, rate-limit and
   pool config, and (frontend repo) which pages/screens call which APIs and the main navigation.
 - Group routes into user-facing business flows (a flow = the pages + API calls a user needs to finish one
-  business result, e.g. "create order", "track shipment", "login", "search orders").
+  business result, e.g. "create item", "checkout", "login", "search items").
 - Rank each flow High / Medium / Low on three axes, each with evidence (`file:line`) or `unknown`:
   1. Business impact: money, orders, sign-in, data the business cannot lose.
   2. Expected use: on the main navigation / landing page, list and search screens, called by many pages.
@@ -119,7 +119,7 @@ Purpose: tell the human which business flows in the whole project most need a lo
 - For each High or Medium flow that is not covered, give a draft for `/discover_journey --project <project>`: name (snake_case),
   user story, success condition in business words, start page, and which actions are likely setup vs measured.
   Never create journeys, never open Chrome; the human decides which to discover.
-- Also list risks seen that no flow covers (e.g. nightly job writing to the same table as orders).
+- Also list risks seen that no flow covers (e.g. nightly job writing to the same table as items).
 - Write `projects/<project>/recommendations/critical-flows.md`:
   1. Repos scanned (paths, commit `git -C <path> rev-parse --short HEAD` if it is a git repo) and date.
   2. Table: rank, flow, impact, use, cost, coverage, key evidence (`file:line`).
@@ -147,7 +147,7 @@ Purpose: tell the human which business flows in the whole project most need a lo
   the same unit.
 - `virtual_users.expected_journey_seconds = J`. VU pool needed ~ rate x J / 60; mention it if large.
 - Data and side effects: total journeys = sum(rate x minutes). Compare with CSV rows when rows must be unique,
-  and state how many records the test will create (e.g. orders kept on dev, no cleanup).
+  and state how many records the test will create (e.g. items kept on dev, no cleanup).
 - Third-party calls excluded from k6 (journey.yaml comments) stay excluded; say Chrome still calls them.
 
 ## 5. Mixed eligibility
@@ -197,38 +197,38 @@ path `projects/<project>/recommendations/critical-flows.md`. Do not start discov
 
 ## Example output (illustrative, follow this shape and level of detail)
 
-Below is what `/recommendation order_creation --project <project>` could produce on the staging environment, assuming the
+Below is what `/recommendation item_creation --project <project>` could produce on the staging environment, assuming the
 human supplied no traffic data and no repo, measured API journey = 3.18 s, CAP = 100. The numbers are examples,
 not defaults: always derive yours from the real evidence. In the real repo, mixed would be Not eligible; it is
-shown with a made-up `order_list` journey only to show the file format.
+shown with a made-up `item_list` journey only to show the file format.
 
 Files written:
 ```
-projects/<project>/recommendations/order_creation/recommendation.md
-projects/<project>/recommendations/order_creation/load.yaml
-projects/<project>/recommendations/order_creation/stress.yaml
-projects/<project>/recommendations/order_creation/spike.yaml
-projects/<project>/recommendations/order_creation/custom.yaml
-projects/<project>/recommendations/orders_mix/mixed.yaml        (only because the example pretends order_list exists)
+projects/<project>/recommendations/item_creation/recommendation.md
+projects/<project>/recommendations/item_creation/load.yaml
+projects/<project>/recommendations/item_creation/stress.yaml
+projects/<project>/recommendations/item_creation/spike.yaml
+projects/<project>/recommendations/item_creation/custom.yaml
+projects/<project>/recommendations/items_mix/mixed.yaml        (only because the example pretends item_list exists)
 ```
 
-### `projects/<project>/recommendations/order_creation/recommendation.md` content and each YAML file
+### `projects/<project>/recommendations/item_creation/recommendation.md` content and each YAML file
 
-`/recommendation order_creation --project <project>` on staging. Assumed for this sample: no traffic data supplied,
+`/recommendation item_creation --project <project>` on staging. Assumed for this sample: no traffic data supplied,
 measured API journey 3.18 s (J = 4 s), CAP = 100 journeys/min, N = 10 journeys/min (provisional).
 Thresholds and load_tolerance are copied from your existing profile, not recommended. max_steps 50 because
-chrome.md has 23 steps.
+chrome.md has 12 steps.
 
 ## Load
-File: `projects/<project>/recommendations/order_creation/load.yaml`
+File: `projects/<project>/recommendations/item_creation/load.yaml`
 - Review: good fit; option A (journey rate).
-- Concerns: rate 10 is assumed, not production traffic. About 52 orders created on dev.
+- Concerns: rate 10 is assumed, not production traffic. About 68 items created on dev (15 of them by the k6 browser users).
 - Numbers: journeys_per_minute 10 (assumed) · duration 5m · warmup 30s · expected_journey_seconds 4 (measured)
 - Runner: validate OK. warmup 30s 0→10, steady 5m at 10.
 
 ```yaml
 test_type: load
-journey: order_creation
+journey: item_creation
 environment: staging
 load:
   journeys_per_minute: 10
@@ -236,8 +236,9 @@ load:
   warmup: 30s
 browser_observation:
   enabled: true
+  driver: k6_browser
+  browser_users: 3
   observe_during: [steady]
-  journeys_per_phase: 1
   max_wait_for_result: 30s
   max_steps: 50
   settle: 30s
@@ -256,15 +257,15 @@ live_summary_every: 30s
 ```
 
 ## Stress
-File: `projects/<project>/recommendations/order_creation/stress.yaml`
+File: `projects/<project>/recommendations/item_creation/stress.yaml`
 - Review: fits; climbs from normal rate to the environment cap.
-- Concerns: max_rate = CAP because peak is unknown. About 730 orders created.
+- Concerns: max_rate = CAP because peak is unknown. About 730 items created.
 - Numbers: 10 → 100 in 6 steps of 18 · step 2m · ramp 15s · settle 20s (≤ 20% of 2m)
 - Runner: validate OK. Steps 10, 28, 46, 64, 82, 100; total 13m15s.
 
 ```yaml
 test_type: stress
-journey: order_creation
+journey: item_creation
 environment: staging
 stress:
   start_rate: 10
@@ -294,16 +295,16 @@ live_summary_every: 30s
 ```
 
 ## Spike
-File: `projects/<project>/recommendations/order_creation/spike.yaml`
+File: `projects/<project>/recommendations/item_creation/spike.yaml`
 - Review: fits; burst then recovery.
-- Concerns: peak 50 (5 × normal) is assumed. Peak set to 2m so the 23-step Chrome journey can finish. About 170
-  orders created.
+- Concerns: peak 50 (5 × normal) is assumed. Peak set to 2m so the 12-step Chrome journey can finish. About 170
+  items created.
 - Numbers: normal 10 · peak 50 · ramp 20s · peak 2m · recovery 4m · settle 20s
 - Runner: validate OK. normal 1m, ramp_up 20s, peak 2m, ramp_down 20s, recovery 4m.
 
 ```yaml
 test_type: spike
-journey: order_creation
+journey: item_creation
 environment: staging
 spike:
   normal_rate: 10
@@ -334,15 +335,15 @@ live_summary_every: 30s
 ```
 
 ## Custom
-File: `projects/<project>/recommendations/order_creation/custom.yaml`
+File: `projects/<project>/recommendations/item_creation/custom.yaml`
 - Review: example working-day shape.
-- Concerns: shape and busy target 30 are assumed. About 185 orders created.
+- Concerns: shape and busy target 30 are assumed. About 185 items created.
 - Numbers: 0→10 (2m), hold 10 (5m), 10→30 (1m), hold 30 (3m), 30→0 (1m)
 - Runner: validate OK. Total 12m.
 
 ```yaml
 test_type: custom
-journey: order_creation
+journey: item_creation
 environment: staging
 custom:
   unit: journeys_per_minute
@@ -374,27 +375,27 @@ virtual_users:
 live_summary_every: 30s
 ```
 
-## Mixed (DUMMY: `order_list` does not exist yet)
-File: `projects/<project>/recommendations/orders_mix/mixed.yaml`
+## Mixed (DUMMY: `item_list` does not exist yet)
+File: `projects/<project>/recommendations/items_mix/mixed.yaml`
 - Review: in a real run this is Not eligible until a second journey is prepared. Shown here with a made-up
-  `order_list` journey.
-- Concerns: 70/30 split is assumed. Total 10/min stays under CAP. About 16 orders created (only order_creation
+  `item_list` journey.
+- Concerns: 70/30 split is assumed. Total 10/min stays under CAP. About 16 items created (only item_creation
   writes).
-- Numbers: order_list 7/min · order_creation 3/min · duration 5m · Chrome follows order_creation
-- Runner: validate would fail today: projects/<project>/journeys/order_list does not exist.
+- Numbers: item_list 7/min · item_creation 3/min · duration 5m · Chrome follows item_creation
+- Runner: validate would fail today: projects/<project>/journeys/item_list does not exist.
 
 ```yaml
 test_type: mixed
-name: orders_mix
+name: items_mix
 environment: staging
 mixed:
   duration: 5m
   warmup: 30s
   journeys:
-    - { journey: order_list, journeys_per_minute: 7 }
-    - { journey: order_creation, journeys_per_minute: 3 }
+    - { journey: item_list, journeys_per_minute: 7 }
+    - { journey: item_creation, journeys_per_minute: 3 }
 browser_observation:
-  journey: order_creation
+  journey: item_creation
   enabled: true
   observe_during: [steady]
   journeys_per_phase: 1
@@ -416,7 +417,7 @@ live_summary_every: 30s
 ```
 
 With a source repo, `recommendation.md` would also list findings such as (illustrative):
-- `src/Orders/OrdersController.cs:88` - POST /api/v1/Orders writes order + items in one transaction - stress
+- `src/items/routes.js:88` - POST /api/items writes the item and its stock in one transaction - stress
   steps kept at 18, watch last_step for lock waits.
 
 These are starting values. To use one: copy it from `projects/<project>/recommendations/<j>/` to `projects/<project>/profiles/<j>/<type>.yaml`

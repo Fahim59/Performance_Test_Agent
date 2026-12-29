@@ -42,6 +42,9 @@ import { lintChromeSteps, lintK6Script, lintK6Warnings, loadBundle, loadChromeSt
 import { assembleObservation, keepScreenshot, readObservations } from "../src/chrome/observation.js";
 import { ChromeSteps } from "../src/schema/journey.js";
 
+/** Limit for a test that starts a process or a server: slow on a busy CI machine. Other tests keep the 5 s of vitest. */
+const PROCESS_MS = 20_000;
+
 const projectsDir = mkdtempSync(join(tmpdir(), "perf-projects-"));
 initProject("demo", projectsDir);
 useProject("demo", projectsDir);
@@ -628,8 +631,8 @@ describe("chrome plan", () => {
 
   it("click with text falls back to any element with exactly that text (e.g. a span used as a dropdown)", async () => {
     let opened = false;
-    fakePage({ "span.p-select-label": { text: "Select Order Status", onClick: () => (opened = true) } }, () => (opened ? "Ready for Pickup" : ""));
-    const cs = base([{ id: "open", kind: "measured", do: "open", action: "click", text: "Select Order Status", expect_text: "Ready for Pickup" }], { text: "Ready for Pickup" });
+    fakePage({ "span.p-select-label": { text: "Select status", onClick: () => (opened = true) } }, () => (opened ? "In stock" : ""));
+    const cs = base([{ id: "open", kind: "measured", do: "open", action: "click", text: "Select status", expect_text: "In stock" }], { text: "In stock" });
     const obs = await runChunks(buildChromePlan(cs, "https://x.test", 1, 50));
     expect(obs.status).toBe("complete");
   });
@@ -700,17 +703,17 @@ describe("chrome plan", () => {
   it("lint warns about a vanished confirmation as final success, navigates on clicks, and missing commits", () => {
     const cs = base(
       [
-        { id: "save", kind: "measured", do: "save", action: "click", text: "Save", navigates: true, expect_text: "Order created successfully" },
+        { id: "save", kind: "measured", do: "save", action: "click", text: "Save", navigates: true, expect_text: "Item saved" },
         { id: "list", kind: "setup", do: "list", action: "none", expect_text: "Showing 1 to 1 of 1 items" },
       ],
-      { text: "Order created successfully" },
+      { text: "Item saved" },
     );
-    const rec = { actions: [{ id: "save", name: "s", kind: "measured", apis: [{ method: "POST", path: "/api/v1/Orders", expect_status: 200 }] }], test_data: { unique_per_iteration: false, columns: [] } } as any;
+    const rec = { actions: [{ id: "save", name: "s", kind: "measured", apis: [{ method: "POST", path: "/api/items", expect_status: 200 }] }], test_data: { unique_per_iteration: false, columns: [] } } as any;
     const { errors, warnings } = lintChromeSteps(cs, rec);
     expect(errors).toEqual([]);
     expect(warnings.join("\n")).toMatch(/may be gone by then/);
     expect(warnings.join("\n")).toMatch(/step save has navigates: true/);
-    expect(warnings.join("\n")).toMatch(/no Chrome step has commits: true.*POST \/api\/v1\/Orders/);
+    expect(warnings.join("\n")).toMatch(/no Chrome step has commits: true.*POST \/api\/items/);
   });
 });
 
@@ -837,14 +840,14 @@ describe("API and browser time per step", () => {
   const near = (v: number, want: number) => { expect(v).toBeGreaterThanOrEqual(want - 15); expect(v).toBeLessThan(want + 90); };
 
   it("slow API: app time, with path masked and without its query", async () => {
-    const [s] = await run({ a: (call, show) => void call(`${APP}/api/v1/orders/123/items?token=secret`, 300).then(() => show("a-done")) });
+    const [s] = await run({ a: (call, show) => void call(`${APP}/api/items/123/parts?token=secret`, 300).then(() => show("a-done")) });
     near(s.app_api_ms, 300);
-    expect(s).toMatchObject({ third_party_ms: 0, app_calls: 1, third_party_calls: 0, slowest_call: { path: "/api/v1/orders/:id/items", party: "app" } });
+    expect(s).toMatchObject({ third_party_ms: 0, app_calls: 1, third_party_calls: 0, slowest_call: { path: "/api/items/:id/parts", party: "app" } });
   });
   it("slow third party: not counted as app time", async () => {
-    const [s] = await run({ a: (call, show) => void call(`${THIRD}/v1/geocode`, 300).then(() => show("a-done")) });
+    const [s] = await run({ a: (call, show) => void call(`${THIRD}/api/price`, 300).then(() => show("a-done")) });
     near(s.third_party_ms, 300);
-    expect(s).toMatchObject({ app_api_ms: 0, slowest_call: { path: "/v1/geocode", party: "third party" } });
+    expect(s).toMatchObject({ app_api_ms: 0, slowest_call: { path: "/api/price", party: "third party" } });
   });
   it("heavy JavaScript: browser and other", async () => {
     const [s] = await run({ a: (_, show) => { const end = Date.now() + 300; while (Date.now() < end); show("a-done"); } });
@@ -1216,10 +1219,10 @@ describe("environment health checks", () => {
   });
 
   it("a list may check a separate backend through a variable", () => {
-    const r = env([{ name: "frontend", path: "/" }, { name: "backend", url: "{{API_BASE_URL}}/api/v1/Orders", expect_status: 401 }]);
+    const r = env([{ name: "frontend", path: "/" }, { name: "backend", url: "{{API_BASE_URL}}/api/items", expect_status: 401 }]);
     expect(r.success).toBe(true);
     if (r.success) {
-      expect(r.data.health_check.map((h) => healthCheckUrl(r.data, h))).toEqual(["https://web.test/", "https://api.test/api/v1/Orders"]);
+      expect(r.data.health_check.map((h) => healthCheckUrl(r.data, h))).toEqual(["https://web.test/", "https://api.test/api/items"]);
       expect(r.data.health_check[1].expect_status).toBe(401);
     }
   });
@@ -1597,7 +1600,7 @@ describe("stopping k6", () => {
     expect(a.seen).toEqual(['PATCH /v1/status {"data":{"type":"status","id":"default","attributes":{"stopped":true}}}']);
     expect(c.kills).toBe(0);
     a.close();
-  });
+  }, PROCESS_MS);
   it("kills k6 when it does not end in time, or when the API does not answer", async () => {
     const c = fake();
     const a = await api(() => {});
@@ -1605,7 +1608,7 @@ describe("stopping k6", () => {
     a.close();
     expect(await stopK6(c as any, await freePort(), 5000)).toBe(true);
     expect(c.kills).toBe(2);
-  });
+  }, PROCESS_MS);
 });
 
 describe("precheck fingerprint", () => {
@@ -2536,7 +2539,7 @@ describe("k6 browser users", () => {
     expect(log).toContain("failed for [secret]");
     expect(log).not.toMatch(/pw-of-the-test|TOPSECRET/);
     for (const f of readdirSync(paths.run(folder))) if (f.endsWith(".json") || f.endsWith(".js")) expect(readFileSync(paths.runFile(folder, f), "utf8")).not.toMatch(/pw-of-the-test|TOPSECRET/);
-  });
+  }, PROCESS_MS);
   it("a result that cannot be saved is counted as lost, not forgotten", async () => {
     process.env.BU_PASSWORD = "pw-of-the-test";
     const folder = `bu-users-${++n}`;
@@ -2548,7 +2551,7 @@ describe("k6 browser users", () => {
     u.go(starts(3, "steady", { count: 3 }));
     expect(await u.done).toMatchObject({ state: "failed", started: 2, lost: 1, error: expect.stringContaining("could not be saved") });
     expect(events).toContain("browser_error");
-  });
+  }, PROCESS_MS);
   it("the runner removes the exact token from what k6 itself logs, and never writes the line that names it", async () => {
     const { folder, u, obs } = await users("browser-token");
     const r = await u.done;
@@ -2556,7 +2559,7 @@ describe("k6 browser users", () => {
     expect(all).toContain("Request Failed");
     expect(all + JSON.stringify(r)).not.toMatch(/opaque|tok_77|k9k9|PERF_SECRET|pw-of/);
     expect(obs()[0].error).toBe("tooling: got [secret]");
-  });
+  }, PROCESS_MS);
   it("the password never reaches k6.log or the events of the load", async () => {
     process.env.BU_PASSWORD = "pw-of-the-test";
     const dir = mkdtempSync(join(tmpdir(), "perf-k6-"));
@@ -2572,7 +2575,7 @@ describe("k6 browser users", () => {
         done();
       }, 100));
     });
-  });
+  }, PROCESS_MS);
   it("a crash of the process breaks off its journeys and says which never started", async () => {
     const { u, obs } = await users("browser-crash");
     expect(await u.done).toMatchObject({ state: "failed", started: 2, not_started: 1, error: expect.stringContaining("ended early (exit 2)") });
@@ -2581,14 +2584,14 @@ describe("k6 browser users", () => {
     const refused = await users("browser-refused");
     expect(await refused.u.done).toMatchObject({ state: "failed", error: expect.stringContaining("sign-in was refused (HTTP 401)") });
     expect(refused.obs()[1].browser_gone).toBeUndefined();
-  });
+  }, PROCESS_MS);
   it("a stop ends it and marks what was running", async () => {
     const { u, obs } = await users("browser-hang");
     while (!u.live().includes("1 running")) await new Promise((r) => setTimeout(r, 50));
     u.stop("stopped by the human");
     expect(await u.done).toMatchObject({ state: "stopped", error: "stopped by the human" });
     expect(obs()[1]).toMatchObject({ status: "incomplete", error: "tooling: stopped by the human" });
-  });
+  }, PROCESS_MS);
   it("a failed first visit ends the browser users at once: nobody else signs in, no journey starts", async () => {
     const { folder, u, problem, obs } = await users("browser-visit-fails");
     expect(problem).toBe("the first visit of user 2 did not work: the start page was not ready for [secret]");
@@ -2597,7 +2600,7 @@ describe("k6 browser users", () => {
     expect(obs()).toEqual([]);
     expect(readFileSync(paths.runFile(folder, "observations/first-visit-2.page.txt"), "utf8")).toBe("Order form [secret]");
     expect((await users("browser-visit-crash")).problem).toContain("ended before their first visits were over");
-  });
+  }, PROCESS_MS);
   it("the first visits start apart when asked, and say when they were over", async () => {
     process.env.BU_PASSWORD = "pw-of-the-test";
     const folder = `bu-users-${++n}`, t0 = Date.now();
@@ -2609,14 +2612,14 @@ describe("k6 browser users", () => {
     expect(at[2] - t0).toBeGreaterThanOrEqual(1200);
     u.go(starts(3, "steady", { count: 1 }));
     expect((await u.done).first_visits).toEqual(u.visits);
-  });
+  }, PROCESS_MS);
   it("a baseline whose first visit failed creates no record", async () => {
     const { b } = bundle();
     const id = `bu-base-${++n}`;
     writeChromePlan("bu", b.env, `${id}-baseline`, 30, 20);
     expect(await takeBaseline(b, id, fake("browser-visit-fails"), 0)).toMatchObject({ state: "stopped", planned: 0, started: 0, error: expect.stringContaining("first visit of user 2") });
     expect(readObservations(`${id}-baseline`)).toEqual([]);
-  });
+  }, PROCESS_MS);
   const LOAD = { load: "{ journeys_per_minute: 60, duration: 70s }", bo: "{ driver: k6_browser, baseline_journeys: 0 }" };
   const runBoth = async (load: string, browser: string, during?: (id: string) => void) => {
     const id = `bu-load-${++n}`;
@@ -2629,12 +2632,12 @@ describe("k6 browser users", () => {
     expect(r).toMatchObject({ code: 0, meta: { state: "finished", k6_exit_code: 0 }, users: { state: "failed" } });
     expect(r.events).toContain("browser_users_end");
     expect(r.events).not.toContain("phase_ready"); // Claude in Chrome must not start as well
-  }, 20000);
+  }, PROCESS_MS);
   it("when the load crashes, the browser users end and the journey that finished stays", async () => {
     const r = await runBoth("load-crash", "browser-hang");
     expect(r).toMatchObject({ code: 107, meta: { state: "failed" }, users: { state: "stopped", error: "stopped because the load had ended early" } });
     expect(readObservations(r.id)[0].status).toBe("complete");
-  }, 20000);
+  }, PROCESS_MS);
   it("the load starts only after all first visits; when one fails no load is sent", async () => {
     const at = (events: string, name: string) => events.split("\n").filter(Boolean).map((l) => JSON.parse(l)).filter((e) => e.event === name).map((e) => Date.parse(e.at));
     const good = await runBoth("load", "browser");
@@ -2653,20 +2656,20 @@ describe("k6 browser users", () => {
       if (mode === "browser-visit-fails") expect(d.verdict_proposal.reasons[0]).toContain(why);
       expect(renderMarkdown(d) + renderSummaryHtml(d) + renderTechnicalHtml(d)).toContain("no load was sent");
     }
-  }, 30000);
+  }, PROCESS_MS);
   it("a stop during the first visits sends no load at all", async () => {
     const r = await runBoth("load", "browser-visit-hang", (id) => void setTimeout(() => writeFileSync(paths.runFile(id, "STOP"), "human"), 800));
     expect(r).toMatchObject({ meta: { state: "stopped", k6_exit_code: null, t0_ms: null }, users: { state: "stopped" } });
     expect(existsSync(paths.runFile(r.id, "k6.log"))).toBe(false);
     expect(r.events).toContain("run_end");
     expect(summarize(r.id).verdict_proposal.verdict).toBe("INCONCLUSIVE");
-  }, 20000);
+  }, PROCESS_MS);
   it("one stop ends both", async () => {
     const r = await runBoth("load-hang", "browser-hang", (id) => {
       const t = setInterval(() => { if (existsSync(paths.runFile(id, "browser.log"))) { clearInterval(t); setTimeout(() => writeFileSync(paths.runFile(id, "STOP"), "human"), 500); } }, 100);
     });
     expect(r).toMatchObject({ meta: { state: "stopped" }, users: { state: "stopped", error: "stopped by the human" } });
-  }, 20000);
+  }, PROCESS_MS);
 
   // ---- report
   type S = Record<string, any>;
