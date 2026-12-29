@@ -32,7 +32,7 @@ C, D = all planned journeys started (and users active, if k6 sampled them).
 When showing the plan, point out to the human:
 - The baseline: before the load, the journey is done `browser_observation.baseline_journeys` times without load (default 3 with
   `k6_browser`, 1 with `claude_in_chrome`). Each time creates one more real record.
-- The browser: `driver: k6_browser` (in new load profiles; hidden browsers driven by k6, 3 users, one journey per minute each) or
+- The browser: `driver: k6_browser` (in new profiles; hidden browsers driven by k6, 3 users, one journey per minute each) or
   `claude_in_chrome` (one user in the human's Chrome; also when a profile has no `driver` line, and the only choice for C and D).
   Never change it yourself. For `k6_browser` repeat the plan's lines about the browser users, the first visits, the baseline time, the extra records, the
   extra third-party calls and the extra sign-ins. A slowdown is only called one with 3 good journeys without load and 5 during it.

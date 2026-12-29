@@ -47,8 +47,8 @@ read a report at the end.
 - A program called **k6** plays the many users.
 - **Claude in Chrome** works in your browser before and after the test: it learns the journey, prepares and checks it, and helps to find
   out what went wrong.
-- **k6 browser** plays **a few real users** in hidden browsers during a load test and measures what they see. In the other test types
-  Claude in Chrome plays one real user.
+- **k6 browser** plays **a few real users** in hidden browsers during the test and measures what they see. Profiles without the line
+  `driver: k6_browser` use Claude in Chrome as one real user instead.
 - **The AI** prepares the test and writes the report.
 - **You** decide what to test, how many users, what counts as "fast enough", and what to do with the result.
 
@@ -344,8 +344,8 @@ What happens:
      create an item and find it in the list)
    - `journeys/item_creation/chrome.md`: the saved browser steps for the real user (12 steps: fill the form,
      suggest a price, Save, then find the item in the list)
-   - `journeys/item_creation/browser-login.js`: how the k6 browser users of a load test sign in. **You read and approve it**
-     (see [10.2](#k6-browser-users-the-default-in-new-load-profiles))
+   - `journeys/item_creation/browser-login.js`: how the k6 browser users sign in. **You read and approve it**
+     (see [10.2](#k6-browser-users-the-default-in-new-profiles))
 2. **Dry run in Chrome**: the saved browser steps run up to, but not including, the step that saves data
    (marked `commits: true`). You do not need to click Claude's tab here: "tab was in the background" concerns only times, and
    nothing is timed in this step. Every step runs, even after a failure, so one dry run shows every broken
@@ -576,26 +576,25 @@ stress:
   step_duration: 2m         # how long each step is held
   max_rate: 60              # last step (steps: 10, 20, 30, 40, 50, 60)
   ramp_between_steps: 10s
-browser_observation:
-  observe_during: [first_step, last_step]   # or all_steps, or names like step_2
 ```
 - k6 executor: `ramping-arrival-rate`
 - Phases: `step_1`, `ramp_to_step_2`, `step_2`, and so on
-- The report names the highest step where all thresholds still held.
+- The report names the highest step where all thresholds still held. Its first sentence names the first load level where the customers got
+  clearly slower or could not finish, and the last level that was fine.
 
 ### 9.3 Spike test: sudden burst, then recovery
 ```yaml
 spike:
   normal_rate: 10           # journeys/min before and after the spike
   peak_rate: 60             # journeys/min at the top
-  normal_duration: 1m
+  normal_duration: 2m
   ramp_speed: 20s           # time to climb to the peak (and to come back down)
-  peak_duration: 1m
+  peak_duration: 2m
   recovery_duration: 2m
 ```
 - k6 executor: `ramping-arrival-rate`
 - Phases: `normal`, `ramp_up`, `peak`, `ramp_down`, `recovery`
-- Chrome observes `peak` and `recovery` by default. The report compares recovery with normal.
+- The report says what happened to the customers at the peak, and whether it was back to normal in recovery.
 
 ### 9.4 Custom stages: your own ramp-up / hold / ramp-down
 `/custom_test item_creation --project acme`
@@ -609,13 +608,11 @@ custom:
     - { name: ramp_up_2, duration: 1m, target: 50 }   # 30 -> 50
     - { name: hold_2,    duration: 3m, target: 50 }
     - { name: ramp_down, duration: 1m, target: 0 }    # 50 -> 0
-browser_observation:
-  observe_during: [hold_2]    # stage names are the phases
 ```
 - Each stage moves in a straight line from the previous value to `target` over `duration`.
 - `name` is optional. Without it, stages are called `stage_1`, `stage_2`, and so on.
 - k6 executor: `ramping-arrival-rate` (`unit: journeys_per_minute`) or `ramping-vus` (`unit: users`)
-- Default Chrome observation: the longest stage at the highest target.
+- The report names the phase with the clearest problem for the customers.
 
 ### 9.5 Mixed: several journeys at the same time (scenarios)
 `/mixed_test items_mix --project acme`
@@ -633,7 +630,7 @@ mixed:
     - { journey: item_list,     journeys_per_minute: 21 }   # 70% of traffic
     - { journey: item_creation, journeys_per_minute: 9 }    # 30% of traffic
 browser_observation:
-  journey: item_creation   # the journey Chrome follows (default: the first)
+  journey: item_creation   # the journey the browser users follow (default: the first)
 ```
 - Use the **same unit** for every journey: all `journeys_per_minute`, or all `users`.
 - Each journey becomes its own k6 scenario (`constant-arrival-rate` or `constant-vus`).
@@ -663,8 +660,8 @@ Set at least one of `p95_ms`, `p99_ms`, `avg_ms`. The AI never changes these val
 | Work | Who does it |
 |---|---|
 | Discover, prepare, validate and investigate a journey | Claude in Chrome, always |
-| Measure during baseline and load in a **load test** | k6 browser: the default in new load profiles |
-| Measure in stress, spike, custom and mixed tests, and in older load profiles | Claude in Chrome, one user |
+| Measure during baseline and load | k6 browser: the default in new profiles of every type |
+| Measure in profiles without a `driver` line, and in load tests with a fixed number of journeys | Claude in Chrome, one user |
 
 A profile without a `driver` line uses Claude in Chrome. The tool never switches the driver by itself.
 
@@ -684,19 +681,26 @@ Each browser observation costs AI tokens. Keep `journeys_per_phase` at 1 unless 
 Each baseline journey also creates **one more real record** (for example one item). A profile without
 `baseline_journeys` uses 1.
 
-#### k6 browser users: the default in new load profiles
+#### k6 browser users: the default in new profiles
 
 ```yaml
 browser_observation:
   driver: k6_browser        # without this line: claude_in_chrome
   browser_users: 3          # 1-5 users, each starts one journey per minute
-  observe_during: [steady]
   # baseline_journeys: 3    # default 3 with k6_browser
 ```
 
 The runner then starts hidden Chromes itself, with a temporary profile, never your own Chrome. They do the same saved steps from
 `chrome.md`, first without load and then during it. You click nothing. The report shows the median, the slowest and the number of journeys, and one
 journey that cannot finish means FAIL. It calls a step slower only with at least 3 good journeys without load and 5 during it.
+
+**When do they run?** In a load test they start when the load is reached. In stress, spike, custom and mixed tests they start with the load
+and go on through all phases until it ends. Every phase is then judged alone:
+- A journey counts in every phase it really ran in. A step counts for a phase only if it ran completely inside it.
+- A phase needs 5 good journeys, so with 3 users it must last about 2 minutes. If one is shorter, the plan says `too short to judge` and
+  how long it would have to be. The tool never changes your profile.
+- The test computer's CPU is recorded per phase. A phase where it was too busy is not judged.
+- `observe_during` is not used there: remove the line.
 
 **What is a first visit?** The first time a browser opens a website, it downloads all pictures, styles and programs. That is slow. The browser
 keeps these files, so the next visit is faster. Most of your customers have been on the site before. So every browser user first makes one
@@ -712,11 +716,11 @@ if nothing happens; that is normal. If the waits still differ clearly, the repor
 - **They need `journeys/<journey>/browser-login.js`**, which tells them how to sign in. If it is missing or not approved, the plan says
   `browser sign-in NOT READY` and the test does not start. Type `/prepare_journey <journey> --project <project>`: the AI writes it. You read it and approve it with
   `npm run perf -- approve-browser-login <journey> --by <name> --project <project>`. Passwords stay in `.env`.
-- Every browser journey creates one more real record and counts toward `max_journeys_per_minute`. The plan before "Start test" shows how many.
+- Every browser journey creates one more real record and counts toward `max_journeys_per_minute`; over it, the message names the highest load that is allowed. The plan before "Start test" shows how many.
 - If the test computer is too busy (80% CPU on average), the report says so and compares no times. A step or journey that only took
   too long is then INCONCLUSIVE, an error of the app is still FAIL.
 - If a browser crashes, or a result is missing, the test is INCONCLUSIVE, never PASS.
-- They work only in load tests with a duration (options A and B). For options C and D set `driver: claude_in_chrome`.
+- They do not work with a fixed number of journeys (load test options C and D). For these set `driver: claude_in_chrome`.
 
 ### 10.3 When the load counts as reached: `load_tolerance`
 ```yaml
@@ -724,7 +728,8 @@ load_tolerance:
   min_achieved_percent: 90   # journeys started (or users active) vs planned
   max_dropped_percent: 5     # journeys k6 could not start (journeys-per-minute tests)
 ```
-If the load is not reached in a phase, Chrome skips that phase. The verdict is FAIL if a threshold broke anyway
+If the load is not reached in a phase, Claude in Chrome skips that phase. The k6 browser users go on in stress, spike, custom and mixed
+tests, and a customer who cannot finish there still means FAIL. Otherwise the verdict is FAIL if a threshold broke anyway
 (the system could not even take the lower load), otherwise INCONCLUSIVE.
 
 ### 10.4 Load generator sizing: `virtual_users`
@@ -774,7 +779,7 @@ Chrome. The report then shows, per
 step, the time without load next to the time during load. It never changes the verdict. If the baseline fails, Claude shows
 you the failed step and asks; it does not repeat it and does not start the load by itself.
 
-With the k6 browser users there is a pause of about a minute after the first visits ([why](#k6-browser-users-the-default-in-new-load-profiles)).
+With the k6 browser users there is a pause of about a minute after the first visits ([why](#k6-browser-users-the-default-in-new-profiles)).
 
 Only with Claude in Chrome: **click Claude's new tab once when it opens, for the baseline and again during the load.** Claude cannot put its own tab
 in front. Then leave Chrome alone: not minimised, not covered by another window, no other tab in front. Chrome slows a
@@ -807,7 +812,7 @@ With Claude in Chrome:
 | Line | Meaning |
 |---|---|
 | `PHASE_START` | a new phase began, with its target |
-| `BROWSER_FIRST_VISIT` | a browser user made its first visit, which is not measured ([why](#k6-browser-users-the-default-in-new-load-profiles)) |
+| `BROWSER_FIRST_VISIT` | a browser user made its first visit, which is not measured ([why](#k6-browser-users-the-default-in-new-profiles)) |
 | `LOAD_NOT_STARTED` | a first visit failed, so no load was sent. The line says why |
 | `BROWSER_USERS_START` | the k6 browser users start their journeys |
 | `BROWSER_JOURNEY` | one browser journey ended: `finished`, or `NOT FINISHED` with the reason |
@@ -1070,7 +1075,7 @@ Run artifacts in `runs/<id>/` (the baseline has its own folder, `runs/<id>-basel
 - Page text and in-page checks, not screenshots. One screenshot only when a step fails.
 - One observation per phase by default (`journeys_per_phase: 1`). Hard caps: `max_steps`, `max_wait_for_result` (60s or less).
 - The observer is a subagent (small, cheap model), so the main conversation stays small.
-- Chrome is skipped when the prechecks fail or the target load is not reached.
+- No browser starts when the prechecks fail. Claude in Chrome also skips a phase whose target load is not reached.
 
 ### 18.3 Example journey files
 `templates/journey/` holds reference examples (`example.journey.yaml`, `example.k6.js`, `example.chrome.md`,

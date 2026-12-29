@@ -1,7 +1,7 @@
 import { BACKGROUND, inBackground, leastMs, mostMs, stepRange, stepTime, timeText } from "../chrome/duration.js";
 import { MIN_SPLIT_MS, hasSplit, human } from "./summary.js";
 import { MIN_BASELINE, MIN_LOAD } from "../browser/pace.js";
-import { busyInBaseline, busyInLoad, unevenWaits, visitorText, waitText } from "./browser.js";
+import { busyInBaseline, busyInLoad, busyInPhase, busyPhases, unevenWaits, visitorText, waitText } from "./browser.js";
 import { SLOWER_MIN_MS, SLOWER_MIN_PERCENT, isSlower } from "./statement.js";
 import { TOOLING, phasesOf, type Observation, type ObservationStep, type ReportData } from "./summarize.js";
 
@@ -121,12 +121,13 @@ export function baselineGroups(d: ReportData, fmt: Fmt = (ms) => `${ms} ms`): Ba
   const inLoad = d.observations.list.map((o) => (o.steps ?? []).filter(duringLoad)).filter((s) => s.length);
   const sideOf = d.browser_users ? manySide : side;
   // On a machine that was too busy the times show the machine, not the system: nothing is compared.
-  const unreliable = busyInLoad(d) !== null || busyInBaseline(d) !== null;
+  const always = busyInLoad(d) !== null || busyInBaseline(d) !== null;
   const waited = unevenWaits(d);
   const key = (s: ObservationStep) => phasesOf(s).join(" and ");
   const ran = inLoad.flat();
   return [...new Set(ran.map(key))].map((phase, i) => {
     const here = ran.filter((s) => key(s) === phase);
+    const unreliable = always || phasesOf(here[0]).some((p) => busyInPhase(d, p));
     // A step that did not run during the load at all is listed once, in the first group.
     const ids = base[0].steps.filter(({ id }) => here.some((s) => s.id === id) || (i === 0 && !ran.some((s) => s.id === id)));
     const rows = ids.map(({ id, kind }): BaselineRow => {
@@ -170,7 +171,8 @@ export function baselineNotes(d: ReportData): string[] {
   const min = d.t0 && b.taken_at ? Math.round((Date.parse(d.t0) - Date.parse(b.taken_at)) / 60000) : null;
   const out = [`Without load: ${samples(b.list.length)}, taken ${b.taken_at ? takenAt(b.taken_at) : "at an unknown time"}${min === null ? "" : `, about ${min} min before the load started`}.`];
   if (b.incomplete) out.push(`The baseline was not complete: ${b.incomplete}.`);
-  for (const g of groups) {
+  if (d.browser_users?.phase_machines) out.push(...busyPhases(d).map((p) => `${busyInPhase(d, p)!.replace(/^t/, "T")}. So that phase has no difference and no ratio.`));
+  else for (const g of groups) {
     // Journeys can end a step in another phase, so the rows of one table need not have the same number of samples.
     const n = g.rows.map((r) => r.load.samples).filter((x) => x > 0), [least, most] = [Math.min(...n), Math.max(...n)];
     out.push(`During load (${g.phase}): ${least === most ? samples(most) : `${least} to ${most} journeys per step${most > 1 ? ", median where there is more than one" : ""}`}.`);

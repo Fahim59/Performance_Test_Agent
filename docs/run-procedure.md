@@ -14,6 +14,8 @@ All runner output is compact; do not re-read files the runner already summarised
    Always repeat the `Chrome tab:` warning too: only the human can put Claude's tab in front.
    With `driver: k6_browser` there is no such warning. Repeat the lines `browser users:`, `first visits:`, `extra records:`,
    `baseline time:`, `extra third-party calls:` and `extra sign-ins:` instead, before you ask for "Start test".
+   `too short to judge:` (stress, spike, custom, mixed): always repeat it. It says how long the phase must last. Never change the profile
+   yourself. After the baseline, `baseline-check` prints it again with the measured time of a journey.
    `browser sign-in NOT READY`: show that line, say what is missing and how to create it, and stop. Do not ask for "Start test" and
    do not change the `driver`; that is the human's choice.
 4. Ask the human with AskUserQuestion: "Start <type> test for <j> (project <project>) with this plan against <base_url>?"
@@ -75,7 +77,8 @@ with the same kind of message: ask in the same way.
      What the page showed is in `observations/first-visit-<user>.page.txt` and `.png`; for a failed journey in `<obs_id>.page.txt` and `.png`.
      There is no picture when the page showed a secret. The text ends with the files still loading and the slowest finished ones.
    - `BROWSER_USERS_START`, `BROWSER_JOURNEY`, `BROWSER_SKIP`, `BROWSER_USERS_END`, `BROWSER_ERROR` (only `driver: k6_browser`):
-     relay as one short line each. The runner does these journeys itself: never spawn the observer, never start them again.
+     relay as one short line each. In a load test they start in `steady`; in the other types with the load, and go on through all phases
+     (`phase=all_phases`). The runner does these journeys itself: never spawn the observer, never start them again.
      The load goes on when the browser users fail, and the report says so.
    - `OBSERVATION_SKIPPED`: tell the human the target load was not reached, so Chrome was skipped.
    - `K6_ERROR`: relay once. Do not restart k6.

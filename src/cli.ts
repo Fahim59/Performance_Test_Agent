@@ -2,7 +2,7 @@
 import { stepTime } from "./chrome/duration.js";
 import { existsSync, copyFileSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
-import { loadBundle, loadJourneyRecord, loadChromeSteps, lintK6Script, lintK6Warnings, lintChromeSteps, estimatedPeakRate, expectedJourneys, planLine } from "./validate.js";
+import { loadBundle, loadJourneyRecord, loadChromeSteps, lintK6Script, lintK6Warnings, lintChromeSteps, estimatedPeakRate, expectedJourneys, expectedPerPhase, planLine, shortPhases } from "./validate.js";
 import { TEST_TYPES, profileName, observedJourney } from "./schema/profile.js";
 import { unitLabel } from "./phases.js";
 import { toK6Options } from "./mapping/k6.js";
@@ -171,7 +171,8 @@ async function main() {
         .replace(/^environment: .*$/m, `environment: ${env}`);
       writeFileSync(target, text, "utf8");
       console.log(`created: ${target}`);
-      const missing = type === "load" ? browserLoginMissing(journey) : null;
+      // Which journey the browser users of a mix follow is not known yet: `validate` checks it.
+      const missing = type === "mixed" ? null : browserLoginMissing(journey);
       if (missing) console.log(`WARN ${missing}`);
       return;
     }
@@ -187,11 +188,12 @@ async function main() {
           `${tl.iterations ? `Up to ${formatDuration(tl.total_s)} (ends when ${tl.iterations} journeys are done)` : `Total ${formatDuration(tl.total_s)}`}, peak ${tl.peak_rate} users, about ${estimatedPeakRate(p, tl)} journeys/min at ${p.virtual_users.expected_journey_seconds}s per journey (env cap ${b.env.max_journeys_per_minute})`,
         );
       else console.log(`Total ${formatDuration(tl.total_s)}, peak ${tl.peak_rate} journeys/min (env cap ${b.env.max_journeys_per_minute})`);
-      if (tl.parts) for (const part of tl.parts) console.log(`  journey ${part.journey.padEnd(24)} ${part.timeline.peak_rate}${u}${part.journey === observedJourney(p) && p.browser_observation.enabled ? "  <- Chrome follows this journey" : ""}`);
+      if (tl.parts) for (const part of tl.parts) console.log(`  journey ${part.journey.padEnd(24)} ${part.timeline.peak_rate}${u}${part.journey === observedJourney(p) && p.browser_observation.enabled ? `  <- ${isK6Browser(p) ? "the browser users follow" : "Chrome follows"} this journey` : ""}`);
       console.log("Phases:");
-      for (const ph of tl.phases) {
+      const perPhase = expectedPerPhase(b);
+      for (const [i, ph] of tl.phases.entries()) {
         const rate = ph.rate_from === ph.rate_to ? `${ph.rate_to}${u}` : `${ph.rate_from}->${ph.rate_to}${u}`;
-        const obs = b.observePhases.includes(ph.name) ? isK6Browser(p) ? `  <- ${p.browser_observation.browser_users} k6 browser user${p.browser_observation.browser_users === 1 ? "" : "s"}, about ${expectedJourneys(b)} journeys` : `  <- Chrome observes ${p.browser_observation.journeys_per_phase}x` : "";
+        const obs = b.observePhases.includes(ph.name) ? isK6Browser(p) ? `  <- ${p.browser_observation.browser_users} k6 browser user${p.browser_observation.browser_users === 1 ? "" : "s"}, about ${perPhase ? perPhase[i].planned : expectedJourneys(b)} journeys${perPhase ? " inside this phase" : ""}` : `  <- Chrome observes ${p.browser_observation.journeys_per_phase}x` : "";
         console.log(`  ${ph.name.padEnd(16)} ${formatDuration(ph.start_s).padStart(6)} - ${formatDuration(ph.end_s).padEnd(6)} ${rate}${obs}`);
       }
       const t = p.thresholds;
@@ -405,7 +407,10 @@ async function main() {
       const time = baselineTime(r);
       if (time && r.list.some((o) => o.mode === "k6_browser")) console.log(`The longest browser journey took ${Math.round(time.journey_s)}s`);
       else if (time) console.log(`Chrome needed ${Math.round(time.setup_s)}s to start and ${Math.round(time.journey_s)}s for the journey`);
-      const late = !problem && args[1] ? doesNotFit(bundleOrExit(args[1]), runId) : null;
+      const checked = !problem && args[1] ? bundleOrExit(args[1]) : null;
+      const late = checked ? doesNotFit(checked, runId) : null;
+      // Now with the measured time of a journey.
+      if (checked) for (const s of shortPhases(checked, time?.journey_s)) console.log(planLine(s));
       if (late) console.log(`CHROME DOES NOT FIT: ${late}. Do not start load: show this to the human and ask`);
       process.exit(problem || late ? 3 : 0);
     }

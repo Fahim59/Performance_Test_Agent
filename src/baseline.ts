@@ -5,7 +5,7 @@ import { precheckInputs, staleInputs } from "./precheck.js";
 import { writeChromePlan } from "./chrome/write.js";
 import type { ChromePlan } from "./chrome/plan.js";
 import { fitProblems, type ChromeTime } from "./chrome/fit.js";
-import { END_MARGIN_S, PACE_S, baselineStarts, isK6Browser, plannedJourneys } from "./browser/pace.js";
+import { END_MARGIN_S, PACE_S, baselineStarts, everyPhase, isK6Browser, plannedJourneys } from "./browser/pace.js";
 import { startBrowserUsers, type BrowserUsersResult } from "./browser/users.js";
 import { readObservations, type AssembledObservation } from "./chrome/observation.js";
 import { paths, readJson, writeJson, sha256File } from "./util/paths.js";
@@ -120,7 +120,7 @@ export const journeySeconds = (runId: string): number | undefined => baselineTim
 export function doesNotFit(b: Bundle, runId: string): string | null {
   if (isK6Browser(b.profile)) {
     const s = baselineJourneys(b.profile) ? journeySeconds(runId) : undefined;
-    return plannedJourneys(b, s) ? null : `the observed phase is too short: not one browser journey${s ? ` of ${Math.round(s)}s` : ""} would end at least ${END_MARGIN_S}s before it does`;
+    return plannedJourneys(b, s) ? null : `the ${everyPhase(b.profile) ? "test" : "observed phase"} is too short: not one browser journey${s ? ` of ${Math.round(s)}s` : ""} would end at least ${END_MARGIN_S}s before it does`;
   }
   const t = (baselineJourneys(b.profile) ? baselineTime(readBaseline(runId)) : undefined) ?? b.chromeTime;
   const problems = t ? fitProblems(b, t) : [];

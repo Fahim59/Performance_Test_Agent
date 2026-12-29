@@ -23,10 +23,10 @@ import { summarize, proposeVerdict, TOOLING, finalVerdict, stuckAt, type ReportD
 import { firstVisitTexts, visitorText, waits } from "../src/report/browser.js";
 import { compareRuns } from "../src/report/compare.js";
 import { loadReached, runTest, summarizeObservation } from "../src/run/runner.js";
-import { baselineStarts, isK6Browser, starts } from "../src/browser/pace.js";
+import { baselineStarts, isK6Browser, journeysPerPhase, plannedJourneys, starts, startsInLoad } from "../src/browser/pace.js";
 import { approveBrowserLogin, browserLoginMissing, browserLoginStatus } from "../src/browser/login.js";
 import { cleanUp, ourProcesses, type Proc } from "../src/browser/processes.js";
-import { judgeMachine, tooBusy } from "../src/browser/machine.js";
+import { judgeMachine, sampleMachine, tooBusy } from "../src/browser/machine.js";
 import { browserEnv, startBrowserUsers } from "../src/browser/users.js";
 import { cleanOutput, firstVisit, firstVisitPlan, isGone, FILES_JS, PAGE_TEXT_JS, keepEvidence, redactor, runJourney, secretValues, signIn, signedInJs } from "../lib/browser-core.js";
 import { formatEvent, silenceMs, statusLine } from "../src/run/watch.js";
@@ -34,13 +34,14 @@ import { customerStatement, PART_MIN_PERCENT, SLOWER_MIN_MS, SLOWER_MIN_PERCENT,
 import { latencies, secs, thresholdRow, renderSummaryHtml, splitCells, callCells, hasSplit } from "../src/report/summary.js";
 import { renderTechnicalHtml } from "../src/report/technical.js";
 import { observationSentence, renderMarkdown } from "../src/report/render.js";
+import { phaseResults, phaseRows } from "../src/report/phases.js";
 import { k6Available, parseLogLine, startK6, stopK6, freePort } from "../src/run/k6.js";
 import { buildChromePlan } from "../src/chrome/plan.js";
 import { appHosts } from "../src/chrome/split.js";
 import { PAGE_PROPERTY, installJs } from "../src/chrome/page.js";
 import { estimateChromeTime, fitProblems } from "../src/chrome/fit.js";
 import { boundRanges, measuredTime, stepRange, stepTime } from "../src/chrome/duration.js";
-import { lintChromeSteps, lintK6Script, lintK6Warnings, loadBundle, loadChromeSteps, planLine, type Bundle } from "../src/validate.js";
+import { lintChromeSteps, lintK6Script, lintK6Warnings, loadBundle, loadChromeSteps, planLine, shortPhases, type Bundle } from "../src/validate.js";
 import { assembleObservation, keepScreenshot, readObservations } from "../src/chrome/observation.js";
 import { ChromeSteps } from "../src/schema/journey.js";
 
@@ -215,17 +216,17 @@ describe("spike mapping", () => {
   it("has normal, ramp_up, peak, ramp_down, recovery", () => {
     expect(tl.phases.map((x) => x.name)).toEqual(["normal", "ramp_up", "peak", "ramp_down", "recovery"]);
     expect((toK6Options(p, "r").scenarios.spike as any).stages).toEqual([
-      { duration: "60s", target: 10 },
+      { duration: "120s", target: 10 },
       { duration: "20s", target: 60 },
-      { duration: "60s", target: 60 },
+      { duration: "120s", target: 60 },
       { duration: "20s", target: 10 },
       { duration: "120s", target: 10 },
     ]);
   });
   it("integrates expected journeys over ramps", () => {
     expect(expectedJourneys(tl, 0, 60)).toBeCloseTo(10);
-    expect(expectedJourneys(tl, 60, 80)).toBeCloseTo(((10 + 60) / 2) * (20 / 60));
-    expect(phaseAt(tl, 90)?.name).toBe("peak");
+    expect(expectedJourneys(tl, 120, 140)).toBeCloseTo(((10 + 60) / 2) * (20 / 60));
+    expect(phaseAt(tl, 150)?.name).toBe("peak");
   });
 });
 
@@ -2220,13 +2221,12 @@ describe("k6 browser users", () => {
   it("is off unless a profile asks for it; then 3 users and 3 journeys without load", () => {
     const p = (bo: string) => parse(`test_type: load\njourney: demo\nenvironment: env\nload: { journeys_per_minute: 10, duration: 5m }\nbrowser_observation: ${bo}\nthresholds: { response_time: { p95_ms: 800 }, business_success_rate_percent: 99 }`).browser_observation;
     expect(p("{ enabled: true }")).toMatchObject({ driver: "claude_in_chrome", baseline_journeys: 1 });
-    for (const t of ["stress", "spike", "custom"]) expect(parse(tpl(t)).browser_observation.driver).toBe("claude_in_chrome");
     expect(p("{ driver: k6_browser }")).toMatchObject({ browser_users: 3, baseline_journeys: 3 });
     expect(p("{ driver: k6_browser, baseline_journeys: 0 }").baseline_journeys).toBe(0);
     expect(isK6Browser({ browser_observation: p("{ driver: k6_browser, enabled: false }") })).toBe(false);
   });
-  it("works in load tests with a duration only, and counts toward the safety cap", () => {
-    expect(report({ load: "{ users: 2, iterations: 20 }" })).toContain("only in load tests with a duration");
+  it("does not work with a fixed number of journeys, and counts toward the safety cap", () => {
+    expect(report({ load: "{ users: 2, iterations: 20 }" })).toMatch(/does not work in a test with a fixed number of journeys.*Set driver: claude_in_chrome/);
     expect(report({ bo: "{ driver: k6_browser, journeys_per_phase: 2 }" })).toContain("journeys_per_phase is not used");
     expect(report({ bo: "{ driver: k6_browser, browser_users: 6 }" })).toContain("browser_users is capped at 5");
     expect(report({ cap: 32 })).toContain("peak rate 30/min plus 3/min from the browser users exceeds");
@@ -2254,10 +2254,13 @@ describe("k6 browser users", () => {
     expect(planLine(small.split("\n").find((x) => x.includes("could be chance"))!)).toMatch(/^WARN/);
     expect(small).toContain("extra third-party calls: not known");
   });
-  it("a new load profile uses 3 k6 browser users; the other types and a profile without the line stay on Claude in Chrome", () => {
+  it("new profiles of every type use 3 k6 browser users; a profile without the line stays on Claude in Chrome", () => {
     const of = (t: string) => parse(t === "mixed" ? mixedTpl() : tpl(t)).browser_observation;
     expect(of("load")).toMatchObject({ driver: "k6_browser", browser_users: 3, baseline_journeys: 3, observe_during: ["steady"] });
-    for (const t of ["stress", "spike", "custom", "mixed"]) expect(of(t)).toMatchObject({ driver: "claude_in_chrome", baseline_journeys: 1 });
+    for (const t of ["stress", "spike", "custom", "mixed"]) {
+      expect(of(t)).toMatchObject({ driver: "k6_browser", browser_users: 3, baseline_journeys: 3 });
+      expect(of(t).observe_during).toBeUndefined();
+    }
     expect(bundle({ bo: "{ enabled: true }" }).b.profile.browser_observation.driver).toBe("claude_in_chrome");
   });
   it("without an approved sign-in the plan says what is missing and how to create it, and keeps the driver", () => {
@@ -2851,10 +2854,243 @@ describe("k6 browser users", () => {
     }
     expect(data(many(5, 1500), [], { machine: M(92) }).verdict_proposal.reasons.join()).toContain("too busy");
   });
+
+  // ---- all phases: stress, spike, custom and mixed
+  const shaped = (type: string, shape: string, o: { cap?: number; bo?: string } = {}) => {
+    project({ cap: o.cap });
+    const file = paths.profile("bu", type);
+    put(file, `test_type: ${type}\n${type === "mixed" ? "name: bu" : "journey: bu"}\nenvironment: buenv\n${type}: ${shape}\nbrowser_observation: ${o.bo ?? "{ driver: k6_browser }"}\nthresholds: { response_time: { p95_ms: 800 }, business_success_rate_percent: 99 }\n`);
+    return loadBundle(file);
+  };
+  const good = (r: ReturnType<typeof shaped>) => { if (!r.ok) throw new Error(r.report); return r.value; };
+  const bad = (r: ReturnType<typeof shaped>) => (r.ok ? "" : r.report);
+  const STRESS = "{ start_rate: 10, step_size: 10, step_duration: 2m, max_rate: 40 }";
+  it("the browser users go on through all phases, one journey per user and minute, until the load ends", () => {
+    const b = good(shaped("stress", STRESS));
+    expect(b.observePhases).toEqual(b.timeline.phases.map((p) => p.name));
+    const s = startsInLoad(b, 10);
+    expect(s[0]).toEqual({ id: "journey-01", user: 1, at_s: 5 });
+    for (const u of [1, 2, 3]) { const at = s.filter((x) => x.user === u).map((x) => x.at_s); expect(at.slice(1).every((t, i) => t - at[i] === 60)).toBe(true); }
+    expect(b.timeline.total_s - s.at(-1)!.at_s).toBeLessThanOrEqual(40); // the last one still ends inside the load
+    expect(plannedJourneys(b, 10)).toBe(s.length);
+    expect(bad(shaped("stress", STRESS, { bo: "{ driver: k6_browser, observe_during: [last_step] }" }))).toContain("observe_during is not used with k6_browser in this test type");
+  });
+  it("mixed: the browser users follow the observed journey", () => {
+    put(paths.journeyK6("other"), "// k6");
+    const mix = "{ duration: 3m, journeys: [{ journey: other, journeys_per_minute: 10 }, { journey: bu, journeys_per_minute: 10 }] }";
+    const b = good(shaped("mixed", mix, { bo: "{ driver: k6_browser, journey: bu }" }));
+    expect(observedJourney(b.profile)).toBe("bu");
+    expect(b.observePhases).toEqual(["steady"]);
+  });
+  it("the plan names every phase too short for 5 journeys, and that length is enough wherever the phase begins", () => {
+    const short = shortPhases(good(shaped("spike", "{ normal_rate: 10, peak_rate: 60, normal_duration: 2m, ramp_speed: 20s, peak_duration: 1m, recovery_duration: 2m }")), 5);
+    expect(short[0]).toMatch(/^too short to judge: peak \(1m, about 3 journeys\)\. .*at least 1m55s.*Your profile is not changed/);
+    expect(planLine(short[0])).toMatch(/^WARN/);
+    expect(planLine(short[1])).toMatch(/^NOTE  short ramps: ramp_up \(20s, about [01] journeys?\), ramp_down/);
+    for (const users of [1, 2, 3, 4, 5]) for (const journey_s of [2, 25, 70]) for (const before of [30, 41, 77, 100]) {
+      const b = (len: number) => good(shaped("custom", `{ start_at: 5, stages: [{ name: a, duration: ${before}s, target: 5 }, { name: b, duration: ${len}s, target: 5 }, { name: c, duration: 5m, target: 5 }] }`, { bo: `{ driver: k6_browser, browser_users: ${users} }` }));
+      const need = journeysPerPhase(b(60), journey_s)[1].needs_s;
+      expect(journeysPerPhase(b(need), journey_s)[1].planned).toBeGreaterThanOrEqual(5);
+    }
+  });
+  it("over the safety cap: the message names the highest load that is allowed, and that load is accepted", () => {
+    expect(bad(shaped("stress", STRESS, { cap: 40 }))).toMatch(/peak rate 40\/min plus 3\/min from the browser users exceeds.*highest allowed load is max_rate: 30 /);
+    expect(bad(shaped("stress", STRESS.replace("40", "30"), { cap: 40 }))).toBe("");
+    expect(bad(shaped("stress", STRESS, { cap: 40, bo: "{ enabled: true }" }))).toBe("");
+    expect(bad(shaped("spike", "{ normal_rate: 10, peak_rate: 60, ramp_speed: 20s, peak_duration: 1m, recovery_duration: 2m }", { cap: 60 }))).toContain("highest allowed load is peak_rate: 57.");
+    expect(bad(shaped("custom", "{ stages: [{ duration: 5m, target: 60 }] }", { cap: 60 }))).toContain("highest allowed load is target: 57.");
+    expect(bad(shaped("custom", "{ unit: users, stages: [{ duration: 5m, target: 6 }] }", { cap: 60 }))).toContain("highest allowed load is target: 4."); // 6 users x 12/min
+    put(paths.journeyK6("other"), "// k6");
+    expect(bad(shaped("mixed", "{ duration: 3m, journeys: [{ journey: bu, journeys_per_minute: 30 }, { journey: other, journeys_per_minute: 30 }] }", { cap: 60 }))).toContain("highest allowed load is 57/min for all journeys together.");
+    expect(report({ cap: 32 })).toContain("highest allowed load is journeys_per_minute: 29.");
+    expect(report({ cap: 3 })).toContain("no room for any load next to 3 browser users");
+  });
+  it("records CPU per phase", async () => {
+    const m = sampleMachine(20);
+    await new Promise((r) => setTimeout(r, 300));
+    const half = Date.now();
+    await new Promise((r) => setTimeout(r, 300));
+    m.stop();
+    const by = m.by((t) => (t < half ? "a" : "b"));
+    expect(Object.keys(by)).toEqual(["a", "b"]);
+    expect(by.a.samples + by.b.samples).toBe(m.by(() => "x").x.samples);
+    expect(m.by(() => undefined)).toEqual({});
+  });
+  it("the runner starts them with the load and keeps CPU per phase", async () => {
+    const id = `bu-all-${++n}`;
+    await runTest(good(shaped("custom", "{ start_at: 60, stages: [{ name: one, duration: 70s, target: 60 }] }", { bo: "{ driver: k6_browser, baseline_journeys: 0 }" })), id, { k6: fake("load"), browser: fake("browser") });
+    expect(readFileSync(paths.runFile(id, "events.jsonl"), "utf8")).toMatch(/"browser_users_start".*"phase":"all_phases"/);
+    expect(readObservations(id)[0].obs_id).toBe("journey-01");
+    expect(Object.keys(readJson<any>(paths.runFile(id, "machine.json"))?.phases ?? { one: 1 })).toEqual(["one"]);
+  }, PROCESS_MS);
+
+  /** One phase of a report: its load and the times of "save_order" in it. */
+  type P = { name: string; from?: number; to: number; ms?: number[]; stuck?: S[]; cpu?: number; x?: S };
+  const phased = (type: string, ps: P[], o: { base?: number[]; extra?: S[]; bu?: S; limit?: S } = {}): ReportData => {
+    let i = 0;
+    const list = ps.flatMap((p) => [
+      ...(p.ms ?? []).map((ms) => obs(++i, [st("save_order", ms, { start_phase: p.name, end_phase: p.name })])),
+      ...(p.stuck ?? []).map((s) => obs(++i, [{ ...s, start_phase: p.name, end_phase: p.name }])),
+    ]).concat(o.extra ?? []);
+    const d = data(list, many((o.base ?? [400, 400, 400]).length, (k) => (o.base ?? [400, 400, 400])[k]), { phase_machines: Object.fromEntries(ps.map((p) => [p.name, M(p.cpu ?? 30)])), ...o.bu }) as any;
+    d.test_type = type;
+    d.unit = "journeys_per_minute";
+    d.profile = { thresholds: { response_time: { p95_ms: 800 }, business_success_rate_percent: 99, http_error_rate_max_percent: 1 }, [type]: {} };
+    d.load.reached_all = true;
+    d.load.phases = ps.map((p) => ({ name: p.name, reached: true, started: 50, dropped: 0, expected: 50, achieved_percent: 100, dropped_percent: 0, target_from: p.from ?? p.to, target_to: p.to, p95_ms: 100, avg_ms: 50, p99_ms: 200, measured_total: 50, business_total: 50, business_failed: 0, http_total: 50, http_failed: 0, start_s: 0, end_s: 120, ...p.x }));
+    d.verdict_proposal = proposeVerdict(d);
+    return d;
+  };
+  const five = (ms: number) => [ms, ms, ms, ms, ms];
+  const steps = (...ms: (number[] | undefined)[]): P[] => ms.flatMap((m, i) => [...(i ? [{ name: `ramp_to_step_${i + 1}`, from: i * 10, to: (i + 1) * 10 }] : []), { name: `step_${i + 1}`, to: (i + 1) * 10, ms: m }]);
+  const say = (d: ReportData) => customerStatement(d);
+  const over = (...phases: string[]) => ({ start_phase: phases[0], end_phase: phases.at(-1), phases_spanned: phases, phases });
+
+  it("stress: names the first slow level and the last one that was fine", () => {
+    const d = phased("stress", steps(five(400), five(420), five(1900), five(2500)));
+    expect(say(d)).toBe("The customers first got clearly slower at Step 3 (30/min): Save Order took a median of 1.9 s (slowest 1.9 s, 5 journeys), 0.4 s without load (3 journeys). The last level that was fine is Step 2 (20/min); the extra time went mainly to the app API (+1.5 s); the agreed limits were still met.");
+    expect(phaseResults(d).filter((r) => r.state !== "unknown").map((r) => r.state)).toEqual(["fine", "fine", "slower", "slower"]);
+    expect(say(phased("stress", steps(five(1900), five(1900))))).toMatch(/first got clearly slower at Step 1.*no lower level was tested/i);
+    expect(say(phased("stress", steps(five(400), five(410))))).toContain("No clear slowdown for the customers up to Step 2 (20/min), and nobody got stuck");
+  });
+  it("stress: a customer who cannot finish is a FAIL and is named with its level, also in a ramp or across two levels", () => {
+    const ps = steps(five(400), five(400), five(400));
+    ps[4].stuck = [STUCK];
+    const d = phased("stress", ps);
+    expect(d.verdict_proposal.verdict).toBe("FAIL");
+    expect(say(d)).toMatch(/^The customers first could not finish at Step 3 \(30\/min\): 1 of 6 customers could not finish: Save Order did not show its result within 30 s\. The last level that was fine is Step 2 \(20\/min\); cause not established/);
+    // It began at step 2 and ran into step 3: step 2 cannot be called fine then.
+    const across = phased("stress", steps(five(400), five(400), five(400)), { extra: [98, 99].map((k) => obs(k, [{ ...STUCK, ...over("step_2", "ramp_to_step_3", "step_3") }])) });
+    expect(say(across)).toMatch(/first could not finish between Step 2 \(20\/min\) and Step 3 \(30\/min\): 2 of 12 customers.*last level that was fine is Step 1/);
+    expect(phaseResults(across).map((r) => r.state)).toEqual(["fine", "unknown", "unknown", "unknown", "unknown"]);
+    const later = steps(five(400), five(1900), five(400));
+    later[4].stuck = [STUCK];
+    expect(say(phased("stress", later))).toMatch(/first got clearly slower at Step 2.*At Step 3|first got clearly slower at Step 2.*at Step 3 \(30\/min\) 1 of 6 customers could not finish/);
+    // The load was missed there. A customer who could not finish still means FAIL.
+    const missed = steps(five(400), five(400));
+    Object.assign(missed[2], { stuck: [STUCK], x: { reached: false, achieved_percent: 70 } });
+    expect(phased("stress", missed).verdict_proposal.verdict).toBe("FAIL");
+    expect(say(phased("stress", missed))).toContain("the planned load was not reached there (70%)");
+  });
+  it("stress: what is not known is said, and never called fine", () => {
+    const few = phased("stress", steps(five(400), [400, 400, 400, 400], five(1900)));
+    expect(say(few)).toMatch(/at Step 3.*last level that was fine is Step 1 \(10\/min\).*Step 2 \(20\/min\) was not judged: only 4 good browser journeys in it, 5 are needed/);
+    const chance = phased("stress", steps(five(400), [1900, 1900, 1900, 1900]));
+    expect(say(chance)).toMatch(/No clear slowdown for the customers up to Step 1.*Step 2.*not judged: only 4 good.*Save Order looked slower, which could be chance/);
+    expect(say(phased("stress", steps(five(400), five(1900), five(400))))).toContain("Step 3 (30/min) was fine again, so it does not follow the load alone");
+    expect(say(phased("stress", steps(five(400), five(1900)), { base: [400, 400] }))).toMatch(/not known at which load level.*fewer than 3 good journeys without load/);
+    expect(say(phased("stress", steps(five(400), five(400)), { base: [] }))).toMatch(/not known at which load level.*no time without load to compare with/);
+    const missed = steps(five(400), five(400));
+    missed[2].x = { reached: false, achieved_percent: 70 };
+    expect(say(phased("stress", missed))).toMatch(/up to Step 1.*planned load was not reached \(70%\)/);
+    const cut = steps(five(400), five(400));
+    cut[2].x = { interrupted: true };
+    expect(say(phased("stress", cut))).toMatch(/up to Step 1.*cut off in it/);
+    // A step whose time is only a range in one phase, but exact in another, hides what happened there.
+    const range = phased("stress", steps(five(400), []), { extra: [1, 2, 3, 4, 5].map((k) => obs(50 + k, [st("save_order", 0, { duration_ms: null, duration_range_ms: [100, 9000], t_end_source: "late", start_phase: "step_2", end_phase: "step_2" })])) });
+    expect(phaseResults(range).at(-1)!.state).toBe("unknown");
+  });
+  it("a step that ran in two phases gives no time to either; its journey is counted in both", () => {
+    const cross = st("save_order", 9000, { start_phase: "step_1", end_phase: "ramp_to_step_2" });
+    const d = phased("stress", steps(five(400), five(400)), { extra: [obs(99, [cross])] });
+    const [one, ramp] = phaseResults(d);
+    expect([one.journeys.length, one.finished, one.state, ramp.journeys.length]).toEqual([6, 6, "fine", 1]);
+    expect(one.compared[0].load.samples).toBe(5);
+  });
+  const spike = (normal: P, peak: P, recovery: P): P[] => [{ ...normal, name: "normal", to: 10 }, { name: "ramp_up", from: 10, to: 60 }, { ...peak, name: "peak", to: 60 }, { name: "ramp_down", from: 60, to: 10 }, { ...recovery, name: "recovery", to: 10 }];
+  const t = (ms?: number[], x: Partial<P> = {}): P => ({ name: "", to: 0, ms, ...x });
+  it("spike: says what happened at the peak and whether it was normal again in recovery", () => {
+    expect(say(phased("spike", spike(t(five(400)), t(five(1900)), t(five(410)))))).toMatch(/^At the peak, Peak \(60\/min\), the customers got clearly slower: Save Order took a median of 1\.9 s.*In Recovery \(10\/min\) it was back to normal;/);
+    expect(say(phased("spike", spike(t(five(400)), t(five(1900)), t(five(1500)))))).toContain("In Recovery (10/min) it was not back to normal: Save Order took a median of 1.5 s");
+    expect(say(phased("spike", spike(t(five(1500)), t(five(3000)), t(five(1510)))))).toContain("back to normal (as before the spike, though slower than without load)");
+    expect(say(phased("spike", spike(t(five(400)), t(five(400)), t(five(400)))))).toMatch(/there was no clear slowdown for the customers\. In Recovery \(10\/min\) it was back to normal/);
+    const stuck = phased("spike", spike(t(five(400)), t(five(400), { stuck: [STUCK] }), t([400, 400])));
+    expect(stuck.verdict_proposal.verdict).toBe("FAIL");
+    expect(say(stuck)).toMatch(/could not all finish: 1 of 6 customers could not finish.*It is not known whether it was back to normal in Recovery \(10\/min\): only 2 good browser journeys/);
+    expect(say(phased("spike", spike(t(five(400)), t(five(400)), t(five(400), { stuck: [STUCK] }))))).toContain("it was not back to normal: 1 of 6 customers could not finish");
+  });
+  it("spike: normal again is said only when it is known", () => {
+    const withPay = (name: string, ms: number, k: number, pay: number) => Array.from({ length: k }, (_, i) => obs(200 + i, [st("save_order", ms, { start_phase: name, end_phase: name }), st("pay", pay, { start_phase: name, end_phase: name })]));
+    // Saving is as slow as before the spike, but too few customers paid in recovery to say anything about it.
+    const pay = phased("spike", spike(t(), t(five(400)), t([1500])), { extra: [...withPay("normal", 1500, 5, 300), ...withPay("recovery", 1510, 4, 3000)] }) as any;
+    for (const o of pay.baseline.list) o.steps.push(st("pay", 300));
+    expect(say(pay)).toMatch(/not known whether it was back to normal in Recovery \(10\/min\): only 4 good/);
+    const missed = spike(t(five(1500)), t(five(3000)), t(five(1510), { x: { reached: false, achieved_percent: 40 } }));
+    expect(say(phased("spike", missed))).toMatch(/not known whether it was back to normal.*planned load was not reached \(40%\)/);
+    expect(say(phased("spike", spike(t(five(1500), { stuck: [STUCK] }), t(five(3000)), t(five(1510)))))).toContain("how it was before the spike is not known");
+    const crossing = say(phased("spike", spike(t(five(400)), t(five(400)), t(five(400))), { extra: [obs(99, [{ ...STUCK, ...over("peak", "ramp_down", "recovery") }])] }));
+    expect(crossing).toMatch(/^Between Peak \(60\/min\) and Recovery \(10\/min\), 1 of 11 customers could not finish.*not known whether it was back to normal/);
+    expect(crossing.match(/could not finish/g)).toHaveLength(1);
+  });
+  it("says that nobody got stuck only when that is true, and names a step it could not compare", () => {
+    const busyStuck = (i: number) => { const ps = steps(five(400), five(400), five(400)); Object.assign(ps[i], { cpu: 92, stuck: [STUCK] }); return say(phased("stress", ps)); };
+    for (const i of [2, 3]) { expect(busyStuck(i)).not.toContain("nobody got stuck"); expect(busyStuck(i)).toContain("1 customer did not get a result in time"); }
+    expect(say(phased("stress", steps(five(400), five(400)), { extra: [obs(99, [{ ...STUCK, start_phase: "after_test", end_phase: "after_test" }])] }))).not.toContain("nobody got stuck");
+    const range = (name: string) => [1, 2, 3, 4, 5].map((k) => obs(50 + k, [st("pay", 0, { duration_ms: null, duration_range_ms: [100, 9000], t_end_source: "late", start_phase: name, end_phase: name })]));
+    const d = phased("stress", steps(five(400), five(400)), { extra: [...range("step_1"), ...range("step_2")] }) as any;
+    for (const o of d.baseline.list) o.steps.push(st("pay", 300));
+    expect(say(d)).toContain("Pay could not be compared, because its exact time is not known");
+  });
+  it("a level where an agreed limit broke is never the last level that was fine", () => {
+    const ps = steps(five(400), five(400), five(1900));
+    ps[2].x = { business_failed: 20 };
+    const d = phased("stress", ps);
+    expect(d.verdict_proposal.verdict).toBe("FAIL");
+    expect(say(d)).toMatch(/slower at Step 3 .*last level that was fine is Step 1 \(10\/min\).*agreed limits were broken in Step 2 \(20\/min\)/);
+  });
+  it("custom and mixed: name the phase with the clearest problem", () => {
+    const ps: P[] = [{ name: "hold", to: 30, ms: five(1000) }, { name: "hold_2", to: 50, ms: five(2000) }, { name: "calm", to: 10, ms: five(400) }];
+    expect(say(phased("custom", ps))).toMatch(/^The clearest problem was in Hold 2 \(50\/min\): Save Order took a median of 2 s.*also slower in Hold \(30\/min\)/);
+    ps[0].stuck = [STUCK];
+    expect(say(phased("custom", ps))).toMatch(/^The clearest problem was in Hold \(30\/min\): 1 of 6 customers could not finish.*also slower in Hold 2/);
+    expect(say(phased("custom", [{ name: "low", to: 10, ms: five(400) }, { name: "high", to: 60, ms: five(400) }], { extra: [obs(99, [{ ...STUCK, ...over("low", "high") }])] }))).toMatch(/^The clearest problem was between Low \(10\/min\) and High \(60\/min\): 1 of 11 customers could not finish/);
+    expect(say(phased("mixed", [{ name: "warmup", from: 0, to: 40 }, { name: "steady", to: 40, ms: five(400) }]))).toBe("No clear slowdown for the customers in Steady (40/min), and nobody got stuck.");
+  });
+  it("a phase where the computer was too busy is not judged; an error of the app there still counts", () => {
+    const ps = steps(five(400), five(1900), five(400));
+    ps[2].cpu = 92;
+    const d = phased("stress", ps);
+    expect(say(d)).toMatch(/up to Step 3.*Step 2 \(20\/min\) was not judged: the load machine was too busy in Step 2 \(CPU 92% on average\)/);
+    expect(baselineGroups(d).map((g) => g.rows[0].diff_ms)).toEqual([0, null, 0]);
+    expect(phaseRows(d, false)[1][5]).toContain("not reliable");
+    // Only too late: maybe the machine. Too late in another phase, or an error of the server: the app.
+    const v = (stuck: S, phase: number) => { const q = steps(five(400), five(400), five(400)); q[2].cpu = 92; q[phase].stuck = [stuck]; return phased("stress", q).verdict_proposal; };
+    expect(v(STUCK, 2).verdict).toBe("INCONCLUSIVE");
+    expect(v(STUCK, 4).verdict).toBe("FAIL");
+    expect(v({ ...STUCK, http_error: 500 }, 2).verdict).toBe("FAIL");
+  });
+  it("too busy: a response time over its limit in that phase alone is INCONCLUSIVE, failed answers are FAIL", () => {
+    const v = (x: S, cpu: number, thresholds: S[] = [{ ok: false, metric: "http_req_duration{kind:measured}", rule: "p(95)<800", actual: "900ms" }]) => {
+      const ps = steps(five(400), five(400));
+      Object.assign(ps[2], { cpu, x });
+      const d = phased("stress", ps) as any;
+      d.thresholds = thresholds;
+      return proposeVerdict(d);
+    };
+    expect(v({ p95_ms: 900 }, 30).verdict).toBe("FAIL");
+    expect(v({ p95_ms: 900 }, 92)).toMatchObject({ verdict: "INCONCLUSIVE", reasons: expect.arrayContaining([expect.stringContaining("a response time limit was broken, but the load machine was too busy"), expect.stringContaining("nothing is known from step_2 (20/min) on")]) });
+    expect(v({ p95_ms: 900, business_failed: 20 }, 92).verdict).toBe("FAIL");
+    expect(v({}, 92, [{ ok: false, metric: "http_req_failed", rule: "rate<0.01", actual: "5%" }]).verdict).toBe("FAIL");
+    expect(v({}, 92, [{ ok: true, metric: "http_req_duration", rule: "p(95)<800", actual: "1ms" }]).verdict).toBe("PASS");
+  });
+  it("report: one row per held phase in the summary, all phases and all steps in the technical report", () => {
+    const ps = steps(...Array.from({ length: 10 }, () => five(400)));
+    const d = Object.assign(phased("stress", ps), { journey: "bu", environment: "e", base_url: "", load_model: "x", per_journey: [], timeseries: [], overall: { iterations: 1, business_success_rate: 1, http_error_rate: 0, p95_ms: 1, p99_ms: 1, avg_ms: 1 }, duration_s: 60, t0: null });
+    Object.assign(d.load, { dropped_total: 0 });
+    d.thresholds = [];
+    expect(phaseRows(d, false)).toHaveLength(10);
+    expect(phaseRows(d, true)).toHaveLength(19);
+    expect(phaseRows(d, false)[0]).toEqual(["Step 1", "10/min", "5", "5", "0", "Save Order 0.4 s (slowest 0.4 s, 5 journeys)", "Save Order +0 s", "30% (up to 99%)", "fine"]);
+    const html = renderSummaryHtml(d), tech = renderTechnicalHtml(d), md = renderMarkdown(d);
+    expect(html).not.toContain("Ramp To Step");
+    expect(html).toContain("All steps of all phases are in technical.html");
+    for (const x of [tech, md]) { expect(x).toContain("Ramp To Step 2"); expect(x).toMatch(/Steps in (Step 10|step_10)/); }
+  });
 });
 
 // ---- every form control, in a real page (test/fixtures/controls.html) with a real k6 browser ---------------
 // Claude in Chrome runs the same page script, but only a person can start it: open the page there to try it.
+it.runIf(process.env.PERF_NEEDS_K6)("k6 is installed where the real browser tests must run", () => expect(k6Available().ok).toBe(true));
 const T = (id: string, action: string, selector: string, more: object, expected: string) => ({ id, action, selector, ...more, ...(expected.startsWith("#") ? { expect_selector: expected } : { expect_text: expected }) });
 const WORKS = [
   T("text", "type", "#text", { value: "abc" }, "[text=abc]"),

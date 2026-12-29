@@ -36,6 +36,9 @@ export const BASELINE_WAIT_S = PACE_S - LEAD_S;
 
 export const isK6Browser = (p: { browser_observation?: { enabled?: boolean; driver?: string } }): boolean => !!p.browser_observation?.enabled && p.browser_observation.driver === "k6_browser";
 
+/** Stress, spike, custom and mixed tests: the browser users go on through all phases. In a load test they start in `steady`. */
+export const everyPhase = (p: Pick<Profile, "browser_observation" | "test_type">): boolean => isK6Browser(p) && p.test_type !== "load";
+
 /** Who starts when, in order: `count` journeys, or all that should end inside `window_s`. */
 export function starts(users: number, name: string, limit: { count: number } | { window_s: number; journey_s: number }): Start[] {
   const out: Start[] = [];
@@ -47,10 +50,29 @@ export function starts(users: number, name: string, limit: { count: number } | {
   }
 }
 
+/** All phases: one row of starts from the first second of the load to its end. */
+export const startsInLoad = (b: Pick<Bundle, "profile" | "timeline">, journey_s: number): Start[] =>
+  starts(b.profile.browser_observation.browser_users, "journey", { window_s: b.timeline.total_s, journey_s });
+
+/**
+ * Per phase: how many journeys should run completely inside it, and how long it must be for MIN_LOAD of them wherever it
+ * begins. A user whose journey takes longer than its minute can only start every second (third, ...) minute.
+ */
+export function journeysPerPhase(b: Pick<Bundle, "profile" | "timeline">, journey_s: number): { phase: Phase; planned: number; needs_s: number }[] {
+  const every = Math.max(1, Math.ceil(journey_s / PACE_S)), end = journey_s + END_MARGIN_S;
+  const all = startsInLoad(b, journey_s).filter((s) => Math.floor(s.at_s / PACE_S) % every === 0);
+  // The worst case: the phase begins just after a start. The users start in the same minute, so the gaps differ.
+  const users = b.profile.browser_observation.browser_users;
+  const at = (i: number) => Math.floor(i / users) * PACE_S * every + Math.round(((i % users) * PACE_S) / users);
+  const needs_s = Math.ceil(Math.max(...Array.from({ length: users }, (_, i) => at(i + MIN_LOAD) - at(i))) + end);
+  return b.timeline.phases.map((phase) => ({ phase, planned: all.filter((s) => s.at_s >= phase.start_s && s.at_s + end <= phase.end_s).length, needs_s }));
+}
+
 /** Seconds of the phase left for the browser users: they start when the load was seen to be reached. */
 export const windowOf = (p: Profile, ph: Phase): number => ph.end_s - ph.start_s - Math.min(p.browser_observation.settle, (ph.end_s - ph.start_s) * 0.2) - LAG_S;
 
 /** Journeys the browser users should do during load. */
 export function plannedJourneys(b: Pick<Bundle, "profile" | "timeline" | "observePhases">, journey_s = JOURNEY_GUESS_S): number {
+  if (everyPhase(b.profile)) return startsInLoad(b, journey_s).length;
   return b.timeline.phases.filter((p) => b.observePhases.includes(p.name)).reduce((n, ph) => n + starts(b.profile.browser_observation.browser_users, ph.name, { window_s: windowOf(b.profile, ph), journey_s }).length, 0);
 }

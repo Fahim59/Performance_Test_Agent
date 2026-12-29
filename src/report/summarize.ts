@@ -3,7 +3,7 @@ import { readBaseline } from "../baseline.js";
 import type { StepSplit } from "../chrome/split.js";
 import { BACKGROUND, inBackground, leastMs, measuredText, measuredTime, stepRange, type MeasuredTime, type StepTime } from "../chrome/duration.js";
 import { customerStatement } from "./statement.js";
-import { browserGone, browserUserNotes, browserUsersOf, busyInLoad, onlyTooLate, stuckCustomers, type BrowserUsersData } from "./browser.js";
+import { browserGone, browserUserNotes, browserUsersOf, busyFor, busyInLoad, busyInPhase, busyPhases, onlyTooLate, stuckCustomers, type BrowserUsersData } from "./browser.js";
 import { existsSync, readFileSync } from "node:fs";
 import { paths, readJson, writeJson } from "../util/paths.js";
 import { phaseAt, type Timeline } from "../phases.js";
@@ -171,6 +171,8 @@ export function summarize(runId: string): ReportData {
     }
 
   const browserUsers = browserUsersOf(runId, profile, list.length);
+  // These journeys were planned for the whole test: they belong to where they ran.
+  if (browserUsers?.phase_machines) for (const o of list) o.phase_requested = o.phases_spanned?.find((p) => p !== "after_test") ?? o.phase_requested;
   const data: ReportData = {
     run_id: runId,
     journey: profile.test_type === "mixed" ? profile.name : profile.journey,
@@ -309,7 +311,7 @@ export function isBelowSuccessLimit(d: ReportData): boolean {
  */
 export function browserPhaseNotes(d: ReportData): string[] {
   if (d.browser_users) {
-    const late = d.observations.list.filter((o) => finished(o) && o.phases_spanned?.some((p) => p !== o.phase_requested)).length;
+    const late = d.observations.list.filter((o) => finished(o) && o.phases_spanned?.some((p) => (d.browser_users!.phase_machines ? p === "after_test" : p !== o.phase_requested))).length;
     return late ? [`${late} browser journey${late === 1 ? "" : "s"} ended after the load; steps after it do not count as measured during load`] : [];
   }
   return d.observations.list
@@ -361,10 +363,10 @@ export function verdictWhy(d: ReportData): string {
  * slow last step or recovery can hide behind the fast phases. Too few samples for a percentile, or a single
  * failure, is not judged here; the whole-run thresholds still count it.
  */
-export function phaseLimitFailures(d: ReportData): { phase: string; target: number; problems: string[] }[] {
+export function phaseLimitFailures(d: ReportData): { phase: string; target: number; problems: string[]; only_slow: boolean }[] {
   const t = d.profile?.thresholds;
   if (!t) return [];
-  const out: { phase: string; target: number; problems: string[] }[] = [];
+  const out: ReturnType<typeof phaseLimitFailures> = [];
   for (const p of d.load.phases) {
     if (!isEvaluated(p) || p.target_from !== p.target_to) continue;
     const n = p.measured_total ?? p.http_total;
@@ -375,12 +377,13 @@ export function phaseLimitFailures(d: ReportData): { phase: string; target: numb
     slow("avg", p.avg_ms, t.response_time?.avg_ms, 1);
     slow("p95", p.p95_ms, t.response_time?.p95_ms, 20);
     slow("p99", p.p99_ms, t.response_time?.p99_ms, 100);
+    const times = problems.length;
     const pct = (failed: number, total: number) => Math.round((failed / total) * 10000) / 100;
     if (p.business_failed > 1 && pct(p.business_failed, p.business_total) > 100 - t.business_success_rate_percent)
       problems.push(`${p.business_failed} of ${p.business_total} journeys failed (limit ${Math.round((100 - t.business_success_rate_percent) * 100) / 100}%)`);
     if (p.http_failed > 1 && pct(p.http_failed, p.http_total) > t.http_error_rate_max_percent)
       problems.push(`${p.http_failed} of ${p.http_total} requests failed (limit ${t.http_error_rate_max_percent}%)`);
-    if (problems.length) out.push({ phase: p.name, target: p.target_to, problems });
+    if (problems.length) out.push({ phase: p.name, target: p.target_to, problems, only_slow: problems.length === times });
   }
   return out;
 }
@@ -394,6 +397,7 @@ function stressCapacity(d: ReportData, broken: Set<string>): string | null {
   if (d.test_type !== "stress" || !steps.length) return null;
   const at = (p: PhaseStats) => `${p.name} (${p.target_to}/min)`;
   const i = steps.findIndex((p) => !p.reached || broken.has(p.name));
+  if (i >= 0 && busyInPhase(d, steps[i].name)) return `stress: ${i ? `limits held up to ${at(steps[i - 1])}; ` : ""}nothing is known from ${at(steps[i])} on, because the load machine was too busy there`;
   if (i < 0) return `stress: no breaking point found up to ${at(steps[steps.length - 1])}`;
   const heldLater = steps.slice(i + 1).filter((p) => p.reached && !broken.has(p.name));
   if (heldLater.length) {
@@ -422,7 +426,13 @@ export function proposeVerdict(d: ReportData): { verdict: Verdict; reasons: stri
   const notReached = d.load.phases.filter((p) => isEvaluated(p) && !p.reached);
   const failedThresholds = d.thresholds.filter((t) => !t.ok);
   const phaseFailures = phaseLimitFailures(d);
-  const limitBroken = failedThresholds.length > 0 || phaseFailures.length > 0;
+  // Where the load machine was too busy, a time over its limit may be the machine's fault. A failed answer is not. The limits
+  // for the whole run contain those phases too, so a time that broke only there says nothing sure either.
+  const busyThere = busyPhases(d);
+  const judgedPhases = phaseFailures.filter((f) => !(f.only_slow && busyThere.includes(f.phase)));
+  const judgedThresholds = failedThresholds.filter((t) => !(busyThere.length && t.metric.startsWith("http_req_duration")));
+  const limitBroken = judgedPhases.length > 0 || judgedThresholds.length > 0;
+  const limitUnsure = !limitBroken && failedThresholds.length + phaseFailures.length > 0;
   const incomplete = d.observations.list.filter((o) => (o.status !== "complete" || resultMissing(o)) && o.failure_cause !== "tooling");
   const toolingFailed = d.observations.list.filter((o) => o.status !== "complete" && o.failure_cause === "tooling");
   const usable = d.observations.list.filter((o) => finished(o) || o.failure_cause !== "tooling");
@@ -459,15 +469,16 @@ export function proposeVerdict(d: ReportData): { verdict: Verdict; reasons: stri
 
   // A step that got stuck in phases that did reach their load is a failure under that load, whatever another phase did.
   const missed = new Set(notReached.map((p) => p.name));
-  const stuckUnderLoad = incomplete.some((o) => { const s = stuckAt(o), at = s ? phasesOf(s) : []; return at.length > 0 && !at.some((p) => missed.has(p)); });
+  const stuckUnderLoad = incomplete.some((o) => { const s = stuckAt(o), at = s ? phasesOf(s) : []; return at.length > 0 && (!!d.browser_users?.phase_machines || !at.some((p) => missed.has(p))); });
   if (notReached.length && !limitBroken && !stuckUnderLoad) {
     if (d.test_type === "stress") reasons.push("stress: the load generator or the system could not sustain the higher steps; capacity limit needs human interpretation");
     return { verdict: "INCONCLUSIVE", reasons };
   }
-  const late = busyInLoad(d) ? incomplete.filter(onlyTooLate) : [];
-  if (limitBroken || incomplete.length > late.length || (slow && !busyInLoad(d))) return { verdict: "FAIL", reasons };
-  if (late.length || slow) {
-    const what = [late.length && "a browser step did not end in time", slow && "a browser journey broke its time limit"].filter(Boolean).join(" and ");
+  const late = incomplete.filter((o) => { const s = stuckAt(o); return onlyTooLate(o) && busyFor(d, s ? phasesOf(s) : []); });
+  const slowOnFreeMachine = slow && !d.browser_users?.phase_machines ? !busyInLoad(d) : slow && d.observations.list.some((o) => finished(o) && (o.measured_ms ?? 0) / 1000 > d.observations.browser_limit_s! && !busyFor(d, o.phases_spanned ?? []));
+  if (limitBroken || incomplete.length > late.length || slowOnFreeMachine) return { verdict: "FAIL", reasons };
+  if (late.length || slow || limitUnsure) {
+    const what = [limitUnsure && "a response time limit was broken", late.length && "a browser step did not end in time", slow && "a browser journey broke its time limit"].filter(Boolean).join(" and ");
     reasons.push(`${what}, but the load machine was too busy: not known whether the app or the machine was slow`);
     return { verdict: "INCONCLUSIVE", reasons };
   }

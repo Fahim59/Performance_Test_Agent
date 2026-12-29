@@ -61,8 +61,8 @@ export interface BrowserUsersResult {
 export interface BrowserUsers {
   /** All first visits are over (or the process is). Returns why one did not work, or null. */
   ready: Promise<string | null>;
-  /** Start the journeys now. */
-  go: (starts: Start[]) => void;
+  /** Start the journeys now, or counted from `t0_ms`. */
+  go: (starts: Start[], t0_ms?: number) => void;
   visits: FirstVisit[];
   done: Promise<BrowserUsersResult>;
   /** End now. `why` is written into the journeys that were still running. */
@@ -262,9 +262,9 @@ export async function startBrowserUsers(o: BrowserUsersOptions): Promise<Browser
 
   return {
     ready,
-    go: (starts) => {
+    go: (starts, t0_ms = Date.now()) => {
       machine = sampleMachine();
-      go = { t0_ms: Date.now(), starts };
+      go = { t0_ms, starts };
     },
     visits,
     done,

@@ -1,5 +1,5 @@
 import { existsSync, readFileSync } from "node:fs";
-import { MIN_BASELINE, MIN_LOAD } from "../browser/pace.js";
+import { MIN_BASELINE, MIN_LOAD, everyPhase } from "../browser/pace.js";
 import { BUSY_AVG_PERCENT, BUSY_PEAK_PERCENT, BUSY_PEAK_SHARE, tooBusy, type Machine } from "../browser/machine.js";
 import { sizeText, type BrowserUsersResult, type FirstVisit } from "../browser/users.js";
 import { baselineId } from "../baseline.js";
@@ -19,6 +19,8 @@ export interface BrowserUsersData {
   lost: number;
   error: string | null;
   machine: Machine | null;
+  /** Stress, spike, custom and mixed tests: the users went on through all phases, and each phase is judged by itself. */
+  phase_machines?: Record<string, Machine>;
   web_vitals: BrowserUsersResult["web_vitals"];
   /** Undefined when every journey began with an empty cache (runs from before the first visits). */
   first_visits?: FirstVisit[];
@@ -45,6 +47,7 @@ export function browserUsersOf(runId: string, profile: any, saved: number): Brow
     users: bo.browser_users, planned: r?.planned ?? 0, started: r?.started ?? 0, skipped: r?.skipped.length ?? 0, not_started: r?.not_started ?? 0,
     lost: r ? Math.max(r.lost ?? 0, r.started - saved) : saved ? 1 : 0,
     error: r ? r.error : saved ? "the record of the browser users is missing" : "the browser users did not run", machine: r?.machine ?? null, web_vitals: r?.web_vitals ?? {},
+    ...(everyPhase(profile) ? { phase_machines: readJson<{ phases?: Record<string, Machine> }>(paths.runFile(runId, "machine.json"))?.phases ?? {} } : {}),
     ...(r?.first_visits ? { first_visits: withEnd(runId, r.first_visits) } : {}),
     baseline: b ? { machine: b.machine, web_vitals: b.web_vitals, ...(b.first_visits ? { first_visits: withEnd(baselineId(runId), b.first_visits) } : {}) } : null,
   };
@@ -52,8 +55,12 @@ export function browserUsersOf(runId: string, profile: any, saved: number): Brow
 
 const cpu = (m: Machine) => `CPU ${m.cpu_avg_percent}% on average${m.peak_share > BUSY_PEAK_SHARE ? `, at ${BUSY_PEAK_PERCENT}% or more for ${Math.round(m.peak_share * 100)}% of the time` : ""}`;
 const busy = (m: Machine | null | undefined, when: string) => (m && tooBusy(m) ? `the load machine was too busy ${when} (${cpu(m)}), so the measured times are not reliable` : null);
-/** Why the times during load cannot be trusted, or null. */
-export const busyInLoad = (d: ReportData): string | null => busy(d.browser_users?.machine, "during the load");
+/** Why the times during load cannot be trusted, or null. With phases of their own, only `busyInPhase` says so. */
+export const busyInLoad = (d: ReportData): string | null => (d.browser_users?.phase_machines ? null : busy(d.browser_users?.machine, "during the load"));
+export const busyInPhase = (d: ReportData, phase: string): string | null => busy(d.browser_users?.phase_machines?.[phase], `in ${human(phase)}`);
+export const busyPhases = (d: ReportData): string[] => Object.keys(d.browser_users?.phase_machines ?? {}).filter((p) => busyInPhase(d, p));
+/** The machine was too busy while this journey, or this step of it, ran. */
+export const busyFor = (d: ReportData, phases: string[]): boolean => busyInLoad(d) !== null || phases.some((p) => busyInPhase(d, p));
 export const busyInBaseline = (d: ReportData): string | null => busy(d.browser_users?.baseline?.machine, "while the times without load were taken");
 
 /** From this difference on, the browser users did not wait equally long: a server may have closed a connection on one side only. */
@@ -111,6 +118,7 @@ export function browserUserNotes(d: ReportData): string[] {
   const gone = d.observations.list.filter(browserGone).length;
   return [
     busyInLoad(d),
+    ...busyPhases(d).map((p) => busyInPhase(d, p)),
     b.skipped && `${plural(b.skipped, "browser journey start")} skipped, because the user's journey before took longer than its minute`,
     b.lost && `${plural(b.lost, "browser journey result")} missing${b.error ? ` (${b.error})` : ""}: not known whether every customer could finish`,
     gone && `${plural(gone, "browser journey")} broken off because the browser closed or crashed, which says nothing about the app`,
@@ -162,16 +170,19 @@ function uneven(base: number | null, load: number | null): string {
 
 const inLoad = (s: ObservationStep) => phasesOf(s).length > 0 && s.end_phase !== "after_test";
 /** Every step of the journey over all browser journeys during load. */
-export function loadSides(d: ReportData, fmt: (ms: number) => string): { id: string; kind: ObservationStep["kind"]; side: Side }[] {
-  const steps = d.observations.list.flatMap((o) => o.steps ?? []);
+export function loadSides(d: ReportData, fmt: (ms: number) => string, phase?: string): { id: string; kind: ObservationStep["kind"]; side: Side }[] {
+  const only = (s: ObservationStep) => phase === undefined || (phasesOf(s).length === 1 && phasesOf(s)[0] === phase);
+  const steps = d.observations.list.flatMap((o) => o.steps ?? []).filter(only);
   const kinds = new Map(steps.map((s) => [s.id, s.kind]));
   return [...kinds].map(([id, kind]) => ({ id, kind, side: manySide(steps.filter((s) => s.id === id && inLoad(s)), fmt) }));
 }
 
 /** One row per step: median, slowest and number of journeys, and where the time of the median went. */
-export function stepRows(d: ReportData, fmt: (ms: number) => string, only: (s: Side) => boolean = () => true): string[][] {
-  const hide = busyInLoad(d) !== null;
-  return loadSides(d, fmt)
+export function stepRows(d: ReportData, fmt: (ms: number) => string, only: (s: Side) => boolean = () => true, phase?: string, slowestFirst = false): string[][] {
+  const hide = busyInLoad(d) !== null || (phase !== undefined && busyInPhase(d, phase) !== null);
+  const sides = loadSides(d, fmt, phase);
+  const time = (s: Side) => s.ms ?? s.slowest_ms ?? 0;
+  return (slowestFirst ? sides.sort((a, b) => time(b.side) - time(a.side)) : sides)
     .filter((r) => r.side.samples > 0 && only(r.side))
     .map((r) => {
       const p = r.side.parts;
@@ -194,7 +205,7 @@ export function vitalsText(d: ReportData): string {
     const w = b!.web_vitals[k], n = b!.baseline?.web_vitals[k];
     return `${name} ${w.med_ms} ms (slowest ${w.max_ms} ms, ${plural(w.count, "page load")})${n ? `, without load ${n.med_ms} ms` : ""}`;
   });
-  return rows.length ? `Opening the first page of a journey, median: ${rows.join("; ")}.${busyInLoad(d) ? " Not reliable: the load machine was too busy." : ""}` : "";
+  return rows.length ? `Opening the first page of a journey, median: ${rows.join("; ")}.${busyInLoad(d) || busyPhases(d).length ? " Not reliable: the load machine was too busy." : ""}` : "";
 }
 
 export const enoughSamples = (base: number, load: number): boolean => base >= MIN_BASELINE && load >= MIN_LOAD;

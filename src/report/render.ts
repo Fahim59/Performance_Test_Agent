@@ -6,6 +6,7 @@ import { latencies, renderSummaryHtml, splitCells, callCells, hasBackground, has
 import { measuredText, stepTime } from "../chrome/duration.js";
 import { BASELINE_HEAD, baselineCells, baselineGroups, baselineNotes, takenAt } from "./baseline.js";
 import { browserUserNotes, firstVisitTexts, machineText, stepRows, visitorText, vitalsText } from "./browser.js";
+import { PHASE_HEAD, PHASE_NOTE, phaseRows } from "./phases.js";
 import { STATEMENT_TITLE, customerStatement } from "./statement.js";
 import { renderTechnicalHtml } from "./technical.js";
 
@@ -73,7 +74,7 @@ export function renderMarkdown(d: ReportData): string {
       table(
         ["Journey", users ? "Target users" : "Expected", "Started", "Achieved", "Dropped", "Reached?", "p95 ms", "p99 ms", "Business fails", "HTTP fails"],
         d.per_journey.map((j) => [
-          j.journey + (j.journey === d.observed_journey ? " (Chrome)" : ""),
+          j.journey + (j.journey === d.observed_journey ? (d.browser_users ? " (browser users)" : " (Chrome)") : ""),
           users ? j.target_users : j.expected,
           j.started,
           users ? "not checked per journey" : `${j.achieved_percent}%`,
@@ -115,8 +116,9 @@ export function renderMarkdown(d: ReportData): string {
   );
   const users_ = d.browser_users
     ? [
-        "**Steps of all browser journeys during load** (median, slowest, number of journeys)",
-        table(STEP_HEAD, stepRows(d, (ms) => `${ms}ms`)),
+        ...(d.browser_users.phase_machines
+          ? ["**Customers in each phase**", table(PHASE_HEAD, phaseRows(d, true)), `_${PHASE_NOTE}_`, ...d.load.phases.flatMap((p) => { const r = stepRows(d, (ms) => `${ms}ms`, undefined, p.name, true); return r.length ? [`**Steps in ${p.name}** (slowest first)`, table(STEP_HEAD, r)] : []; })]
+          : ["**Steps of all browser journeys during load** (median, slowest, number of journeys)", table(STEP_HEAD, stepRows(d, (ms) => `${ms}ms`))]),
         `_${SPLIT_NOTE}_`,
         visitorText(d),
         firstVisitTexts(d).length ? `**First visit**\n\n${firstVisitTexts(d).join(" ")}` : "",

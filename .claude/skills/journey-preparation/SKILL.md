@@ -17,7 +17,7 @@ conversation, list the folders in `projects/` and ask. Never pick one yourself, 
    failing step at once), and runs the API half of validation (`validate-journey`). It returns the `run-id`.
    - If it reports a failure (lint, dry run or API): show the failing check and evidence path to the human
      and STOP. Do not ask the agent to "make it pass".
-   Ask the agent for `browser-login.js` too: new load profiles use the k6 browser users, and those need it (skip it only when the
+   Ask the agent for `browser-login.js` too: new profiles use the k6 browser users, and those need it (skip it only when the
    human does not want them). Show the human the whole file and ask with AskUserQuestion whether they approve it. Only after a yes:
    `npm run -s perf -- approve-browser-login <j> --by <their name> --project <project>`. Any later edit needs a new approval.
 3. Chrome half of validation: spawn the `chrome-observer` agent with

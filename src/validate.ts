@@ -4,12 +4,13 @@ import { Profile, journeysOf, observedJourney } from "./schema/profile.js";
 import { Environment } from "./schema/environment.js";
 import { JourneyRecord, ChromeSteps } from "./schema/journey.js";
 import { validateYamlFile, validateYamlText, formatErrors, type FriendlyError } from "./schema/load.js";
-import { buildTimeline, defaultObservePhases, resolveObservePhases, type Timeline } from "./phases.js";
+import { buildTimeline, defaultObservePhases, resolveObservePhases, unitLabel, type Phase, type Timeline } from "./phases.js";
 import { paths, readJson } from "./util/paths.js";
 import { buildChromePlan, firstDataRow } from "./chrome/plan.js";
 import { appHosts } from "./chrome/split.js";
+import { formatDuration } from "./util/duration.js";
 import { leastMs, mostMs } from "./chrome/duration.js";
-import { MIN_BASELINE, MIN_LOAD, isK6Browser, plannedJourneys, BASELINE_WAIT_S, PACE_S } from "./browser/pace.js";
+import { JOURNEY_GUESS_S, MIN_BASELINE, MIN_LOAD, everyPhase, isK6Browser, journeysPerPhase, plannedJourneys, BASELINE_WAIT_S, PACE_S } from "./browser/pace.js";
 import { browserLoginMissing } from "./browser/login.js";
 import { readObservations } from "./chrome/observation.js";
 import { estimateChromeTime, fitProblems, type ChromeTime } from "./chrome/fit.js";
@@ -47,7 +48,7 @@ export function loadBundle(profileFile: string): Checked<Bundle> {
   const plus = extra ? ` plus ${extra}/min from the browser users` : "";
   if (timeline.unit === "journeys_per_minute" && timeline.peak_rate + extra > env.max_journeys_per_minute) {
     errs.push(
-      `peak rate ${timeline.peak_rate}/min${plus} exceeds environment cap max_journeys_per_minute=${env.max_journeys_per_minute} (${envFile}). Lower the profile or ask the environment owner to raise the cap.`,
+      `peak rate ${timeline.peak_rate}/min${plus} exceeds environment cap max_journeys_per_minute=${env.max_journeys_per_minute} (${envFile}). ${highestAllowed(profile, env.max_journeys_per_minute - extra, extra)} Lower the profile or ask the environment owner to raise the cap.`,
     );
   }
   if (timeline.unit === "users") {
@@ -55,7 +56,7 @@ export function loadBundle(profileFile: string): Checked<Bundle> {
     const est = estimatedPeakRate(profile, timeline);
     if (est + extra > env.max_journeys_per_minute) {
       errs.push(
-        `${timeline.peak_rate} users x 60 / ${profile.virtual_users.expected_journey_seconds}s per journey = about ${est} journeys/min${plus}, above the environment cap max_journeys_per_minute=${env.max_journeys_per_minute} (${envFile}). Lower users, or set virtual_users.expected_journey_seconds to the real journey time.`,
+        `${timeline.peak_rate} users x 60 / ${profile.virtual_users.expected_journey_seconds}s per journey = about ${est} journeys/min${plus}, above the environment cap max_journeys_per_minute=${env.max_journeys_per_minute} (${envFile}). ${highestAllowed(profile, Math.floor(((env.max_journeys_per_minute - extra) * profile.virtual_users.expected_journey_seconds) / 60), extra)} Lower users, or set virtual_users.expected_journey_seconds to the real journey time.`,
       );
     }
     if (timeline.iterations)
@@ -71,7 +72,9 @@ export function loadBundle(profileFile: string): Checked<Bundle> {
   let observePhases: string[] = [];
   let chromeTime: ChromeTime | undefined;
   if (bo.enabled) {
-    const requested = bo.observe_during ?? defaultObservePhases(timeline, profile.test_type);
+    const all = everyPhase(profile);
+    if (all && bo.observe_during) errs.push("browser_observation.observe_during is not used with k6_browser in this test type: the browser users go on through all phases. Remove the line");
+    const requested = all ? timeline.phases.map((p) => p.name) : (bo.observe_during ?? defaultObservePhases(timeline, profile.test_type));
     const r = resolveObservePhases(timeline, requested);
     if (r.unknown.length) {
       errs.push(
@@ -84,8 +87,8 @@ export function loadBundle(profileFile: string): Checked<Bundle> {
     const cs = loadChromeSteps(observedJourney(profile));
     const n = bo.baseline_journeys;
     if (k6Browser) {
-      if (profile.test_type !== "load" || timeline.iterations) errs.push("browser_observation.driver k6_browser works only in load tests with a duration so far; use claude_in_chrome here");
-      else if (observePhases.join() !== "steady") errs.push("browser_observation.driver k6_browser observes the steady phase: set observe_during: [steady]");
+      if (timeline.iterations) errs.push("browser_observation.driver k6_browser does not work in a test with a fixed number of journeys: nobody knows when it ends, so the browser users cannot be planned. Set driver: claude_in_chrome, or set the load with a duration");
+      else if (!all && observePhases.join() !== "steady") errs.push("browser_observation.driver k6_browser observes the steady phase: set observe_during: [steady]");
       else {
         const missing = browserLoginMissing(observedJourney(profile));
         if (missing) warnings.push(missing);
@@ -130,10 +133,37 @@ function validatedSteps(journey: string) {
 /** Between two steps the script looks whether the page is drawn. */
 const BETWEEN_STEPS_MS = 500;
 /** Browser journeys during load, for the plan. Before the baseline has measured a journey, the last validation says how long one takes. */
-export function expectedJourneys(b: Pick<Bundle, "profile" | "timeline" | "observePhases">): number {
-  const steps = validatedSteps(observedJourney(b.profile));
+export const expectedJourneys = (b: Pick<Bundle, "profile" | "timeline" | "observePhases">): number => plannedJourneys(b, validatedSeconds(b.profile));
+function validatedSeconds(p: Profile): number {
+  const steps = validatedSteps(observedJourney(p));
   const ms = steps.reduce((n, s) => n + (Number.isFinite(mostMs(s)) ? mostMs(s) : leastMs(s)) + BETWEEN_STEPS_MS, 0);
-  return steps.length ? plannedJourneys(b, ms / 1000) : plannedJourneys(b);
+  return steps.length ? ms / 1000 : JOURNEY_GUESS_S;
+}
+/** Per phase, for the plan. Undefined in a load test, whose browser users start in one phase. */
+export const expectedPerPhase = (b: Pick<Bundle, "profile" | "timeline">, journey_s?: number) => (everyPhase(b.profile) ? journeysPerPhase(b, journey_s ?? validatedSeconds(b.profile)) : undefined);
+
+/** Phases with too few browser journeys to call anything a slowdown, and how long they would have to be. */
+export function shortPhases(b: Pick<Bundle, "profile" | "timeline">, journey_s?: number): string[] {
+  const short = (expectedPerPhase(b, journey_s) ?? []).filter((x) => x.planned < MIN_LOAD && x.phase.name !== "warmup");
+  const line = (list: typeof short) => list.map((x) => `${x.phase.name} (${formatDuration(x.phase.end_s - x.phase.start_s)}, about ${x.planned} journey${x.planned === 1 ? "" : "s"})`).join(", ");
+  const held = short.filter((x) => x.phase.kind === "flat"), ramps = short.filter((x) => x.phase.kind === "ramp"), need = short[0] && formatDuration(short[0].needs_s);
+  return [
+    ...(held.length ? [`too short to judge: ${line(held)}. A slowdown needs at least ${MIN_LOAD} good browser journeys in the phase, so with this number of browser users each phase must last at least ${need}. As it is, the report will say "not judged" there. A customer who cannot finish still counts. Your profile is not changed.`] : []),
+    ...(ramps.length ? [`short ramps: ${line(ramps)}. No slowdown is named inside them (that would take at least ${need} each); only customers who cannot finish count there.`] : []),
+  ];
+}
+
+/** The highest load the cap leaves, in the words of the profile. `room` is in the unit of the profile. */
+function highestAllowed(p: Profile, room: number, browser: number): string {
+  if (room < 1) return browser ? `The cap leaves no room for any load next to ${browser} browser users: use fewer browser_users.` : "The cap leaves no room for any load.";
+  const s = p.test_type === "stress" ? p.stress : null;
+  const what =
+    s ? (s.start_rate <= room ? `max_rate: ${s.start_rate + Math.floor((room - s.start_rate) / s.step_size) * s.step_size} (the last step under ${room}/min)` : `start_rate and max_rate: ${room}`)
+    : p.test_type === "spike" ? `peak_rate: ${room}`
+    : p.test_type === "custom" ? `target: ${room}`
+    : p.test_type === "mixed" ? `${room}${p.mixed.journeys[0].users !== undefined ? " users" : "/min"} for all journeys together`
+    : p.test_type === "load" && p.load.mode === "rate" ? `journeys_per_minute: ${room}` : `users: ${room}`;
+  return `The highest allowed load is ${what}.`;
 }
 
 /** Third-party calls of one journey, as counted in its last validation; null when that was not recorded. */
@@ -144,7 +174,7 @@ function thirdPartyCalls(journey: string): number | null {
 }
 
 /** One printed plan line. What is normal for the browser users is a NOTE; only what needs attention is a WARN. */
-export const planLine = (w: string): string => `${/^(browser users|first visits|baseline time|extra [\w -]+):/.test(w) ? "NOTE" : "WARN"}  ${w}`;
+export const planLine = (w: string): string => `${/^(browser users|first visits|baseline time|short ramps|extra [\w -]+):/.test(w) ? "NOTE" : "WARN"}  ${w}`;
 
 /** What the browser users add to the test, for the plan the human sees before "Start test". */
 function browserUserPlan(b: Pick<Bundle, "profile" | "timeline" | "observePhases">, commits: string | undefined): string[] {
@@ -154,12 +184,13 @@ function browserUserPlan(b: Pick<Bundle, "profile" | "timeline" | "observePhases
   const calls = thirdPartyCalls(observedJourney(b.profile));
   const ofLoad = Math.round(b.timeline.phases.reduce((n, p) => n + ((p.rate_from + p.rate_to) / 2) * ((p.end_s - p.start_s) / 60), 0));
   return [
-    `browser users: ${bo.browser_users} hidden Chrome${bo.browser_users === 1 ? "" : "s"} driven by k6, with a temporary profile (never your own Chrome). Each starts one journey per minute: about ${load} during the load${base ? `, after ${base} without load` : ""}. Nothing to click.`,
+    `browser users: ${bo.browser_users} hidden Chrome${bo.browser_users === 1 ? "" : "s"} driven by k6, with a temporary profile (never your own Chrome). Each starts one journey per minute: about ${load} during the load${everyPhase(b.profile) ? ", from its start through all phases to its end" : ""}${base ? `, after ${base} without load` : ""}. Nothing to click.`,
     `first visits: before the journeys without load and again before the load, each browser user ${commits ? `does the saved steps up to, but without, ${commits}` : "opens the start page"} once, signed in, and keeps its cache. That creates no record, is reported apart, and is over before the load starts. If one fails, no load is sent.`,
     ...(base ? [`baseline time: up to ${BASELINE_WAIT_S}s longer, because each browser user waits ${PACE_S}s from the start page of its first visit to its first journey without load, the same rhythm as during the load.`] : []),
     commits ? `extra records: about ${all} more real records (${base} without load + ${load} during it), on top of ${b.timeline.unit === "users" ? "the load" : `about ${ofLoad} from the load`} and 1 from the precheck.` : "extra records: no saved step is marked commits: true, so the browser users should create none.",
     calls === null ? `extra third-party calls: not known, the last validation did not count them. Every one of the about ${all} browser journeys calls the third-party services its steps use.` : `extra third-party calls: about ${calls * all} (${calls} per browser journey in the last validation), and up to ${calls * visits} more in the ${visits} first visits.`,
     `extra sign-ins: ${base ? `${Math.min(base, bo.browser_users)} before the load and ` : ""}${bo.browser_users} during it, one per browser user, again after 10 minutes. A refused sign-in is not tried again.`,
+    ...(everyPhase(b.profile) ? shortPhases(b) : []),
     ...(base < MIN_BASELINE || load < MIN_LOAD ? [`too few browser journeys to be sure of a slowdown: it needs at least ${MIN_BASELINE} without load (planned ${base}) and ${MIN_LOAD} during it (planned about ${load}). With fewer, the report says "could be chance".`] : []),
     ...(bo.browser_users > 3 ? ["more than 3 browser users can slow down the load machine and with it the measured times."] : []),
   ];
