@@ -49,8 +49,11 @@ export interface PageStep extends PageCondition {
  * query-string data (name=value; / name=value&) becomes [redacted]. The browser tool refuses to return output
  * that looks like such data, which would otherwise lose the whole observation. Step descriptions (`do`) never
  * leave the page; they stay in the plan.
+ * The observer writes the output as it is, so tokens and passwords must go here: a JWT, and what follows a name like
+ * "token". Without such a name nobody can tell a token from an order number.
  */
-const REDACT = String.raw`const redact = (t) => String(t).replace(/[\w.%-]+=[^;&\s]*[;&]/g, '[redacted] ').replace(/\?[^\s'"]*=[^\s'"]*/g, '?[redacted]');`;
+const NAMES = "token|secret|passw(?:or)?d|pwd|api[_-]?key|session[_-]?id";
+const REDACT = String.raw`const redact = (t) => String(t).replace(/[\w.%-]+=[^;&\s]*[;&]/g, '[redacted] ').replace(/\?[^\s'"]*=[^\s'"]*/g, '?[redacted]').replace(/\beyJ[\w-]+\.[\w.-]+/g, '[redacted]').replace(/(["'][\w-]*(?:${NAMES})[\w-]*["']\s*:\s*["'])[^"']+/gi, '$1[redacted]').replace(/((?:${NAMES}|bearer)["']?\s*[:=]?\s*["']?)(?=[\w.~+/-]*\d)[\w.~+/=-]{8,}/gi, '$1[redacted]').replace(/(\bbasic\s+)(?=\S*\d)[\w+/]{16,}=*/gi, '$1[redacted]');`;
 const VIS = `const vis = (el) => !!el && !!(el.offsetWidth || el.offsetHeight || el.getClientRects().length);`;
 /**
  * Is the page really being drawn? A tab in the background, or in a minimised or covered window, draws about one frame

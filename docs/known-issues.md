@@ -102,6 +102,15 @@ Small problems that are known and not fixed. As far as we know, none of them giv
 - Two calls to the same address at the same moment with the same status can swap their times. Low.
 - A step that could not act (for example a button that was not found) and a first visit that failed do not say what the server did. Low.
 
+## Secrets in raw files
+
+- `k6.json` can hold a token that is part of the path of an address (`/reset/<token>`), that `k6.js` puts into a request or check name, or that is in an
+  address called without `j.request`. k6 writes this file itself. Low.
+- A Claude in Chrome observation can hold a token that the page shows without a name like "token" next to it, or that is in the path of the
+  page's address. A failure screenshot shows whatever the page shows. Low.
+- Text after a word like "token" or "password" that has 8 or more characters and a digit is hidden as `[redacted]` in those observations, also when it is no
+  secret. No text of the runs saved so far would have changed. Low.
+
 ## Not yet proven
 
 - The k6 browser users have run against one real app so far (sign-in, first visits, baseline and load). Other kinds of sign-in, and how their

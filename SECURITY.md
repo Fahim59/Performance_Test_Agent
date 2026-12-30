@@ -51,8 +51,13 @@ settings, `K6_*`, and what k6 and Chrome need from the system. The browser users
 The runner replaces known secrets with `[secret]` (`redactor` in `lib/browser-core.js`). It is a safety net, not a guarantee.
 
 - It covers `k6.log`, `browser.log`, k6's errors and check results, and the observations and page text of the k6 browser users.
-- **Not masked:** `k6.json` and `summary.json`, which k6 writes itself. An address with a token in it stays there as it is.
-- **Not masked:** what Claude in Chrome sees and writes. The runner does not clean those observations.
+- `k6.json` and `summary.json` are written by k6 itself, so nothing can clean them. `j.request` leaves the query (`?token=...`) out of the
+  request name (`lib/perf.js`). Headers, answers and error texts do not reach these files (tested). **Still written as they are:** a token in
+  the path of an address, in a `name` or check name that the script sets itself, and addresses that a script calls without `j.request`.
+- Claude in Chrome observations: the page script removes JWTs, `Bearer` and `Basic` values, and what follows a name like `token` or `password`
+  (`REDACT` in `src/chrome/page.ts`). **Still written as they are:** a token that the page shows without such a name, or in the path of the
+  page's address, and everything visible in a failure screenshot. Claude itself sees the whole page.
+- Runs made before 2026-12-31 were not cleaned: their files can still hold such values.
 - Known are only the values of `required_env_vars`, and what the browser users got at sign-in. Names that end in `USER`, `USERNAME`, `EMAIL` or
   `LOGIN` do not count as secret (`secretNames` in `src/schema/environment.ts`). Values in `variables`, `K6_*`, proxy settings and `data/*.csv` are not known.
 - Any other token is hidden only when it looks like one: `Bearer ...`, a JWT, `token=...` in an address.

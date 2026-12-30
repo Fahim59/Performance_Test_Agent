@@ -12,7 +12,7 @@ import { join, resolve } from "node:path";
 import { paths, useProject, initProject, projectContents, removeProject, projectFile, projectRoot, readJson } from "../src/util/paths.js";
 import { Profile, profileName, observedJourney } from "../src/schema/profile.js";
 import { validateYamlText } from "../src/schema/load.js";
-import { toK6Options, vuSizing, mixedScript } from "../src/mapping/k6.js";
+import { smokeOptions, toK6Options, vuSizing, mixedScript } from "../src/mapping/k6.js";
 import { buildTimeline, expectedJourneys, resolveObservePhases, phaseAt, phasesRun, defaultObservePhases } from "../src/phases.js";
 import { parseDuration } from "../src/util/duration.js";
 import { Stats } from "../src/run/stats.js";
@@ -677,6 +677,14 @@ describe("chrome plan", () => {
     expect(saved).toBe(false);
   });
 
+  it("page text with a token leaves the page without it, and normal text stays as it is", () => {
+    const redact = new Function(`${installJs(["x.test"]).split("\n").find((l) => l.startsWith("const redact ="))}; return redact;`)() as (t: string) => string;
+    for (const t of ['Loaded {"access_token":"FAKEb5Bv73pXt","items":1}', '{"error":"token FAKEe6Ec64rWt was refused"}', "Authorization: Bearer FAKEh4Hw82nYtQQ failed", "Basic RkFLRTpGQUtFOTk5OTk= refused", "got eyJGQUtF.RkFLRQ.FAKE here", "password: FAKEpw12345", '{"clientSecret": "FAKEonlyletters', "api_key FAKE-99-88-77"]) {
+      expect(redact(t), t).toContain("[redacted]");
+      expect(redact(t), t).not.toMatch(/FAKE|RkFL/);
+    }
+    for (const t of ["token was refused", "Basic plan-2024 saved", "Reset password", "Password must have 8 characters", "PERF TEST add_item-load-20261229-200843-mc1x saved", '{"id":"ORD-20261229","status":"Token expired"}', "Session 20261229 started"]) expect(redact(t)).toBe(t);
+  });
   it("page output never carries step descriptions and redacts cookie/query-like text", async () => {
     fakePage({ "#x": { text: "X" } }, () => "session=abc123; theme=dark; see /p?token=secret now");
     const cs = base([
@@ -3373,6 +3381,36 @@ describe("k6 browser users", () => {
     for (const x of [tech, md]) { expect(x).toContain("Ramp To Step 2"); expect(x).toMatch(/Steps in (Step 10|step_10)/); }
   });
 });
+
+it.skipIf(!k6Available().ok)("k6.json and summary.json, which k6 writes itself, hold no token of a request, an answer or an error", async () => {
+  const t = { query: "FAKEq7Qx91mZt", header: "FAKEh4Hw82nYt", body: "FAKEb5Bv73pXt", error: "FAKEe6Ec64rWt" };
+  const asked: string[] = [];
+  const web = createServer((q, r) => { asked.push(`${q.url} ${q.headers.authorization}`); r.writeHead(500).end(JSON.stringify({ access_token: t.body, error: `token ${t.error} was refused` })); });
+  await new Promise<void>((r) => web.listen(0, "127.0.0.1", r));
+  const dir = tempDir("perf-raw-");
+  mkdirSync(join(dir, "j"));
+  const lib = JSON.stringify(`file:///${resolve("lib/perf.js").replace(/\\/g, "/").replace(/^\//, "")}`), script = join(dir, "j", "k6.js");
+  writeFileSync(script, `import { defineJourney, perfOptions } from ${lib};
+export { setup, handleSummary } from ${lib};
+export const options = perfOptions();
+export const journey = defineJourney((j) => {
+  const a = j.request('GET', '/api/items?token=${t.query}#${t.query}', null, { step: 'get', headers: { Authorization: 'Bearer ${t.header}' } });
+  j.expect('answered', a.status === 200, a.body);
+  throw new Error(a.json('error'));
+});`);
+  try {
+    const env = Environment.parse({ name: "e", type: "test", base_url: `http://127.0.0.1:${(web.address() as AddressInfo).port}`, max_journeys_per_minute: 1 });
+    const c = startK6({ script, options: smokeOptions("x", "j"), env, runDir: dir, mode: "smoke", runId: "x" }, () => {});
+    await new Promise((r) => c.on("close", r));
+  } finally {
+    web.closeAllConnections();
+    web.close();
+  }
+  expect(asked).toEqual([`/api/items?token=${t.query} Bearer ${t.header}`]);
+  const raw = readFileSync(join(dir, "k6.json"), "utf8");
+  expect(raw).toContain('"name":"GET /api/items"');
+  for (const text of [raw, readFileSync(join(dir, "summary.json"), "utf8")]) expect(Object.values(t).filter((x) => text.includes(x))).toEqual([]);
+}, PROCESS_MS);
 
 // ---- every form control, in a real page (test/fixtures/controls.html) with a real k6 browser ---------------
 // Claude in Chrome runs the same page script, but only a person can start it: open the page there to try it.
