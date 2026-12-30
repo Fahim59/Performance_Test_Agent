@@ -100,9 +100,9 @@ export function phaseResults(d: ReportData): PhaseResult[] {
   });
 }
 
-/** "2 of 6 customers could not finish: Save did not show its result within 30 s" for the customers of one phase. */
+/** "2 of 6 customers could not finish: Save did not show its result within 30 s" for the customers of one phase. Who got stuck across phases is told by crossings(). */
 export function stuckInPhase(r: PhaseResult): string {
-  const c = stuckCustomers(r.journeys.filter((o) => r.stuck.includes(o) || !stuckAt(o)));
+  const c = stuckCustomers(r.journeys.filter((o) => !stuckAt(o) || (r.stuck.includes(o) && !crossedPhases(o))));
   return c ? `${c.stuck} of ${count(c.of, "customer")} could not finish: ${c.what}` : "";
 }
 

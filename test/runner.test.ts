@@ -3044,6 +3044,9 @@ describe("k6 browser users", () => {
     ps[0].stuck = [STUCK];
     expect(say(phased("custom", ps))).toMatch(/^The clearest problem was in Hold \(30\/min\): 1 of 6 customers could not finish.*also slower in Hold 2/);
     expect(say(phased("custom", [{ name: "low", to: 10, ms: five(400) }, { name: "high", to: 60, ms: five(400) }], { extra: [obs(99, [{ ...STUCK, ...over("low", "high") }])] }))).toMatch(/^The clearest problem was between Low \(10\/min\) and High \(60\/min\): 1 of 11 customers could not finish/);
+    // Stuck in a step that ran in both phases: told once, not also as a customer of the first phase.
+    const both = say(phased("custom", [{ name: "low", to: 10, ms: five(400), stuck: [STUCK] }, { name: "high", to: 60, ms: five(400) }], { extra: [obs(99, [{ ...STUCK, ...over("low", "high") }])] }));
+    expect(both).toMatch(/^The clearest problem was in Low \(10\/min\): 1 of 6 customers could not finish.*between Low \(10\/min\) and High \(60\/min\) 1 of 11 customers could not finish/);
     expect(say(phased("mixed", [{ name: "warmup", from: 0, to: 40 }, { name: "steady", to: 40, ms: five(400) }]))).toBe("No clear slowdown for the customers in Steady (40/min), and nobody got stuck.");
   });
   it("a phase where the computer was too busy is not judged; an error of the app there still counts", () => {
