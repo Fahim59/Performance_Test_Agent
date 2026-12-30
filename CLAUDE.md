@@ -1,9 +1,9 @@
 # Performance Test Agent: rules for Claude
 
 This repo is a human-in-the-loop performance testing tool. k6 applies load. Claude in Chrome discovers, prepares, validates and
-investigates journeys. In load tests the k6 browser measures: a few hidden browser users during baseline and load
-(`browser_observation.driver: k6_browser`, the default in new load profiles). In stress, spike, custom and mixed tests, and in profiles
-without that line, Claude in Chrome observes one real user. A TypeScript runner (`npm run -s perf -- <command>`) owns all YAML validation and k6 mapping.
+investigates journeys. The k6 browser measures: a few hidden browser users during baseline and load
+(`browser_observation.driver: k6_browser`, the default in new profiles). In profiles without that line, and in load tests with a
+fixed number of journeys, Claude in Chrome observes one real user. A TypeScript runner (`npm run -s perf -- <command>`) owns all YAML validation and k6 mapping.
 
 ## Projects
 - Tool and project data are separate. Everything about one system under test is in `projects/<project>/`.

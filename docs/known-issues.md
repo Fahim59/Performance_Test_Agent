@@ -68,6 +68,21 @@ Small problems that are known and not fixed. As far as we know, none of them giv
 - Now and then the first step of a journey is marked "tab was in the background" although the browser is hidden (1 of 7 in the local run).
   That sample is left out of the median.
 
+### Stress, spike, custom and mixed tests
+
+- "Back to normal" in recovery is judged by the median. If only the first seconds of the recovery were slow, that shows in the slowest time
+  of the phase, not in the statement. Medium.
+- A load level is judged as a whole. An app that needs some seconds to become slow can give normal times at the start of a level; the level
+  is named slower only when its median is. Medium for short steps.
+- When the CPU of the test computer could not be read, no phase counts as too busy. Low.
+- In load tests the CPU is still judged over the whole load, not per phase. Low.
+- When one phase was too busy, a response time limit that broke only for the whole run gives INCONCLUSIVE, also when the busy phase was only a
+  warm-up or a short ramp, and for the limits of one journey in a mix. It can hide a FAIL, never give a PASS. Medium on a busy computer.
+- When the first stress step with a broken limit was also too busy, the capacity line says "nothing is known from step N on", even if the limit
+  broke because of failed journeys, which count. The verdict (FAIL) is right. Low.
+- A custom test with only ramps and no held stage says "it is not known" without a reason. Low.
+- With several journeys in a mix, only the observed one is measured in a browser. The others have API times only.
+
 ## Not yet proven
 
 - The k6 browser users have run against one real app so far (sign-in, first visits, baseline and load). Other kinds of sign-in, and how their

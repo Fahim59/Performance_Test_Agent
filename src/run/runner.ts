@@ -9,10 +9,12 @@ import { paths, ensureDir, writeJson, appendJsonl, readJson, sha256File } from "
 import { formatDuration } from "../util/duration.js";
 import { writeChromePlan } from "../chrome/write.js";
 import { startBrowserUsers, type BrowserUsers, type BrowserUsersResult } from "../browser/users.js";
-import { JOURNEY_GUESS_S, isK6Browser, starts } from "../browser/pace.js";
+import { JOURNEY_GUESS_S, everyPhase, isK6Browser, starts, startsInLoad } from "../browser/pace.js";
 import { sampleMachine } from "../browser/machine.js";
 import { baselineJourneys, journeySeconds } from "../baseline.js";
 
+/** In place of a phase name, for browser users that go through the whole test. */
+const ALL_PHASES = "all_phases";
 /** Browser journeys still running this long after the load ended are cut off. */
 const BROWSER_WAIT_S = 45;
 
@@ -111,17 +113,17 @@ export async function runTest(b: Bundle, runId: string, commands: { k6?: string[
     observe_phases: b.observePhases,
   });
 
-  const k6Browser = isK6Browser(b.profile);
+  const k6Browser = isK6Browser(b.profile), allPhases = everyPhase(b.profile);
   let live: BrowserUsers | null = null;
   let usersResult: BrowserUsersResult | null = null;
   /** Hidden k6 browsers in a process of their own: whatever happens to them, the load goes on. */
-  const openBrowserUsers = (phase: string, window_s: number) => {
+  const openBrowserUsers = (phase: string, window_s: number, from_ms?: number) => {
     const journey_s = (baselineJourneys(b.profile) ? journeySeconds(runId) : undefined) ?? JOURNEY_GUESS_S;
-    const list = starts(bo.browser_users, phase, { window_s, journey_s });
+    const list = allPhases ? startsInLoad(b, journey_s) : starts(bo.browser_users, phase, { window_s, journey_s });
     if (!live || usersResult) return emit("browser_error", { message: `no browser journey starts: ${usersResult?.error ?? "the browser users could not start"}` });
-    if (!list.length) return live.stop("no time was left in the phase for a browser journey");
+    if (!list.length) return live.stop(`no time was left in the ${allPhases ? "test" : "phase"} for a browser journey`);
     emit("browser_users_start", { phase, users: bo.browser_users, planned: list.length });
-    live.go(list);
+    live.go(list, from_ms);
   };
   /**
    * The first visits of the browser users, before k6 starts, so that their downloads do not disturb the load. Returns why
@@ -131,7 +133,7 @@ export async function runTest(b: Bundle, runId: string, commands: { k6?: string[
     let problem: string | null;
     const beat = setInterval(() => writeStatus("starting", 0), 5000); // or `watch` reports a lost runner
     try {
-      const u = await startBrowserUsers({ folder: runId, journey: observedJourney(b.profile), env: b.env, users: bo.browser_users, phase: b.observePhases[0], max_s: Math.round(b.timeline.total_s + 2 * BROWSER_WAIT_S), emit, command: commands.browser });
+      const u = await startBrowserUsers({ folder: runId, journey: observedJourney(b.profile), env: b.env, users: bo.browser_users, phase: allPhases ? ALL_PHASES : b.observePhases[0], max_s: Math.round(b.timeline.total_s + 2 * BROWSER_WAIT_S), emit, command: commands.browser });
       live = u;
       void u.done.then((r) => {
         usersResult = r;
@@ -207,13 +209,18 @@ export async function runTest(b: Bundle, runId: string, commands: { k6?: string[
     if (t0 === null && firstPointMs === null) return;
     const zero = (t0 ?? firstPointMs)!;
     const elapsed = endedAt() ?? (final ? b.timeline.total_s + LAG_S + 1 : (Date.now() - zero) / 1000);
+    // They go on whatever the load does: a phase that misses its load is judged later, in the report.
+    if (allPhases && !readied.size && !final && endedMs === null) {
+      readied.add(ALL_PHASES);
+      openBrowserUsers(ALL_PHASES, b.timeline.total_s, zero);
+    }
 
     for (const { phase: ph, interrupted } of phasesRun(b.timeline, final ? endedAt() : null)) {
       if (!started.has(ph.name) && elapsed >= ph.start_s) {
         started.add(ph.name);
         emit("phase_start", { phase: ph.name, unit: b.timeline.unit, target_from: ph.rate_from, target_to: ph.rate_to, duration_s: ph.end_s - ph.start_s });
       }
-      const observed = b.observePhases.includes(ph.name);
+      const observed = !allPhases && b.observePhases.includes(ph.name);
       const settle = Math.min(bo.settle, (ph.end_s - ph.start_s) * 0.2);
       if (observed && !readied.has(ph.name) && elapsed >= ph.start_s + settle + LAG_S && !final && endedMs === null) {
         readied.add(ph.name);
@@ -312,7 +319,11 @@ export async function runTest(b: Bundle, runId: string, commands: { k6?: string[
     await endBrowserUsers(live, endedAt() !== null || !readied.size, () => existsSync(stopFile));
     clearInterval(alive);
   }
-  if (machine) writeJson(paths.runFile(runId, "machine.json"), machine.stop());
+  if (machine) {
+    const whole = machine.stop(), zero = t0 ?? firstPointMs, cut = endedAt() ?? Infinity;
+    const phaseOf = (ms: number) => { const t = (ms - zero!) / 1000; return t < cut ? phaseAt(b.timeline, t)?.name : undefined; };
+    if (whole) writeJson(paths.runFile(runId, "machine.json"), { ...whole, phases: zero === null ? {} : machine.by(phaseOf) });
+  }
 
   const summary = readJson(paths.runFile(runId, "summary.json"));
   const thresholds = summary ? thresholdResults(summary) : null;

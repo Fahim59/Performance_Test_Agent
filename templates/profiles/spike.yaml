@@ -11,35 +11,41 @@ environment: CHANGE_ME
 spike:
   normal_rate: 10              # journeys/min before and after the spike
   peak_rate: 60                # journeys/min at the top of the spike
-  normal_duration: 1m          # baseline before the spike
+  normal_duration: 2m          # baseline before the spike
   ramp_speed: 20s              # time to climb to peak (and to come back down)
-  peak_duration: 1m            # how long the peak is held
+  peak_duration: 2m            # how long the peak is held
   recovery_duration: 2m        # time at normal rate after the spike
 
 # Phases: normal, ramp_up, peak, ramp_down, recovery
 # ---------------------------------------------------------------------------
-# Who: a load generator (k6) sends many API journeys; ONE real user is watched
-# in Chrome. These settings control the Chrome part. Keep them small: every
-# observation costs AI tokens.
+# Who: a load generator (k6) sends many API journeys; at the same time a few hidden browsers do the saved steps
+# like real users, first without load and then during it. Each browser journey creates one more real record.
 # ---------------------------------------------------------------------------
 browser_observation:
   enabled: true
-  # Phases in which Chrome performs the saved steps once. See "Phases" above.
-  observe_during: [peak, recovery]
-  # How many real-user journeys per observed phase (1-5). Default 1.
-  journeys_per_phase: 1
-  # Real-user journeys WITHOUT load, done once before the test, so the report can
-  # show how much slower each step was during load (0-5, 0 = off). Default 1.
-  # Each one creates one more real record. More than 1 uses the median.
-  baseline_journeys: 1
+  # Who plays the real user:
+  #   k6_browser        hidden Chromes driven by k6, started by the runner; no clicking, no AI tokens (default for new
+  #                     profiles). They go on through ALL phases, from the start of the load to its end.
+  #                     Needs an approved journeys/<journey>/browser-login.js.
+  #   claude_in_chrome  Claude does the saved steps once per observed phase in your Chrome.
+  driver: k6_browser
+  browser_users: 3             # 1-5; every user is a whole Chrome on this machine and starts one journey per minute
+  # A phase is judged only with 5 good browser journeys in it: with 3 users it must last about 2 minutes. The plan
+  # (validate) names every phase that is too short, and how long it would have to be.
+  # Journeys WITHOUT load, done before the test, so the report can show how much slower each step was during load.
+  # Not set: 3 with k6_browser (needed to be sure of a slowdown), 1 with claude_in_chrome.
+  # baseline_journeys: 3
+  # claude_in_chrome only: the phases to observe, and real-user journeys per observed phase (1-5).
+  # observe_during: [peak, recovery]
+  # journeys_per_phase: 1
   # Hard cap per step: if the expected text/element is not there in time,
   # the observation ends as "incomplete" with evidence. No retries.
   max_wait_for_result: 30s
   # Hard cap on browser steps per observation.
   max_steps: 20
-  # Wait this long after a phase starts (max 20% of the phase) before
+  # claude_in_chrome only: wait this long after a phase starts (max 20% of the phase) before
   # checking the target load was reached and opening Chrome.
-  settle: 30s
+  # settle: 30s
 
 # ---------------------------------------------------------------------------
 # Pass / fail rules. YOU set these; the AI never changes them.
@@ -53,8 +59,8 @@ thresholds:
   http_error_rate_max_percent: 1      # failed HTTP requests, all requests
   # browser_journey_max_seconds: 10   # optional: real-user measured time in Chrome
 
-# When is the target load "reached"? If not reached, Chrome is skipped for that
-# phase and the report says the result is not valid for the requested load.
+# When is the target load "reached"? If not reached, the report says the result is not valid
+# for the requested load (claude_in_chrome is then skipped for that phase).
 load_tolerance:
   min_achieved_percent: 90   # journeys started vs planned
   max_dropped_percent: 5     # journeys k6 could not start (no free virtual user)

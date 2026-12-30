@@ -6,6 +6,7 @@ import { BUCKET_S } from "../run/stats.js";
 import { isEvaluated } from "../run/runner.js";
 import { BACKGROUND, inBackground, leastMs, measuredText, stepRange, stepTime } from "../chrome/duration.js";
 import { browserUserNotes, firstVisitTexts, machineText, stepRows, stuckCustomers, visitorText, vitalsText } from "./browser.js";
+import { PHASE_HEAD, PHASE_NOTE, phaseResults, phaseRows } from "./phases.js";
 import { STATEMENT_TITLE, customerStatement } from "./statement.js";
 import { BASELINE_HEAD, baselineCells, baselineGroups, baselineNotes, notableRows } from "./baseline.js";
 import { finalVerdict, finished, resultText, browserLimitUnsure, cutOffNote, ranOutsideLoad, verdictWhy, phaseLimitFailures, isBelowSuccessLimit, type ObservationStep, type ReportData } from "./summarize.js";
@@ -114,12 +115,15 @@ function browserUsersHtml(d: ReportData): string {
   const o = d.observations;
   if (!o.list.length) return `<p>No browser user went through the journey${o.skipped.length ? ": the planned load was not reached" : d.browser_users?.error ? `: ${esc(d.browser_users.error)}` : ""}.</p>`;
   const stuck = stuckCustomers(o.list);
+  const intro = `<p>${o.total} browser journey${o.total === 1 ? "" : "s"}: ${o.complete} finished, ${o.incomplete} did not.</p>` +
+    (stuck ? `<p class="no" style="white-space:normal">${stuck.stuck} of ${stuck.of} customers could not finish: ${esc(stuck.what)}.</p>` : "");
+  const visits = `<p class="note">${esc(visitorText(d))}</p>` + (firstVisitTexts(d).length ? `<h3>First visit</h3><p>${firstVisitTexts(d).map(esc).join(" ")}</p>` : "");
+  if (d.browser_users?.phase_machines)
+    return intro + `<div style="overflow-x:auto"><table style="font-size:14px"><thead><tr>${PHASE_HEAD.map((h) => `<th>${h}</th>`).join("")}</tr></thead><tbody>${phaseRows(d, false).map((r) => `<tr>${r.map((c) => `<td>${esc(c)}</td>`).join("")}</tr>`).join("")}</tbody></table></div>` +
+      `<p class="note">${esc(PHASE_NOTE)} Only the slowest steps are shown, and no ramps in which nobody had a problem. All steps of all phases are in technical.html.</p>` + visits;
   const rows = stepRows(d, secs, (s) => (s.ms ?? s.slowest_ms ?? 1000) >= 300 || (s.slowest_ms ?? 0) >= 300 || s.ms === null).filter(([id]) => o.list[0].steps.find((s) => s.id === id)?.kind === "measured");
-  return `<p>${o.total} browser journey${o.total === 1 ? "" : "s"}: ${o.complete} finished, ${o.incomplete} did not.</p>` +
-    (stuck ? `<p class="no" style="white-space:normal">${stuck.stuck} of ${stuck.of} customers could not finish: ${esc(stuck.what)}.</p>` : "") +
-    (rows.length ? `<table><thead><tr>${STEP_HEAD.map((h) => `<th>${h}</th>`).join("")}</tr></thead><tbody>${rows.map(([id, ...c]) => `<tr><td>${esc(human(id))}</td>${c.map((x) => `<td>${esc(x)}</td>`).join("")}</tr>`).join("")}</tbody></table><p class="note">Times are medians; steps that never took 0.3 s are left out, unless their exact time is not known. ${SPLIT_NOTE}${hasRange(o.list.flatMap((x) => x.steps)) ? ` ${RANGE_NOTE}` : ""}</p>` : "<p>No measured step took 0.3 s or more.</p>") +
-    `<p class="note">${esc(visitorText(d))}</p>` +
-    (firstVisitTexts(d).length ? `<h3>First visit</h3><p>${firstVisitTexts(d).map(esc).join(" ")}</p>` : "");
+  return intro +
+    (rows.length ? `<table><thead><tr>${STEP_HEAD.map((h) => `<th>${h}</th>`).join("")}</tr></thead><tbody>${rows.map(([id, ...c]) => `<tr><td>${esc(human(id))}</td>${c.map((x) => `<td>${esc(x)}</td>`).join("")}</tr>`).join("")}</tbody></table><p class="note">Times are medians; steps that never took 0.3 s are left out, unless their exact time is not known. ${SPLIT_NOTE}${hasRange(o.list.flatMap((x) => x.steps)) ? ` ${RANGE_NOTE}` : ""}</p>` : "<p>No measured step took 0.3 s or more.</p>") + visits;
 }
 
 export function renderSummaryHtml(d: ReportData): string {
@@ -135,8 +139,13 @@ export function renderSummaryHtml(d: ReportData): string {
   const reached = d.load.reached_all;
   /** Load delivered: the weakest phase, because every phase must reach its target. Unreached phases come first. */
   const judged = phases.filter(isEvaluated);
-  const pool = judged.some((p) => !p.reached) ? judged.filter((p) => !p.reached) : judged;
+  const minPct = d.profile?.load_tolerance?.min_achieved_percent;
+  // Below the goal, but reached: the runner allows one missing journey (or user), which is a large share of a very short phase.
+  const oneShort = judged.filter((p) => p.reached && minPct && p.achieved_percent < minPct);
+  const pool = judged.some((p) => !p.reached) ? judged.filter((p) => !p.reached) : judged.filter((p) => !oneShort.includes(p));
   const reachPct: number | null = pool.length ? Math.round(Math.min(...pool.map((p) => p.achieved_percent))) : null;
+  const oneShortText = oneShort.map((p) => `${human(p.name)}: ${d.unit === "users" ? `${p.active_users} of ${p.target_users} users` : `${p.started} of about ${Math.ceil(p.expected)} journeys`}`).join(", ");
+  const oneShortNote = oneShort.length ? `${oneShortText}. This is allowed: in a very short phase one ${d.unit === "users" ? "user" : "journey"} may be missing` : "";
   const bsr = d.overall.business_success_rate;
   const failedN = d.load.journeys_started && bsr !== null ? Math.round((1 - bsr) * (d.overall.iterations ?? 0)) : 0;
 
@@ -152,7 +161,7 @@ export function renderSummaryHtml(d: ReportData): string {
     [String(d.overall.iterations ?? "-"), "journeys completed during the test", false],
     [pct(bsr), bsr === 1 ? "succeeded, 0 failures" : `succeeded, about ${failedN} failed`, isBelowSuccessLimit(d)],
     [secs(p95), `response time for 95% of requests${p95Limit ? ` (limit: ${secs(p95Limit)})` : ""}`, !!p95Limit && p95 !== null && p95 > p95Limit],
-    [reachPct === null ? "-" : `${reachPct}%`, "of planned load delivered (weakest phase, warmup not counted)", !reached],
+    [reachPct === null ? "-" : `${reachPct}%`, `of planned load delivered (weakest phase, warmup${oneShort.length ? ` and ${oneShort.map((p) => human(p.name)).join(", ")}` : ""} not counted)`, !reached],
   ] as const;
 
   const testName = `${TEST_NAME[d.test_type] ?? human(d.test_type)} test`;
@@ -168,8 +177,7 @@ export function renderSummaryHtml(d: ReportData): string {
     return `<tr><td>${esc(label)}</td><td>${esc(goal)}</td><td>${esc(/^[\d.]+ ?ms$/.test(t.actual) ? secs(parseFloat(t.actual)) : t.actual)}</td><td class="${t.ok ? "ok" : "no"}">${t.ok ? "✔ Pass" : "✘ Fail"}</td></tr>`;
   });
   for (const f of phaseLimitFailures(d)) rows.push(`<tr><td>Limits during ${esc(human(f.phase))}</td><td>Same limits as above</td><td>${esc(f.problems.join("; "))}</td><td class="no">✘ Fail</td></tr>`);
-  const minPct = d.profile?.load_tolerance?.min_achieved_percent;
-  rows.push(`<tr><td>Planned load actually delivered</td><td>${minPct ? `At least ${minPct}%` : "-"}</td><td>${reachPct === null ? "-" : reachPct + "%"}</td><td class="${reached ? "ok" : "no"}">${reached ? "✔ Pass" : cutOffNote(d) && judged.every((p) => p.reached) ? "✘ Not fully tested" : "✘ Not reached"}</td></tr>`);
+  rows.push(`<tr><td>Planned load actually delivered</td><td>${minPct ? `At least ${minPct}%` : "-"}</td><td>${esc([reachPct === null ? "" : `${reachPct}%`, oneShortNote].filter(Boolean).join("; ") || "-")}</td><td class="${reached ? "ok" : "no"}">${reached ? "✔ Pass" : cutOffNote(d) && judged.every((p) => p.reached) ? "✘ Not fully tested" : "✘ Not reached"}</td></tr>`);
   const over = o.browser_limit_s !== null && o.worst_measured_s !== null && o.worst_measured_s > o.browser_limit_s;
   const unsure = over ? undefined : browserLimitUnsure(d)[0];
   // The journey that may have taken longest. "Pass" only when all of its range is under the limit.
@@ -208,7 +216,8 @@ export function renderSummaryHtml(d: ReportData): string {
 
   const notes = baselineNotes(d);
   if (notes.length) {
-    const tables = baselineGroups(d, secs).map((g) => {
+    // The table per phase already compares; the full tables are in technical.html.
+    const tables = (d.browser_users?.phase_machines ? [] : baselineGroups(d, secs)).map((g) => {
       const shown = notableRows(g);
       const rest = g.rows.filter((r) => r.kind === "measured" && r.load.text !== "-").length - shown.length;
       const missing = g.rows.filter((r) => r.kind === "measured" && r.load.text === "-").length;
@@ -225,7 +234,7 @@ export function renderSummaryHtml(d: ReportData): string {
     good.push("The browser users type and click by script and share one test computer, so small time differences mean nothing.");
   } else if (o.total) good.push(`Only <b>${o.total}</b> real-user session${o.total === 1 ? " was" : "s were"} observed, so it shows what is possible but is not an average.`);
   if (!d.browser_users) for (const x of o.list) if (x.phases_spanned && x.phases_spanned.length && !x.phases_spanned.includes(x.phase_requested)) good.push(`Real-user session ${esc(x.obs_id)} was planned for <b>${esc(x.phase_requested)}</b> but its steps ran in ${esc(x.phases_spanned.join(" and "))}, so it does not show how the screen felt during ${esc(x.phase_requested)}.`);
-  const planned = new Set(o.planned_phases);
+  const planned = new Set(d.browser_users?.phase_machines ? phaseResults(d).filter((r) => !r.journeys.length && r.phase.end_s - r.phase.start_s >= 60).map((r) => r.phase.name) : o.planned_phases);
   for (const ph of planned) if (!o.list.some((x) => x.phase_requested === ph) && !o.skipped.some((x) => x.phase === ph)) good.push(`No real-user session was recorded for <b>${esc(ph)}</b> (it was planned).`);
   const cut = cutOffNote(d);
   if (cut) good.push(`The test did not run to its end: ${esc(cut)}.`);

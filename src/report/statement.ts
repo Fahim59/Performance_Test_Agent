@@ -1,7 +1,9 @@
 import { inBackground, leastMs, stepRange } from "../chrome/duration.js";
-import { baselineGroups, type Parts, type Side } from "./baseline.js";
-import { finalVerdict, finished, phasesOf, ranOutsideLoad, stuckAt, type Observation, type ObservationStep, type ReportData } from "./summarize.js";
+import { MIN_LOAD } from "../browser/pace.js";
+import { baselineGroups, type BaselineRow, type Parts, type Side } from "./baseline.js";
+import { finalVerdict, finished, phaseLimitFailures, phasesOf, ranOutsideLoad, stuckAt, type Observation, type ObservationStep, type ReportData } from "./summarize.js";
 import { MIN_SPLIT_MS, human, secs } from "./summary.js";
+import { crossings, isHeld, neverCompared, phaseResults, phaseText, stuckInPhase, type PhaseResult } from "./phases.js";
 import { browserGone, busyInBaseline, busyInLoad, enoughSamples, inLoadJourneys, loadSides, stuckCustomers, stuckText, unevenWaits, waitText } from "./browser.js";
 
 /**
@@ -64,7 +66,129 @@ const WHY: Record<NonNullable<Side["why"]>, (many: boolean) => string> = {
   "not run": (many) => (many ? "they did not run both with and without load" : "it did not run both with and without load"),
 };
 
+/** "Save Item took a median of 1.6 s (slowest 1.8 s, 6 journeys), 0.05 s without load (3 journeys)". */
+const slowerText = (r: BaselineRow): string =>
+  `${human(r.id)} took a median of ${secs(r.load.ms)} (slowest ${r.load.slowest_ms === null ? "not known" : secs(r.load.slowest_ms)}, ${r.load.samples} journeys), ${secs(r.base.ms)} without load (${r.base.samples} journeys)`;
+function grewText({ base, load, diff_ms }: BaselineRow): string {
+  const grew = base.parts && load.parts ? mainPart({ app: load.parts.app - base.parts.app, third: load.parts.third - base.parts.third, other: load.parts.other - base.parts.other }, diff_ms!) : undefined;
+  return grew ? `the extra time went mainly to ${grew[0]} (+${secs(grew[1])}${grew[1] > diff_ms! ? ", while the rest got shorter" : ""})` : grew === null ? "no single part explains the extra time" : "where the extra time went is not known";
+}
+const problem = (r: PhaseResult): string => (r.state === "failed" ? stuckInPhase(r) : slowerText(r.slower[0]));
+/** What else belongs to that problem. */
+function about(d: ReportData, r: PhaseResult): (string | false)[] {
+  const s = r.state === "failed" ? r.stuck.map(stuckAt).find((x) => x) : undefined;
+  return [
+    r.state === "failed" ? `cause not established${s && (d.baseline?.list ?? []).some((o) => stuckAt(o)?.id === s.id) ? `, and ${human(s.id)} fails without load too` : ""}` : grewText(r.slower[0]),
+    !r.phase.reached && `the planned load was not reached there (${r.phase.achieved_percent}%)`,
+  ];
+}
+const isBad = (r: PhaseResult) => r.state === "failed" || r.state === "slower";
+const unknown = (d: ReportData, rs: PhaseResult[]): string[] => rs.filter((r) => r.state === "unknown").map((r) => `${phaseText(d, r.phase)} was not judged: ${r.why}`);
+const NOT_ESTABLISHED = "cause not established";
+
+/** The answer for the k6 browser users of a stress, spike, custom or mixed test: which phase, instead of the whole load. */
+function phaseStatement(d: ReportData): string {
+  const rs = phaseResults(d), text = (r: PhaseResult) => phaseText(d, r.phase);
+  const verdict = finalVerdict(d).verdict;
+  const gone = d.observations.list.filter(browserGone).length, lost = d.browser_users!.lost;
+  const after = d.observations.list.filter((o) => { const s = stuckAt(o); return s && !phasesOf(s).length; });
+  const bad = rs.filter(isBad), crossed = crossings(d), never = neverCompared(d);
+  const limits = phaseLimitFailures(d), broken = new Set(limits.map((l) => l.phase));
+  // Fine for the browser users, and no agreed limit broken there: only then a level is called fine.
+  const isFine = (r: PhaseResult) => r.state === "fine" && !broken.has(r.phase.name);
+  const nobody = d.observations.list.some(stuckAt) || lost ? "" : ", and nobody got stuck";
+  // Ramps are too short to be judged, so they are named only when a customer got stuck there.
+  const worthNaming = (r: PhaseResult) => isHeld(r.phase) || r.stuck.length > 0;
+  const common = [
+    never.length > 0 && `${list(never.map(human))} could not be compared, because ${never.length === 1 ? "its" : "their"} exact time is not known`,
+    after.length > 0 && `${after.length} customer${after.length === 1 ? "" : "s"} got stuck after the load had ended`,
+    lost > 0 && `the results of ${lost} more journey${lost === 1 ? "" : "s"} are missing, so it is not known whether every customer could finish`,
+    gone > 0 && `${gone} more ${gone === 1 ? "journey was" : "journeys were"} broken off because the browser closed or crashed`,
+    broken.size > 0 && `agreed limits were broken in ${list(rs.filter((r) => broken.has(r.phase.name)).map(text))}`,
+    verdict === "FAIL" && !bad.length && !crossed.length && !broken.size && "the test still failed, for the reasons given in this report",
+    verdict === "INCONCLUSIVE" && "the test as a whole is inconclusive, for the reasons given in this report",
+    verdict === "PASS" && bad.length > 0 && "the agreed limits were still met",
+  ];
+  if (!rs.some((r) => r.journeys.length)) return sentences(`The customer's experience during load was not measured: ${notMeasured(d)}`, ["the other results come from simulated customers only", ...common]);
+
+  if (d.test_type === "stress") {
+    const idx = (name: string) => rs.findIndex((r) => r.phase.name === name);
+    const levels = rs.filter((r) => isHeld(r.phase)), badAt = rs.findIndex(isBad);
+    // A step that ran through two levels shows only that it happened between them.
+    const between = crossed[0] && (badAt < 0 || idx(crossed[0].phases[0]) < badAt) ? crossed[0] : undefined;
+    const at = between ? idx(between.phases[0]) : badAt;
+    if (at < 0) {
+      const fine = levels.filter((r) => r.state === "fine").at(-1);
+      return sentences(fine ? `No clear slowdown for the customers up to ${text(fine)}${nobody}` : "It is not known at which load level the customers get slower", [...unknown(d, rs.filter(worthNaming)), ...common]);
+    }
+    const first = rs[at], below = rs.slice(0, at).filter((r) => isHeld(r.phase)), fine = below.filter(isFine).at(-1);
+    const later = levels.filter((r) => rs.indexOf(r) > at && isFine(r));
+    const stuckLater = !between && first.state === "slower" ? rs.slice(at).find((r) => r.state === "failed") : undefined;
+    const start = between ? `The customers first could not finish ${between.where}: ${between.what}` : `The customers ${first.state === "failed" ? "first could not finish" : "first got clearly slower"} at ${text(first)}: ${problem(first)}`;
+    return sentences(start, [
+      fine ? `the last level that was fine is ${text(fine)}` : below.length ? "no lower level is known to be fine" : "no lower level was tested",
+      ...(between ? [NOT_ESTABLISHED] : about(d, first)),
+      stuckLater && `at ${text(stuckLater)} ${stuckInPhase(stuckLater)}`,
+      ...crossed.filter((c) => c !== between).map((c) => `${c.where} ${c.what}`),
+      later.length > 0 && `${list(later.map(text))} ${later.length === 1 ? "was" : "were"} fine again, so it does not follow the load alone`,
+      ...unknown(d, rs.slice(0, at).filter(worthNaming)),
+      ...common,
+    ]);
+  }
+
+  if (d.test_type === "spike") {
+    const of = (name: string) => rs.find((r) => r.phase.name === name);
+    const peak = of("peak"), rec = of("recovery"), normal = of("normal");
+    const others = rs.filter((r) => r !== peak && r !== rec && isBad(r));
+    const top = crossed.find((c) => c.phases.includes("peak"));
+    const atPeak = !peak ? "The peak was not reached before the test ended"
+      : !isBad(peak) && top ? `${top.where[0].toUpperCase()}${top.where.slice(1)}, ${top.what}`
+      : `At the peak, ${text(peak)}, ${isBad(peak) ? `the customers ${peak.state === "failed" ? "could not all finish" : "got clearly slower"}: ${problem(peak)}` : peak.state === "fine" ? "there was no clear slowdown for the customers" : `it is not known what the customers felt: ${peak.why}`}`;
+    return sentences(atPeak, [
+      recovery(d, rec, normal),
+      ...(peak && isBad(peak) ? about(d, peak) : top ? [NOT_ESTABLISHED] : []),
+      ...others.map((r) => `also in ${text(r)}: ${problem(r)}`),
+      ...crossed.filter((c) => c !== top || (peak && isBad(peak))).map((c) => `${c.where} ${c.what}`),
+      ...unknown(d, rs.filter((r) => r !== peak && r !== rec && worthNaming(r))),
+      ...common,
+    ]);
+  }
+
+  // Custom and mixed: the phase with the clearest problem. A customer who could not finish is clearer than a slow one.
+  const share = (r: PhaseResult) => r.stuck.length / r.journeys.length;
+  const worst = [...bad].sort((a, b) => Number(b.state === "failed") - Number(a.state === "failed") || (a.state === "failed" ? share(b) - share(a) || b.stuck.length - a.stuck.length : b.slower[0].diff_ms! - a.slower[0].diff_ms!));
+  const open = unknown(d, rs.filter(worthNaming));
+  const between = worst[0]?.state === "failed" ? undefined : crossed[0];
+  if (!worst.length && !between) {
+    const fine = rs.filter((r) => r.state === "fine");
+    return sentences(fine.length ? `No clear slowdown for the customers in ${list(fine.map(text))}${nobody}` : "It is not known whether the customers waited longer during load than without load", [...open, ...common]);
+  }
+  const rest = between ? worst : worst.slice(1);
+  return sentences(between ? `The clearest problem was ${between.where}: ${between.what}` : `The clearest problem was in ${text(worst[0])}: ${problem(worst[0])}`, [
+    ...(between ? [NOT_ESTABLISHED] : about(d, worst[0])),
+    rest.length > 0 && `also ${rest.map((r) => `${r.state === "failed" ? "customers who could not finish" : "slower"} in ${text(r)}`).join(", ")}`,
+    ...crossed.filter((c) => c !== between).map((c) => `${c.where} ${c.what}`),
+    ...open,
+    ...common,
+  ]);
+}
+
+/** Whether it was normal again after the spike. Slower than without load, but as before the spike, is normal for this system. */
+function recovery(d: ReportData, rec: PhaseResult | undefined, normal: PhaseResult | undefined): string {
+  if (!rec) return "the recovery did not run";
+  const name = phaseText(d, rec.phase), notKnown = (why: string | null) => `it is not known whether it was back to normal in ${name}: ${why}`;
+  if (rec.state === "failed") return `in ${name} it was not back to normal: ${problem(rec)}`;
+  if (rec.state === "fine") return `in ${name} it was back to normal`;
+  if (rec.state === "unknown") return notKnown(rec.why);
+  const before = (r: BaselineRow) => normal?.compared.find((x) => x.id === r.id && x.load.samples >= MIN_LOAD);
+  if (!normal || normal.state === "failed" || normal.state === "unknown" || !rec.slower.every(before)) return notKnown(`${slowerText(rec.slower[0])}, but how it was before the spike is not known`);
+  const worse = rec.slower.find((r) => isSlower(before(r)!.load.ms!, r.load.ms! - before(r)!.load.ms!));
+  if (worse) return `in ${name} it was not back to normal: ${slowerText(worse)}`;
+  return rec.why ? notKnown(rec.why) : `in ${name} it was back to normal (as before the spike, though slower than without load)`;
+}
+
 export function customerStatement(d: ReportData): string {
+  if (d.browser_users?.phase_machines) return phaseStatement(d);
   const all = d.observations.list;
 
   // 1. The customer got stuck, in a journey that ran at least partly during load.

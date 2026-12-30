@@ -34,7 +34,8 @@ You write the investigation part of the report for `run_id` in project `<project
       With `browser_users` in report-data.json, several k6 browser users did the journey: times are medians. Say how many of how many
       could not finish; one is enough for FAIL. Call a step slower only with 3 or more good journeys without load and 5 or more during it. When the notes say that the
       load machine was too busy, compare no times and name no cause. With `first_visits` the times are for returning customers; without it, for
-      first-time visitors. Never mix a first visit's time with a step time or use it for the verdict. A journey with `browser_gone` says nothing about the app.
+      first-time visitors. With `browser_users.phase_machines` (stress, spike, custom, mixed) the browser users ran through all phases: judge each
+      phase alone, as the table "per phase" does. A phase "not judged" is never "fine", and says nothing about the app. Never mix a first visit's time with a step time or use it for the verdict. A journey with `browser_gone` says nothing about the app.
    6. `customer_statement` in report-data.json is printed under the verdict in every report. It is written by fixed rules.
       Do not contradict it, and do not rewrite it: name no other slowest or slower step as the customer's slowdown, no
       cause where it says "cause not established", "not known" or "no single part explains it", and no slowdown where it

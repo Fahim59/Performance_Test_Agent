@@ -7,6 +7,7 @@ import { finalVerdict, finished, resultText, cutOffNote, ranOutsideLoad, verdict
 import { esc, human, latencies, pct, thresholdRow, splitCells, callCells, hasBackground, hasSplit, hasRange, BACKGROUND_NOTE, SPLIT_HEAD, STEP_HEAD, SPLIT_NOTE, CALLS_NOTE, RANGE_NOTE } from "./summary.js";
 import { measuredText, stepTime } from "../chrome/duration.js";
 import { BASELINE_HEAD, baselineCells, baselineGroups, baselineNotes, takenAt } from "./baseline.js";
+import { PHASE_HEAD, PHASE_NOTE, phaseRows } from "./phases.js";
 import { STATEMENT_LIMITS, STATEMENT_TITLE, customerStatement } from "./statement.js";
 import { observationSentence } from "./render.js";
 import { browserUserNotes, firstVisitTexts, machineText, stepRows, visitorText, vitalsText } from "./browser.js";
@@ -93,7 +94,7 @@ export function renderTechnicalHtml(d: ReportData): string {
     ? tbl(["Phase", "Target users", "Active users (avg)", "Journeys started", "Achieved", "Reached?", "p95 ms", "Business fails"], phases.map((p) => [esc(p.name), target(p), String(p.active_users ?? "-"), p.planned_iterations ? `${p.started} of ${p.planned_iterations} planned` : String(p.started), `${p.achieved_percent}%`, p.interrupted ? "interrupted, not evaluated" : p.reached ? "yes" : "<b>NO</b>", String(p.p95_ms ?? "-"), `${p.business_failed}/${p.business_total}`]))
     : tbl(["Phase", "Target /min", "Expected", "Started", "Achieved", "Dropped", "Reached?", "p95 ms", "Business fails"], phases.map((p) => [esc(p.name), target(p), String(p.expected), String(p.started), `${p.achieved_percent}%`, `${p.dropped_percent}%`, p.interrupted ? "interrupted, not evaluated" : p.reached ? "yes" : "<b>NO</b>", String(p.p95_ms ?? "-"), `${p.business_failed}/${p.business_total}`]));
   const perJourney = d.per_journey.length
-    ? `<h3>Per journey (mixed test, after warmup)</h3>` + tbl(["Journey", users ? "Target users" : "Expected", "Started", "Achieved", "Dropped", "Reached?", "p95 ms", "p99 ms", "Business fails", "HTTP fails"], d.per_journey.map((j) => [esc(j.journey) + (j.journey === d.observed_journey ? " (Chrome)" : ""), String(users ? j.target_users : j.expected), String(j.started), users ? "not checked per journey" : `${j.achieved_percent}%`, users ? "-" : `${j.dropped_percent}%`, j.reached ? "yes" : "<b>NO</b>", String(j.p95_ms ?? "-"), String(j.p99_ms ?? "-"), `${j.business_failed}/${j.business_total}`, `${j.http_failed}/${j.http_total}`]))
+    ? `<h3>Per journey (mixed test, after warmup)</h3>` + tbl(["Journey", users ? "Target users" : "Expected", "Started", "Achieved", "Dropped", "Reached?", "p95 ms", "p99 ms", "Business fails", "HTTP fails"], d.per_journey.map((j) => [esc(j.journey) + (j.journey === d.observed_journey ? (d.browser_users ? " (browser users)" : " (Chrome)") : ""), String(users ? j.target_users : j.expected), String(j.started), users ? "not checked per journey" : `${j.achieved_percent}%`, users ? "-" : `${j.dropped_percent}%`, j.reached ? "yes" : "<b>NO</b>", String(j.p95_ms ?? "-"), String(j.p99_ms ?? "-"), `${j.business_failed}/${j.business_total}`, `${j.http_failed}/${j.http_total}`]))
     : "";
   const loadChart = ts.length
     ? users
@@ -125,7 +126,10 @@ export function renderTechnicalHtml(d: ReportData): string {
 
   const obsTable = tbl(["Observation", "Requested phase", "Phases spanned", "Status", "Measured time", "Success condition", "Business result", "Error"], o.list.map((x) => [esc(x.obs_id), esc(x.phase_requested), esc((x.phases_spanned ?? []).join(" → ")), finished(x) ? "complete" : "<b>incomplete</b>", x.measured_ms ? measuredText(x, (ms) => `${(ms / 1000).toFixed(2)} s`) : "-", resultText(x) === "met" ? "met" : `<b>${resultText(x)}</b>`, esc(typeof x.business_result === "string" ? x.business_result : JSON.stringify(x.business_result ?? null)), esc(x.failure_cause ? `${x.failure_cause}: ${x.error ?? ""}` : "")]));
   const usersHtml = d.browser_users && o.list.length
-    ? "<h3>Steps of all browser journeys during load</h3>" + tbl(STEP_HEAD, stepRows(d, (ms) => `${ms} ms`).map((r) => r.map(esc))) +
+    ? (d.browser_users.phase_machines
+        ? "<h3>Customers in each phase</h3>" + tbl(PHASE_HEAD, phaseRows(d, true).map((r) => r.map(esc))) + `<p class="note">${esc(PHASE_NOTE)}</p>` +
+          phases.map((p) => [p.name, stepRows(d, (ms) => `${ms} ms`, undefined, p.name, true)] as const).filter(([, r]) => r.length).map(([name, r]) => `<h3>Steps in ${esc(human(name))}, slowest first</h3>` + tbl(STEP_HEAD, r.map((x) => x.map(esc)))).join("")
+        : "<h3>Steps of all browser journeys during load</h3>" + tbl(STEP_HEAD, stepRows(d, (ms) => `${ms} ms`).map((r) => r.map(esc)))) +
       `<p class="note">Median, slowest and number of journeys. ${SPLIT_NOTE}</p><p>${esc(visitorText(d))}</p>${firstVisitTexts(d).length ? `<h3>First visit</h3><p>${firstVisitTexts(d).map(esc).join(" ")}</p>` : ""}<p>${esc(machineText(d))}</p>${vitalsText(d) ? `<p>${esc(vitalsText(d))}</p>` : ""}` +
       (browserUserNotes(d).length ? `<ul>${browserUserNotes(d).map((n) => `<li>${esc(n)}</li>`).join("")}</ul>` : "") +
       `<p class="note">Every journey step by step is in <code>report-data.json</code> in the run folder. Below are only the journeys that did not finish.</p>`

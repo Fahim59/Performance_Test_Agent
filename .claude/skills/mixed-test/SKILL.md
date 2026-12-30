@@ -1,6 +1,6 @@
 ---
 name: mixed-test
-description: Run a MIXED test (/mixed_test <mix-name>) - several prepared journeys at the same time, each with its own journeys per minute or virtual users (k6 scenarios, one per journey) - with one real user observed in Chrome on one chosen journey. Use when the QA engineer asks how journeys behave together, e.g. 70% browse + 30% checkout.
+description: Run a MIXED test (/mixed_test <mix-name>) - several prepared journeys at the same time, each with its own journeys per minute or virtual users (k6 scenarios, one per journey) - with a few real users measured in hidden browsers (or one in Chrome) on one chosen journey. Use when the QA engineer asks how journeys behave together, e.g. 70% browse + 30% checkout.
 argument-hint: <mix-name> --project <project>
 ---
 
@@ -14,7 +14,7 @@ Question answered: do the journeys meet their targets when they run at the same 
 Profile: `projects/<project>/profiles/<mix-name>/mixed.yaml` (template `templates/profiles/mixed.yaml`).
 The argument is a NAME for the mix (snake_case), not a journey. Reports go to `projects/<project>/reports/<mix-name>/`.
 Human-set values: `mixed.duration`, `mixed.warmup`, `mixed.journeys[]` (`journey` + `journeys_per_minute`
-or `users`, the same unit for all), `browser_observation.journey` (which journey Chrome follows; default:
+or `users`, the same unit for all), `browser_observation.journey` (which journey the browser follows; default:
 the first), `browser_observation.*`, `thresholds.*`, `load_tolerance.*`.
 
 Before the profile: every journey in the list must have `projects/<project>/journeys/<j>/validation.json` with
@@ -33,8 +33,12 @@ Reporting notes for mixed:
 - With journeys_per_minute, the load counts as reached only if EVERY journey reached its own rate.
   With users, k6 only reports active users for the whole mix, so per-journey reachability is not checked.
 
-Before the load, Chrome does its chosen journey `browser_observation.baseline_journeys` times without load (default 1): say in the
-plan that each time creates one more real record.
+The browser, as the profile's `driver` says; never change it yourself:
+- `k6_browser` (new profiles): 3 hidden browser users do the chosen journey through all phases, one journey per minute each.
+  Repeat the plan's lines about them, the extra records, and every `too short to judge` line. The human decides whether to
+  make a phase longer; never change the profile yourself.
+- `claude_in_chrome`: Chrome does the journey `browser_observation.baseline_journeys` times without load (default 1), then
+  once per observed phase. Say in the plan that each time creates one more real record.
 
 Now follow `docs/run-procedure.md` with `<type>` = `mixed` and `<j>` = the mix name, with these changes:
 step 1.1 checks the validation of every journey in `mixed.journeys` (after the profile exists), and

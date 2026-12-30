@@ -44,7 +44,7 @@ browser_observation:
   enabled: true
   # Who plays the real user:
   #   k6_browser        hidden Chromes driven by k6, started by the runner; no clicking, no AI tokens (default for new
-  #                     load profiles). Needs an approved journeys/<journey>/browser-login.js, and load option A or B.
+  #                     profiles). Needs an approved journeys/<journey>/browser-login.js, and load option A or B.
   #   claude_in_chrome  Claude does the saved steps once in your Chrome. Use it with load options C and D.
   driver: k6_browser
   browser_users: 3             # 1-5; every user is a whole Chrome on this machine and starts one journey per minute

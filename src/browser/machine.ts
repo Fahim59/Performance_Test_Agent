@@ -34,14 +34,24 @@ export const tooBusy = (m: Machine | null | undefined): boolean => !!m && (m.cpu
 const times = () => cpus().reduce((a, c) => ({ idle: a.idle + c.times.idle, all: a.all + Object.values(c.times).reduce((x, y) => x + y, 0) }), { idle: 0, all: 0 });
 
 /** Whole-machine CPU and memory, once per second until `stop`. */
-export function sampleMachine(everyMs = 1000): { stop: () => Machine | null } {
-  const cpu: number[] = [], mem: number[] = [];
+export function sampleMachine(everyMs = 1000): { stop: () => Machine | null; by: (nameOf: (at_ms: number) => string | undefined) => Record<string, Machine> } {
+  const cpu: number[] = [], mem: number[] = [], seen: { at_ms: number; cpu: number; mem: number }[] = [];
   let last = times();
   const timer = setInterval(() => {
     const now = times();
-    if (now.all > last.all) cpu.push(100 * (1 - (now.idle - last.idle) / (now.all - last.all)));
     mem.push(100 * (1 - freemem() / totalmem()));
+    if (now.all > last.all) {
+      cpu.push(100 * (1 - (now.idle - last.idle) / (now.all - last.all)));
+      seen.push({ at_ms: Date.now(), cpu: cpu.at(-1)!, mem: mem.at(-1)! });
+    }
     last = now;
   }, everyMs);
-  return { stop: () => (clearInterval(timer), judgeMachine(cpu, mem)) };
+  return {
+    stop: () => (clearInterval(timer), judgeMachine(cpu, mem)),
+    by: (nameOf) => {
+      const parts = new Map<string, typeof seen>();
+      for (const s of seen) { const n = nameOf(s.at_ms); if (n) parts.set(n, [...(parts.get(n) ?? []), s]); }
+      return Object.fromEntries([...parts].map(([n, s]) => [n, judgeMachine(s.map((x) => x.cpu), s.map((x) => x.mem))!]));
+    },
+  };
 }

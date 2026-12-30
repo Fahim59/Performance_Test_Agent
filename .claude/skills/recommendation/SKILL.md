@@ -140,7 +140,8 @@ Purpose: tell the human which business flows in the whole project most need a lo
 - Stress: `start_rate = N`, `max_rate <= CAP` (supplied peak x 1.5 if known, else CAP), 4-6 steps,
   `step_size = (max_rate - start_rate) / steps` rounded, `step_duration` >= 2m and >= 5 x J, ramp 10-30s.
 - Spike: `normal_rate = N`, `peak_rate` = supplied peak or min(5 x N, CAP), `ramp_speed` 10-30s,
-  `peak_duration` 1-2m, `recovery_duration` >= 2 x peak_duration, `normal_duration` >= 1m.
+  `peak_duration` >= 2m, `recovery_duration` >= 2 x peak_duration, `normal_duration` >= 2m.
+- With `k6_browser` a held phase shorter than about 2m gives no browser result (`validate` prints `too short to judge`).
 - Custom: a realistic day-shape (ramp, hold at N, ramp to supplied peak, hold, ramp down to 0), stage names
   that say what they are, every target <= CAP, all whole numbers, max target > 0.
 - Mixed (see step 5): `journeys_per_minute` per journey from supplied shares; total <= CAP. All journeys use
@@ -161,7 +162,7 @@ say "Not eligible: needs a second prepared and validated journey in <env>". Neve
   If supplied SLA differs, mention it in Concerns as a suggestion; do not write it.
 - `browser_observation`: keep template values except where the template would fail or be invalid:
   `max_steps` >= number of Chrome steps in `chrome.md` (max 50), `max_wait_for_result` >= largest step
-  `max_wait` (max 60s), `settle` <= 20% of the shortest observed phase, `observe_during` uses real phase names
+  `max_wait` (max 60s), and only with `claude_in_chrome`: `settle` <= 20% of the shortest observed phase, `observe_during` uses real phase names
   of that profile (load: steady; stress: first_step, last_step; spike: peak, recovery; custom: your stage
   names). Say which ones you changed and why. `driver`, `browser_users` and `baseline_journeys` stay as in the template;
   each browser journey creates a real record. If `validate` says `browser sign-in NOT READY`, report that line; do not change the `driver`.
@@ -260,7 +261,7 @@ live_summary_every: 30s
 File: `projects/<project>/recommendations/item_creation/stress.yaml`
 - Review: fits; climbs from normal rate to the environment cap.
 - Concerns: max_rate = CAP because peak is unknown. About 730 items created.
-- Numbers: 10 → 100 in 6 steps of 18 · step 2m · ramp 15s · settle 20s (≤ 20% of 2m)
+- Numbers: 10 → 100 in 6 steps of 18 · step 2m · ramp 15s
 - Runner: validate OK. Steps 10, 28, 46, 64, 82, 100; total 13m15s.
 
 ```yaml
@@ -275,11 +276,10 @@ stress:
   ramp_between_steps: 15s
 browser_observation:
   enabled: true
-  observe_during: [first_step, last_step]
-  journeys_per_phase: 1
+  driver: k6_browser
+  browser_users: 3
   max_wait_for_result: 30s
   max_steps: 50
-  settle: 20s
 thresholds:
   response_time:
     p95_ms: 800
@@ -297,10 +297,10 @@ live_summary_every: 30s
 ## Spike
 File: `projects/<project>/recommendations/item_creation/spike.yaml`
 - Review: fits; burst then recovery.
-- Concerns: peak 50 (5 × normal) is assumed. Peak set to 2m so the 12-step Chrome journey can finish. About 170
+- Concerns: peak 50 (5 × normal) is assumed. Peak set to 2m because 3 browser users need about 2m for 5 journeys. About 180
   items created.
-- Numbers: normal 10 · peak 50 · ramp 20s · peak 2m · recovery 4m · settle 20s
-- Runner: validate OK. normal 1m, ramp_up 20s, peak 2m, ramp_down 20s, recovery 4m.
+- Numbers: normal 10 · peak 50 · ramp 20s · peak 2m · recovery 4m
+- Runner: validate OK. normal 2m, ramp_up 20s, peak 2m, ramp_down 20s, recovery 4m.
 
 ```yaml
 test_type: spike
@@ -309,17 +309,16 @@ environment: staging
 spike:
   normal_rate: 10
   peak_rate: 50
-  normal_duration: 1m
+  normal_duration: 2m
   ramp_speed: 20s
   peak_duration: 2m
   recovery_duration: 4m
 browser_observation:
   enabled: true
-  observe_during: [peak, recovery]
-  journeys_per_phase: 1
+  driver: k6_browser
+  browser_users: 3
   max_wait_for_result: 30s
   max_steps: 50
-  settle: 20s
 thresholds:
   response_time:
     p95_ms: 800
@@ -356,11 +355,10 @@ custom:
     - { name: ramp_down, duration: 1m, target: 0 }
 browser_observation:
   enabled: true
-  observe_during: [busy_hold]
-  journeys_per_phase: 1
+  driver: k6_browser
+  browser_users: 3
   max_wait_for_result: 30s
   max_steps: 50
-  settle: 30s
 thresholds:
   response_time:
     p95_ms: 800
@@ -397,11 +395,10 @@ mixed:
 browser_observation:
   journey: item_creation
   enabled: true
-  observe_during: [steady]
-  journeys_per_phase: 1
+  driver: k6_browser
+  browser_users: 3
   max_wait_for_result: 30s
   max_steps: 50
-  settle: 30s
 thresholds:
   response_time:
     p95_ms: 800
