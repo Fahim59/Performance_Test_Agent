@@ -22,7 +22,11 @@ jobs:
         with:
           k6-version: 0.53.0
       - if: runner.os == 'Linux'
-        run: echo "PERF_NEEDS_K6=1" >> "$GITHUB_ENV"
+        # k6 would take /usr/bin/chromium first: on this image an unpacked snapshot that aborts at start.
+        run: |
+          google-chrome --version
+          echo "PERF_NEEDS_K6=1" >> "$GITHUB_ENV"
+          echo "K6_BROWSER_EXECUTABLE_PATH=$(command -v google-chrome)" >> "$GITHUB_ENV"
       - run: npm ci
       - run: npm run typecheck
       - run: npm test
