@@ -22,6 +22,8 @@
       "Bash(npm run -s perf -- stop:*)"
     ],
     "deny": [
+      "Read(./.env)",
+      "Read(./projects/**/.env)",
       "Bash(npx playwright:*)",
       "Bash(npm install playwright:*)",
       "Bash(npm i playwright:*)"

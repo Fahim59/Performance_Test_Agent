@@ -1,5 +1,6 @@
-# Set these for your site: name, base_url, health_check, max_journeys_per_minute, required_env_vars.
+# Set these for your site: name, type, base_url, health_check, max_journeys_per_minute, required_env_vars.
 name: CHANGE_ME                                 # same as this file's name, without .yaml
+type: CHANGE_ME                                 # dev, staging or test. production is always refused: never test a live site
 base_url: https://staging.example.com           # address of the website
 health_check:                                   # a page that answers without a login; no /health? use the sign-in page
   path: /health

@@ -15,9 +15,21 @@ const HealthCheck = z
   .strict();
 export type HealthCheck = z.infer<typeof HealthCheck>;
 
+const TYPES = ["dev", "staging", "test"] as const;
+/** Never guessed from the address. Every command that opens the site or sends load reads the environment, so all of them stop here. */
+const EnvironmentType = z.enum(TYPES, {
+  error: ({ input }) =>
+    input === "production"
+      ? "this is a production environment: the tool refuses to test it. Use a dev, staging or test copy of the site"
+      : input === undefined || input === null
+        ? `the type of this environment is missing: add a line "type: <value>", with one of ${TYPES.join(", ")} (production is always refused). Ask its owner when you are not sure`
+        : `must be one of: ${TYPES.join(", ")} (production is always refused)`,
+});
+
 export const Environment = z
   .object({
     name: z.string().min(1),
+    type: EnvironmentType,
     base_url: z.string().url("base_url must be a full URL, e.g. https://staging.example.com"),
     /** One check or a list; every check must pass before k6 or Chrome start. */
     health_check: z
