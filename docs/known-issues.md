@@ -81,8 +81,6 @@ Small problems that are known and not fixed. As far as we know, none of them giv
 - When the first stress step with a broken limit was also too busy, the capacity line says "nothing is known from step N on", even if the limit
   broke because of failed journeys, which count. The verdict (FAIL) is right. Low.
 - A custom test with only ramps and no held stage says "it is not known" without a reason. Low.
-- The line "Planned load actually delivered" can show a percentage below the goal with "Pass", for example 80% against at least 90%. In a very
-  short ramp one missing journey is allowed, because it may only have started a moment later. Low.
 - With several journeys in a mix, only the observed one is measured in a browser. The others have API times only.
 
 ## Not yet proven

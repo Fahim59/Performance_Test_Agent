@@ -139,8 +139,13 @@ export function renderSummaryHtml(d: ReportData): string {
   const reached = d.load.reached_all;
   /** Load delivered: the weakest phase, because every phase must reach its target. Unreached phases come first. */
   const judged = phases.filter(isEvaluated);
-  const pool = judged.some((p) => !p.reached) ? judged.filter((p) => !p.reached) : judged;
+  const minPct = d.profile?.load_tolerance?.min_achieved_percent;
+  // Below the goal, but reached: the runner allows one missing journey (or user), which is a large share of a very short phase.
+  const oneShort = judged.filter((p) => p.reached && minPct && p.achieved_percent < minPct);
+  const pool = judged.some((p) => !p.reached) ? judged.filter((p) => !p.reached) : judged.filter((p) => !oneShort.includes(p));
   const reachPct: number | null = pool.length ? Math.round(Math.min(...pool.map((p) => p.achieved_percent))) : null;
+  const oneShortText = oneShort.map((p) => `${human(p.name)}: ${d.unit === "users" ? `${p.active_users} of ${p.target_users} users` : `${p.started} of about ${Math.ceil(p.expected)} journeys`}`).join(", ");
+  const oneShortNote = oneShort.length ? `${oneShortText}. This is allowed: in a very short phase one ${d.unit === "users" ? "user" : "journey"} may be missing` : "";
   const bsr = d.overall.business_success_rate;
   const failedN = d.load.journeys_started && bsr !== null ? Math.round((1 - bsr) * (d.overall.iterations ?? 0)) : 0;
 
@@ -156,7 +161,7 @@ export function renderSummaryHtml(d: ReportData): string {
     [String(d.overall.iterations ?? "-"), "journeys completed during the test", false],
     [pct(bsr), bsr === 1 ? "succeeded, 0 failures" : `succeeded, about ${failedN} failed`, isBelowSuccessLimit(d)],
     [secs(p95), `response time for 95% of requests${p95Limit ? ` (limit: ${secs(p95Limit)})` : ""}`, !!p95Limit && p95 !== null && p95 > p95Limit],
-    [reachPct === null ? "-" : `${reachPct}%`, "of planned load delivered (weakest phase, warmup not counted)", !reached],
+    [reachPct === null ? "-" : `${reachPct}%`, `of planned load delivered (weakest phase, warmup${oneShort.length ? ` and ${oneShort.map((p) => human(p.name)).join(", ")}` : ""} not counted)`, !reached],
   ] as const;
 
   const testName = `${TEST_NAME[d.test_type] ?? human(d.test_type)} test`;
@@ -172,8 +177,7 @@ export function renderSummaryHtml(d: ReportData): string {
     return `<tr><td>${esc(label)}</td><td>${esc(goal)}</td><td>${esc(/^[\d.]+ ?ms$/.test(t.actual) ? secs(parseFloat(t.actual)) : t.actual)}</td><td class="${t.ok ? "ok" : "no"}">${t.ok ? "✔ Pass" : "✘ Fail"}</td></tr>`;
   });
   for (const f of phaseLimitFailures(d)) rows.push(`<tr><td>Limits during ${esc(human(f.phase))}</td><td>Same limits as above</td><td>${esc(f.problems.join("; "))}</td><td class="no">✘ Fail</td></tr>`);
-  const minPct = d.profile?.load_tolerance?.min_achieved_percent;
-  rows.push(`<tr><td>Planned load actually delivered</td><td>${minPct ? `At least ${minPct}%` : "-"}</td><td>${reachPct === null ? "-" : reachPct + "%"}</td><td class="${reached ? "ok" : "no"}">${reached ? "✔ Pass" : cutOffNote(d) && judged.every((p) => p.reached) ? "✘ Not fully tested" : "✘ Not reached"}</td></tr>`);
+  rows.push(`<tr><td>Planned load actually delivered</td><td>${minPct ? `At least ${minPct}%` : "-"}</td><td>${esc([reachPct === null ? "" : `${reachPct}%`, oneShortNote].filter(Boolean).join("; ") || "-")}</td><td class="${reached ? "ok" : "no"}">${reached ? "✔ Pass" : cutOffNote(d) && judged.every((p) => p.reached) ? "✘ Not fully tested" : "✘ Not reached"}</td></tr>`);
   const over = o.browser_limit_s !== null && o.worst_measured_s !== null && o.worst_measured_s > o.browser_limit_s;
   const unsure = over ? undefined : browserLimitUnsure(d)[0];
   // The journey that may have taken longest. "Pass" only when all of its range is under the limit.

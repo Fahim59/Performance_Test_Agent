@@ -3086,6 +3086,13 @@ describe("k6 browser users", () => {
     expect(phaseRows(d, false)[0]).toEqual(["Step 1", "10/min", "5", "5", "0", "Save Order 0.4 s (slowest 0.4 s, 5 journeys)", "Save Order +0 s", "30% (up to 99%)", "fine"]);
     const html = renderSummaryHtml(d), tech = renderTechnicalHtml(d), md = renderMarkdown(d);
     expect(html).not.toContain("Ramp To Step");
+    // One missing journey in a very short ramp is allowed: said in words, never "80%" with "Pass" against a goal of 90%.
+    const delivered = (x: S) => { const e = structuredClone(d) as any; e.profile = { load_tolerance: { min_achieved_percent: 90 } }; Object.assign(e.load.phases[1], x); e.load.reached_all = e.load.phases.every((p: any) => p.reached); const h = renderSummaryHtml(e); return [/Planned load actually delivered.*?<\/tr>/.exec(h)![0], h] as const; };
+    const [line, page] = delivered({ started: 4, expected: 4.9, achieved_percent: 80, reached: true });
+    expect(line).toMatch(/At least 90%<.*>100%; Ramp To Step 2: 4 of about 5 journeys\. This is allowed: in a very short phase one journey may be missing<.*✔ Pass/);
+    expect(page).not.toMatch(/>\s*80%/);
+    expect(page).toContain("warmup and Ramp To Step 2 not counted");
+    expect(delivered({ started: 3, expected: 5, achieved_percent: 60, reached: false })[0]).toMatch(/>60%<.*✘ Not reached/);
     expect(html).toContain("All steps of all phases are in technical.html");
     for (const x of [tech, md]) { expect(x).toContain("Ramp To Step 2"); expect(x).toMatch(/Steps in (Step 10|step_10)/); }
   });
