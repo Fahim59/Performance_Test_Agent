@@ -47,6 +47,8 @@ browser_observation:
   # claude_in_chrome only: the phases to observe, and real-user journeys per observed phase (1-5).
   # observe_during: [hold_2]
   # journeys_per_phase: 1
+  # A step whose median WITHOUT load is over this gets a note in the report. It never changes the verdict.
+  # slow_without_load: { step_seconds: 1, page_seconds: 2.5 }   # a step inside a page; a step that opens a page
   # Hard cap per step: if the expected text/element is not there in time,
   # the observation ends as "incomplete" with evidence. No retries.
   max_wait_for_result: 30s

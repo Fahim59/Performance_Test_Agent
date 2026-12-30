@@ -779,6 +779,13 @@ Chrome. The report then shows, per
 step, the time without load next to the time during load. It never changes the verdict. If the baseline fails, Claude shows
 you the failed step and asks; it does not repeat it and does not start the load by itself.
 
+A step that is slow even then gets its own note, for example "Also slow without load: Save Item, 2.2 s, mostly in third-party services". Slow
+means a median over 1 s inside a page, or over 2.5 s for opening one. Change it with `slow_without_load` in the profile. It is a note, not a load
+problem, and never changes the verdict. The three slowest are at the top of the report, all of them in `technical.html`.
+
+When a customer gets stuck, the report also says what the server did meanwhile, for example "GET /api/items answered with HTTP 200, but the page
+did not show the result". That is a fact, not the cause.
+
 With the k6 browser users there is a pause of about a minute after the first visits ([why](#k6-browser-users-the-default-in-new-profiles)).
 
 Only with Claude in Chrome: **click Claude's new tab once when it opens, for the baseline and again during the load.** Claude cannot put its own tab

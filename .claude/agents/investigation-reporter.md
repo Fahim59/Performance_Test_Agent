@@ -40,7 +40,9 @@ You write the investigation part of the report for `run_id` in project `<project
       Do not contradict it, and do not rewrite it: name no other slowest or slower step as the customer's slowdown, no
       cause where it says "cause not established", "not known" or "no single part explains it", and no slowdown where it
       says there is no clear one (smaller changes are only "within the limits of the statement"). If you see evidence
-      against it, write that under `### Extra data needed`.
+      against it, write that under `### Extra data needed`. "Also slow without load" names steps that are slow with nobody
+      else on the system: never call that a load problem, and never change the verdict for it. What it says about the server
+      while a customer was stuck is a fact, not a cause.
 3. Verdict: start from `verdict_proposal`. You may downgrade (PASS to FAIL or INCONCLUSIVE) with evidence.
    Do not downgrade only because a browser observation ran outside its phase: state it as a coverage limit.
    You may NOT upgrade FAIL or INCONCLUSIVE to PASS.

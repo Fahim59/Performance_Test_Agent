@@ -83,6 +83,24 @@ Small problems that are known and not fixed. As far as we know, none of them giv
 - A custom test with only ramps and no held stage says "it is not known" without a reason. Low.
 - With several journeys in a mix, only the observed one is measured in a browser. The others have API times only.
 
+## Slow without load, and what the server did when a step got stuck
+
+- With Claude in Chrome the script gets into a new page only some seconds after it opened. A page that was ready by then has a range, and it
+  counts as slow without load only when even the lower end is over the limit. A slow page can therefore stay without the note. Medium.
+- With one journey without load (the default with Claude in Chrome) the note rests on a single sample. It says so.
+- "Loading the page and other browser work" also contains the time the server needs to send the page itself. Low.
+- Only fetch and XHR calls of the page itself are seen, not those of a web worker, an iframe, a WebSocket or a form that the browser sends.
+  The report then says "no API call was seen", not that there was none. Low.
+- An app that keeps its own copy of `fetch` from before the script came can hide a call that is still open. When a finished call shows that the
+  app does so, the report says that open calls are not known. When it made no finished call, it cannot say so. Low.
+- HTTP 200 with an error inside the answer is told as "answered with HTTP 200": the answer itself is never read.
+- Ids in a path are hidden when they contain a digit, `@`, `%`, `=` or `;`, are long, look random, or follow a word like "token", "reset" or
+  "session". After "users", "accounts" and the like, a name with a dot or underscore is hidden too. Other names and codes made of letters only,
+  like `/users/john` or `/orders/abcdef`, stay visible. Low.
+- An answer from the browser cache or a service worker also counts as "answered with HTTP 200", although the server may not have been asked. Low.
+- Two calls to the same address at the same moment with the same status can swap their times. Low.
+- A step that could not act (for example a button that was not found) and a first visit that failed do not say what the server did. Low.
+
 ## Not yet proven
 
 - The k6 browser users have run against one real app so far (sign-in, first visits, baseline and load). Other kinds of sign-in, and how their

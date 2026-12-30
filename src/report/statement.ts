@@ -1,15 +1,16 @@
 import { inBackground, leastMs, stepRange } from "../chrome/duration.js";
 import { MIN_LOAD } from "../browser/pace.js";
-import { baselineGroups, type BaselineRow, type Parts, type Side } from "./baseline.js";
+import { SLOW_WITHOUT_LOAD } from "../schema/profile.js";
+import { baselineGroups, manySide, type BaselineRow, type Parts, type Side } from "./baseline.js";
 import { finalVerdict, finished, phaseLimitFailures, phasesOf, ranOutsideLoad, stuckAt, type Observation, type ObservationStep, type ReportData } from "./summarize.js";
 import { MIN_SPLIT_MS, human, secs } from "./summary.js";
 import { crossings, isHeld, neverCompared, phaseResults, phaseText, stuckInPhase, type PhaseResult } from "./phases.js";
-import { browserGone, busyInBaseline, busyInLoad, enoughSamples, inLoadJourneys, loadSides, stuckCustomers, stuckText, unevenWaits, waitText } from "./browser.js";
+import { browserGone, busyInBaseline, busyInLoad, enoughSamples, inLoadJourneys, loadSides, serverFacts, stuckCustomers, stuckText, unevenWaits, waitText } from "./browser.js";
 
 /**
  * The answer under the verdict: what did the customer feel, and where did the time go? At most two sentences, written
  * from the data by fixed rules. It only informs: the verdict never reads it. It says "slower during load", never that
- * the load is the cause.
+ * the load is the cause. What is slow without load too follows as a sentence of its own.
  */
 
 /** A step counts as slower for the customer only when it grew by at least this many ms AND this many percent. */
@@ -75,10 +76,11 @@ function grewText({ base, load, diff_ms }: BaselineRow): string {
 }
 const problem = (r: PhaseResult): string => (r.state === "failed" ? stuckInPhase(r) : slowerText(r.slower[0]));
 /** What else belongs to that problem. */
-function about(d: ReportData, r: PhaseResult): (string | false)[] {
+function about(d: ReportData, r: PhaseResult): (string | false | null)[] {
   const s = r.state === "failed" ? r.stuck.map(stuckAt).find((x) => x) : undefined;
   return [
     r.state === "failed" ? `cause not established${s && (d.baseline?.list ?? []).some((o) => stuckAt(o)?.id === s.id) ? `, and ${human(s.id)} fails without load too` : ""}` : grewText(r.slower[0]),
+    r.state === "failed" && serverFacts(r.stuck),
     !r.phase.reached && `the planned load was not reached there (${r.phase.achieved_percent}%)`,
   ];
 }
@@ -127,8 +129,9 @@ function phaseStatement(d: ReportData): string {
     const start = between ? `The customers first could not finish ${between.where}: ${between.what}` : `The customers ${first.state === "failed" ? "first could not finish" : "first got clearly slower"} at ${text(first)}: ${problem(first)}`;
     return sentences(start, [
       fine ? `the last level that was fine is ${text(fine)}` : below.length ? "no lower level is known to be fine" : "no lower level was tested",
-      ...(between ? [NOT_ESTABLISHED] : about(d, first)),
+      ...(between ? [NOT_ESTABLISHED, serverFacts(between.stuck)] : about(d, first)),
       stuckLater && `at ${text(stuckLater)} ${stuckInPhase(stuckLater)}`,
+      stuckLater && serverFacts(stuckLater.stuck),
       ...crossed.filter((c) => c !== between).map((c) => `${c.where} ${c.what}`),
       later.length > 0 && `${list(later.map(text))} ${later.length === 1 ? "was" : "were"} fine again, so it does not follow the load alone`,
       ...unknown(d, rs.slice(0, at).filter(worthNaming)),
@@ -146,7 +149,7 @@ function phaseStatement(d: ReportData): string {
       : `At the peak, ${text(peak)}, ${isBad(peak) ? `the customers ${peak.state === "failed" ? "could not all finish" : "got clearly slower"}: ${problem(peak)}` : peak.state === "fine" ? "there was no clear slowdown for the customers" : `it is not known what the customers felt: ${peak.why}`}`;
     return sentences(atPeak, [
       recovery(d, rec, normal),
-      ...(peak && isBad(peak) ? about(d, peak) : top ? [NOT_ESTABLISHED] : []),
+      ...(peak && isBad(peak) ? about(d, peak) : top ? [NOT_ESTABLISHED, serverFacts(top.stuck)] : []),
       ...others.map((r) => `also in ${text(r)}: ${problem(r)}`),
       ...crossed.filter((c) => c !== top || (peak && isBad(peak))).map((c) => `${c.where} ${c.what}`),
       ...unknown(d, rs.filter((r) => r !== peak && r !== rec && worthNaming(r))),
@@ -165,7 +168,7 @@ function phaseStatement(d: ReportData): string {
   }
   const rest = between ? worst : worst.slice(1);
   return sentences(between ? `The clearest problem was ${between.where}: ${between.what}` : `The clearest problem was in ${text(worst[0])}: ${problem(worst[0])}`, [
-    ...(between ? [NOT_ESTABLISHED] : about(d, worst[0])),
+    ...(between ? [NOT_ESTABLISHED, serverFacts(between.stuck)] : about(d, worst[0])),
     rest.length > 0 && `also ${rest.map((r) => `${r.state === "failed" ? "customers who could not finish" : "slower"} in ${text(r)}`).join(", ")}`,
     ...crossed.filter((c) => c !== between).map((c) => `${c.where} ${c.what}`),
     ...open,
@@ -187,7 +190,46 @@ function recovery(d: ReportData, rec: PhaseResult | undefined, normal: PhaseResu
   return rec.why ? notKnown(rec.why) : `in ${name} it was back to normal (as before the spike, though slower than without load)`;
 }
 
-export function customerStatement(d: ReportData): string {
+export interface SlowStep {
+  id: string;
+  /** The step opens a page: another limit, and the browser's part is mostly loading. */
+  page: boolean;
+  /** Median, or the least it can have been when `exact` is false. */
+  ms: number;
+  exact: boolean;
+  samples: number;
+  limit_ms: number;
+  /** The one part that took at least PART_MIN_PERCENT of the time, or null. */
+  mostly: string | null;
+}
+
+/** Measured steps whose median WITHOUT load is over the limit of the profile, slowest first. Not on a machine that was too busy. */
+export function slowWithoutLoad(d: ReportData): SlowStep[] {
+  const base = d.baseline?.list ?? [];
+  if (busyInBaseline(d)) return [];
+  const limits = { ...SLOW_WITHOUT_LOAD, ...d.profile?.browser_observation?.slow_without_load };
+  const steps = base.flatMap((o) => o.steps ?? []).filter((s) => s.kind === "measured");
+  return [...new Set(steps.map((s) => s.id))].flatMap((id): SlowStep[] => {
+    const own = steps.filter((s) => s.id === id), page = own.some((s) => s.nav), side = manySide(own, secs);
+    const ms = side.ms ?? side.least_ms, limit_ms = (page ? limits.page_seconds : limits.step_seconds) * 1000;
+    if (ms === undefined || ms <= limit_ms) return [];
+    const part = side.parts && side.ms !== null ? mainPart(side.parts, side.ms)?.[0] : undefined;
+    return [{ id, page, ms, exact: side.ms !== null, samples: side.samples, limit_ms, mostly: page && part === PART_NAMES[2][1] ? "loading the page and other browser work" : (part ?? null) }];
+  }).sort((a, b) => b.ms - a.ms);
+}
+
+const MAX_SLOW = 3;
+/** Kept apart from the result under load: these steps are slow with nobody else on the system. */
+function slowNote(d: ReportData): string {
+  const all = slowWithoutLoad(d), more = all.length - MAX_SLOW;
+  if (!all.length) return "";
+  const one = (s: SlowStep) => `${human(s.id)}, ${s.exact ? "" : "at least "}${secs(s.ms)}${s.samples === 1 ? " (single sample)" : ""}${s.mostly ? `, mostly in ${s.mostly}` : ""}`;
+  return `Also slow without load: ${all.slice(0, MAX_SLOW).map(one).join("; ")}${more > 0 ? `; ${more} more in technical.html` : ""}.`;
+}
+
+export const customerStatement = (d: ReportData): string => [loadStatement(d), slowNote(d)].filter(Boolean).join(" ");
+
+function loadStatement(d: ReportData): string {
   if (d.browser_users?.phase_machines) return phaseStatement(d);
   const all = d.observations.list;
 
@@ -197,16 +239,20 @@ export function customerStatement(d: ReportData): string {
     const s = stuck[0];
     const what = stuckText(s);
     const before = (d.baseline?.list ?? []).some((o) => stuckAt(o)?.id === s.id);
+    // One Chrome journey is told about at a time; with several browser users, all of them.
+    const facts = serverFacts(all.filter((o) => !ranOutsideLoad(o) && stuckAt(o)).slice(0, d.browser_users ? undefined : 1));
     if (d.browser_users) {
       const c = stuckCustomers(inLoadJourneys(d))!;
       const at = [...new Set(stuck.flatMap(phasesOf))];
       return sentences(`${c.stuck} of ${c.of} customer${c.of === 1 ? "" : "s"} could not finish: ${c.what} ${at.length ? `during load (${places(at)})` : "after the load had ended"}`, [
         `cause not established${before ? `, and ${human(s.id)} fails without load too` : ""}`,
+        facts,
         busyInLoad(d) && "the load machine was too busy, so the time limit may have been missed because of it",
       ]);
     }
     return sentences(`The customer could not finish: ${what} ${phasesOf(s).length ? `during load (${places(phasesOf(s))})` : "after the load had ended"}`, [
       `cause not established${before ? ", and this step fails without load too" : ""}`,
+      facts,
       stuck.length > 1 && `${stuck.length} of ${all.length} Chrome journeys got stuck`,
     ]);
   }

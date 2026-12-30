@@ -4,6 +4,7 @@ import { formatDuration } from "../util/duration.js";
 import { finalVerdict, finished, ranOutsideLoad, resultText, type ReportData } from "./summarize.js";
 import { latencies, renderSummaryHtml, splitCells, callCells, hasBackground, hasSplit, hasRange, BACKGROUND_NOTE, SPLIT_HEAD, STEP_HEAD, SPLIT_NOTE, CALLS_NOTE, RANGE_NOTE } from "./summary.js";
 import { measuredText, stepTime } from "../chrome/duration.js";
+import { serverText } from "../chrome/split.js";
 import { BASELINE_HEAD, baselineCells, baselineGroups, baselineNotes, takenAt } from "./baseline.js";
 import { browserUserNotes, firstVisitTexts, machineText, stepRows, visitorText, vitalsText } from "./browser.js";
 import { PHASE_HEAD, PHASE_NOTE, phaseRows } from "./phases.js";
@@ -135,7 +136,7 @@ export function renderMarkdown(d: ReportData): string {
         `**${o.obs_id} steps**\n\n` +
         table(
           ["#", "Step", "Kind", "Started in", "Ended in", "Duration", ...(hasSplit(o.steps) ? [...SPLIT_HEAD, "Calls (app + third party)", "Slowest call"] : []), "Result", "Evidence"],
-          o.steps.map((s, i) => [i + 1, s.id, s.kind, s.start_phase, s.end_phase, stepTime(s, (ms) => `${ms}ms`), ...(hasSplit(o.steps) ? [...splitCells(s), ...callCells(s)] : []), s.result === "ok" ? "ok" : `**${s.result}**`, (s.error ?? s.evidence ?? "").slice(0, 160)]),
+          o.steps.map((s, i) => [i + 1, s.id, s.kind, s.start_phase, s.end_phase, stepTime(s, (ms) => `${ms}ms`), ...(hasSplit(o.steps) ? [...splitCells(s), ...callCells(s)] : []), s.result === "ok" ? "ok" : `**${s.result}**`, [(s.error ?? s.evidence ?? "").slice(0, 160), serverText(s.server)].filter(Boolean).join("; ")]),
         ) +
         (hasSplit(o.steps) ? `\n\n_${SPLIT_NOTE} ${CALLS_NOTE}_` : "") +
         (hasRange(o.steps) ? `\n\n_${RANGE_NOTE}_` : "") +

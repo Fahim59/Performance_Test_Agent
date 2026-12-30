@@ -3,6 +3,7 @@ import { MIN_BASELINE, MIN_LOAD, everyPhase } from "../browser/pace.js";
 import { BUSY_AVG_PERCENT, BUSY_PEAK_PERCENT, BUSY_PEAK_SHARE, tooBusy, type Machine } from "../browser/machine.js";
 import { sizeText, type BrowserUsersResult, type FirstVisit } from "../browser/users.js";
 import { baselineId } from "../baseline.js";
+import { serverText } from "../chrome/split.js";
 import { paths, readJson } from "../util/paths.js";
 import { manySide, median, type Side } from "./baseline.js";
 import { finished, phasesOf, ranOutsideLoad, stuckAt, type Observation, type ObservationStep, type ReportData } from "./summarize.js";
@@ -106,6 +107,21 @@ export function stuckCustomers(list: Observation[]): { stuck: number; of: number
   for (const s of steps) count.set(stuckText(s), (count.get(stuckText(s)) ?? 0) + 1);
   const what = [...count].sort((a, b) => b[1] - a[1]);
   return { stuck: steps.length, of: list.filter((o) => o.failure_cause !== "tooling" || finished(o)).length, what: what.map(([t, n]) => (what.length > 1 ? `${t} (${n})` : t)).join("; "), first: steps[0] };
+}
+
+/**
+ * What is known about the server while these customers got stuck, or null (also for runs from before it was recorded). The
+ * most common answers first; when the customers got stuck in different steps, with the name of the step.
+ */
+export function serverFacts(stuck: Observation[]): string | null {
+  const steps = stuck.flatMap((o) => stuckAt(o) ?? []), named = new Set(steps.map((s) => s.id)).size > 1;
+  const count = new Map<string, number>();
+  for (const s of steps) { const t = serverText(s.server); if (t) { const k = named ? `${human(s.id)}: ${t}` : t; count.set(k, (count.get(k) ?? 0) + 1); } }
+  const all = [...count].sort((a, b) => b[1] - a[1]), shown = all.slice(0, 2);
+  if (!all.length) return null;
+  if (all.length === 1 && all[0][1] === steps.length) return all[0][0];
+  const left = steps.length - shown.reduce((a, [, n]) => a + n, 0);
+  return [...shown.map(([t, n]) => `for ${n} of ${steps.length} stuck customers: ${t}`), ...(left ? [`for ${left} more, see technical.html`] : [])].join("; ");
 }
 
 /** On a machine that was too busy, a step that only took too long may be the machine's fault. An error of the app is not. */

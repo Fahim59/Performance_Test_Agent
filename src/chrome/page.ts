@@ -1,4 +1,4 @@
-import { CALLS_KEY, splitJs } from "./split.js";
+import { CALLS_KEY, MAX_ITEM_CHARS, splitJs } from "./split.js";
 
 /**
  * The shared page script: how to act, wait, time a step and record it. It is put in the page once per document, and each
@@ -9,7 +9,7 @@ import { CALLS_KEY, splitJs } from "./split.js";
 export const PAGE_PROPERTY = "__perfTestObserver";
 
 /** sessionStorage keys (site origin) shared by all steps of one journey. */
-export const KEY = { obs: "perf_obs", abort: "perf_abort", clickErr: "perf_click_err", uid: "perf_uid", calls: CALLS_KEY };
+export const KEY = { obs: "perf_obs", abort: "perf_abort", clickErr: "perf_click_err", clickAt: "perf_click_at", uid: "perf_uid", calls: CALLS_KEY };
 
 const q = (s: string) => JSON.stringify(s);
 
@@ -147,12 +147,14 @@ const type = ([sel, value]) => { const el = need('input', sel), v = fill(value),
   return format ? holds(sel, (e) => e.value === v ? null : sel + ' did not keep ' + JSON.stringify(v) + ': it holds ' + JSON.stringify(e.value)) : null; };
 ${Object.entries(ACTIONS).filter(([a]) => actions.includes(a)).map(([, code]) => code).join("\n")}
 // The click, or the Enter, of a step that opens a new document; that step reads its error there.
-const navClick = (c) => { const S = sessionStorage; if (S.getItem(${q(KEY.abort)})) return 'skipped';
+const navClick = (c) => { const S = sessionStorage; if (S.getItem(${q(KEY.abort)})) return 'skipped'; S.setItem(${q(KEY.clickAt)}, Date.now());
   try { if (c[2]) enter(c[0]); else click(c); } catch (e) { S.setItem(${q(KEY.clickErr)}, String(e && e.message || e)); } return Date.now(); };
 // One step: skip if the journey already failed, act, wait for the expected result, store the step record.
 const step = async (o) => {
 const S = sessionStorage;
 const rec = (r) => { for (const [k, n] of [['error', 200], ['evidence', 200], ['capture', 200], ['business_result', 300]]) if (typeof r[k] === 'string') r[k] = redact(r[k]).slice(0, n);
+  // The browser tool cuts an output at about 1000 characters: the page text gives way.
+  while (r.server && r.evidence && JSON.stringify(r).length > ${MAX_ITEM_CHARS}) r.evidence = r.evidence.slice(0, -10);
   const a = JSON.parse(S.getItem(${q(KEY.obs)}) || '[]'); a.push(r); S.setItem(${q(KEY.obs)}, JSON.stringify(a)); return JSON.stringify(r); };
 const meta = { n: o.n, id: o.id, kind: o.kind };
 if (S.getItem(${q(KEY.abort)})) return rec({ ...meta, result: 'not_run' });
@@ -192,6 +194,9 @@ const r = { ...meta, started_at_ms: Math.round(t0), ended_at_ms: tEnd, ...(range
 const text = async (f) => { try { return String(await f()); } catch (e) { return null; } };
 if (o.capture && found) r.capture = await text(o.capture);
 if (o.success) { r.success = found; if (found && o.success.capture) r.business_result = await text(o.success.capture); }
+// From the click on, also when it opened a new page. In a new page the script comes late and cannot see an older open call.
+const since = o.clicked && Number(S.getItem(${q(KEY.clickAt)})) || t0;
+if (!found && !actionError) r.server = server(since, tEnd, o.nav && performance.timeOrigin >= since - 2);
 if (!found) r.evidence = (document.body?.innerText || '').replace(/\\s+/g, ' ').slice(0, 300);
 if (opened) r.nav = { ttfb_ms: Math.round(opened.responseStart), first_paint_ms: firstPaint, dom_ms: Math.round(opened.domContentLoadedEventEnd), load_ms: Math.round(opened.loadEventEnd) };
 const drawnAfter = await drawn(), states = o.nav ? [drawnAfter] : [drawnBefore, drawnAfter];

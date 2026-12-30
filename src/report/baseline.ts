@@ -34,6 +34,8 @@ export interface Side {
   why?: "range" | "background" | "failed" | "not run";
   /** Several journeys (k6 browser users) only. */
   slowest_ms?: number | null;
+  /** Several journeys, and the median is only known as a range: it was at least this. */
+  least_ms?: number;
 }
 
 export interface BaselineRow {
@@ -106,7 +108,7 @@ export function manySide(steps: ObservationStep[], fmt: Fmt): Side {
   const more = [failed ? `${failed} more failed` : "", hidden ? `${hidden} more in the background` : ""].filter(Boolean).map((t) => `, ${t}`).join("");
   const text = `${between(least, most)} (${good.length === 1 ? "single sample" : `slowest ${between(Math.max(...low), Math.max(...high))}, ${good.length} journeys`}${more})`;
   const slowest_ms = Math.max(...low) === Math.max(...high) ? Math.max(...low) : null;
-  if (least !== most) return { ...none, text, app: "unknown", why: "range", slowest_ms };
+  if (least !== most) return { ...none, text, app: "unknown", why: "range", slowest_ms, least_ms: least };
   const mid = middle([...good].sort((a, b) => leastMs(a) - leastMs(b)));
   const parts = mid.some((s) => stepRange(s) || s.app_api_ms === undefined) ? null : { app: mean(mid.map((s) => s.app_api_ms!)), third: mean(mid.map((s) => s.third_party_ms!)), other: mean(mid.map((s) => s.other_ms!)) };
   return { ms: least, text, app: !parts ? "unknown" : least < MIN_SPLIT_MS ? "too short" : fmt(parts.app), samples: good.length, parts, slowest_ms };

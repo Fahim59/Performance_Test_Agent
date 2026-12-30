@@ -37,7 +37,7 @@ import { observationSentence, renderMarkdown } from "../src/report/render.js";
 import { phaseResults, phaseRows } from "../src/report/phases.js";
 import { k6Available, parseLogLine, startK6, stopK6, freePort } from "../src/run/k6.js";
 import { buildChromePlan } from "../src/chrome/plan.js";
-import { appHosts } from "../src/chrome/split.js";
+import { appHosts, serverText } from "../src/chrome/split.js";
 import { PAGE_PROPERTY, installJs } from "../src/chrome/page.js";
 import { estimateChromeTime, fitProblems } from "../src/chrome/fit.js";
 import { boundRanges, measuredTime, stepRange, stepTime } from "../src/chrome/duration.js";
@@ -139,7 +139,7 @@ describe("defaults", () => {
     const p = parse("test_type: load\njourney: demo\nenvironment: env\nload: { journeys_per_minute: 10, duration: 1m }\nthresholds: { response_time: { p95_ms: 800 }, business_success_rate_percent: 99 }");
     expect(p.load_tolerance).toEqual({ min_achieved_percent: 90, max_dropped_percent: 5 });
     expect(p.virtual_users).toEqual({ expected_journey_seconds: 5 });
-    expect(p.browser_observation).toEqual({ enabled: true, driver: "claude_in_chrome", browser_users: 3, journeys_per_phase: 1, baseline_journeys: 1, max_wait_for_result: 30, max_steps: 20, settle: 30 });
+    expect(p.browser_observation).toEqual({ enabled: true, driver: "claude_in_chrome", browser_users: 3, journeys_per_phase: 1, baseline_journeys: 1, max_wait_for_result: 30, max_steps: 20, settle: 30, slow_without_load: { step_seconds: 1, page_seconds: 2.5 } });
     expect(p.live_summary_every).toBe(30);
     const e = Environment.parse({ name: "e", base_url: "https://x.test", max_journeys_per_minute: 1 });
     expect(e.health_check).toEqual([{ path: "/", expect_status: 200, timeout_seconds: 10 }]);
@@ -946,6 +946,62 @@ describe("API and browser time per step", () => {
     const old = assembleObservation({ obs_id: "o", outputs: [JSON.stringify({ id: "x", result: "ok", duration_ms: 900 }), '{"splits":[["x",800,0,100,2,0,"/orders",773,1]]}'] }, undefined).steps[0];
     expect(callCells(old)).toEqual(["2 + 0", "/orders 773 ms (app)"]);
   });
+  // ---- what the server did while a step waited in vain
+  type Show = (t: string) => void;
+  /** A fetch that Chrome does not list; `r` is its answer, an Error its failure. */
+  const raw = (url: string, r: object | Error, ms = 20, method = "GET") => { const g = globalThis as any; g.__raw = new Promise((ok, no) => setTimeout(() => (r instanceof Error ? no(r) : ok(r)), ms)); void g.fetch({ url, method }, "raw").catch(() => {}); };
+  const stuckOn = async (act: (call: any, show: Show) => void) => { const [s] = await run({ a: act }); expect(s.result).toBe("timeout"); return serverText(s.server); };
+  it("stuck step: the call answered, with an error, never finished, or there was none", async () => {
+    expect(await stuckOn(() => raw(`${APP}/api/items?token=abc`, { status: 200, bodyUsed: false }))).toBe("GET /api/items answered with HTTP 200, but the page did not show the result");
+    expect(await stuckOn(() => raw(`${APP}/api/items/77`, { status: 422, bodyUsed: false }, 20, "post"))).toBe("POST /api/items/:id answered with HTTP 422");
+    expect(await stuckOn((call) => void call(`${APP}/api/items`, null))).toBe("GET /api/items never finished: there was no answer when the time was over");
+    expect(await stuckOn(() => {})).toBe("no API call was seen in this step");
+  }, 40_000);
+  it("stuck step: an answer without its end, a broken connection and a last-moment answer are not called normal", async () => {
+    expect(await stuckOn(() => raw(`${APP}/list`, { status: 200, bodyUsed: true }))).toBe("GET /list began to answer with HTTP 200, but the answer never finished");
+    expect(await stuckOn(() => raw(`${APP}/list`, new TypeError("Failed to fetch")))).toBe("GET /list ended without an answer the page could read (connection failed, cancelled or blocked by the browser)");
+    expect(await stuckOn(() => raw(`${APP}/list`, { status: 200, bodyUsed: false }, 850))).toContain("answered with HTTP 200 only just before the time limit");
+  }, 40_000);
+  it("stuck step: several calls. All fine: said for all. Otherwise it is not clear which one matters", async () => {
+    const ok = { status: 200, bodyUsed: false };
+    expect(await stuckOn(() => { raw(`${APP}/save`, ok, 20, "POST"); setTimeout(() => raw(`${APP}/list`, ok), 60); })).toBe("all 2 app API calls answered without an HTTP error (the last: GET /list, HTTP 200), but the page did not show the result");
+    expect(await stuckOn(() => { raw(`${APP}/save`, { status: 500, bodyUsed: false }, 20, "POST"); setTimeout(() => raw(`${APP}/list`, ok), 60); })).toBe("2 API calls ran and it is not clear which one matters: the last, GET /list, answered with HTTP 200; before it, POST /save answered with HTTP 500");
+    // A third-party call counts only when it went wrong, or when the app made none.
+    expect(await stuckOn(() => { raw(`${APP}/save`, ok); setTimeout(() => raw(`${THIRD}/track`, ok), 60); })).toMatch(/^GET \/save answered with HTTP 200/);
+    expect(await stuckOn((call) => { raw(`${APP}/save`, ok); setTimeout(() => void call(`${THIRD}/geo`, null), 60); })).toMatch(/^2 API calls ran and it is not clear.*GET \/geo \(third party\), never finished/);
+    expect(await stuckOn(() => raw(`${THIRD}/geo`, ok))).toMatch(/^GET \/geo \(third party\) answered with HTTP 200/);
+  }, 40_000);
+  it("stuck step: a call of the step before counts only while it was still open, and says so", async () => {
+    const [, b] = await run({ a: (_, show) => { raw(`${APP}/first`, { status: 500, bodyUsed: false }); setTimeout(() => show("a-done"), 150); }, b: () => {} });
+    expect(serverText(b.server)).toBe("no API call was seen in this step");
+    const [, d] = await run({ a: (call, show) => { void call(`${APP}/first`, null); show("a-done"); }, b: () => {} });
+    expect(serverText(d.server)).toBe("GET /first (begun in an earlier step) never finished: there was no answer when the time was over");
+  }, 40_000);
+  it("stuck step: an app with a fetch of its own may hide an open call, and that is said", async () => {
+    const at = performance, late = (name: string) => () => setTimeout(() => (globalThis as any).performance.getEntriesByType("resource").push({ initiatorType: "fetch", name, startTime: at.now(), duration: 5, responseStatus: 200 }), 30);
+    expect(await stuckOn(late(`${APP}/own`))).toBe("/own answered with HTTP 200, but the page did not show the result; whether another call was still open is not known");
+  }, 20_000);
+  it("stuck step: no id, token, e-mail or query in the path; a step that worked or could not act has no such fact", async () => {
+    const path = async (p: string) => /GET (\S+)/.exec((await stuckOn(() => raw(`${APP}${p}`, { status: 200, bodyUsed: false })))!)![1];
+    expect(await path("/users/a@b.co/reset-password/AbCdEfGh?code=xyz#frag")).toBe("/users/:id/reset-password/:id");
+    expect(await path("/files/aBcDeFgHiJkLmN/orderStatusHistory")).toBe("/files/:id/orderStatusHistory");
+    expect(await path("/users/john.doe/orders/ABCDEFGHJK")).toBe("/users/:id/orders/:id");
+    expect(await path("/share/abcdef/kdjfhgkdjfhg/data.json")).toBe("/share/:id/:id/data.json");
+    const [ok] = await run({ a: (_, show) => show("a-done") });
+    expect(ok.server).toBeUndefined();
+  }, 40_000);
+  it("stuck step: a long page text gives way, so the output is not cut", async () => {
+    const [s] = await run({ a: (_, show) => { show("\"long\" ".repeat(80)); raw(`${APP}/${"segment/".repeat(9)}`, { status: 500, bodyUsed: false }); raw(`${APP}/${"another/".repeat(9)}`, { status: 500, bodyUsed: false }); } });
+    expect(serverText(s.server)).toContain("not clear which one matters"); // runChunks checks the length
+    expect(s.evidence.length).toBeGreaterThan(50);
+  }, 20_000);
+  it("a record that is not as expected, or has none, gives no fact", () => {
+    for (const v of [undefined, null, "x", {}, { n: 1 }, { n: 1, calls: [] }, { n: 1, calls: [["GET"]] }]) expect(serverText(v)).toBeNull();
+    expect(serverText({ n: 1, bad: 1, calls: [["<b>", "/a?token=1", 1, "a", 500, 0, 0]] })).toBe("(path left out) answered with HTTP 500");
+    expect(serverText({ n: 0, blind: 1, calls: [] })).toBe("no finished API call was seen; whether one was still open is not known");
+    expect(serverText({ why: "page" })).toContain("did not open in that time");
+    expect(serverText({ why: "frozen" })).toContain("not known what the server answered");
+  });
   it("names no cause for a step under 100 ms", () => {
     const s: any = { duration_ms: 99, app_api_ms: 99, third_party_ms: 0, other_ms: 0, app_calls: 7, third_party_calls: 0, carried_calls: 7, slowest_call: { path: "/x", ms: 1257, party: "app", method: "GET", in_step_ms: 99, carried: true } };
     expect(splitCells(s)).toEqual(["-", "-", "too short"]);
@@ -1490,7 +1546,7 @@ describe("customer statement at the top of the report", () => {
     ({ run_id: "none", observed_journey: "j", observations: { list: load, skipped: [], planned_phases: ["steady"] }, baseline: base && { taken_at: null, problem: null, incomplete: null, list: base.map((s) => obs(s, "baseline")) }, verdict_proposal: { verdict, reasons: [] }, ...x }) as any;
   const say = (...a: Parameters<typeof data>) => {
     const t = customerStatement(data(...a));
-    expect(t.replace(/\d\.\d/g, "").match(/\./g)!.length).toBeLessThanOrEqual(2); // at most two sentences
+    expect(t.replace(/ Also slow without load: .*$/, "").replace(/\d\.\d/g, "").match(/\./g)!.length).toBeLessThanOrEqual(2); // at most two sentences
     expect(t).not.toMatch(/load caused|caused by|because of the load|fault/i);
     return t;
   };
@@ -1542,7 +1598,7 @@ describe("customer statement at the top of the report", () => {
     expect(say([[st("open", 5000), st("save", 500), st("list", 100, 0, 0, { kind: "setup" })]], [obs([st("open", 5400), st("save", 850), st("list", 9000, 0, 0, { kind: "setup" })])])).toMatch(/^Save was slower/);
   });
   it("5. names a part only when its growth is at least the limit, never from one run's time alone", () => {
-    const part = (b: S, l: S) => say([[b]], [obs([l])], "FAIL").split(". ").slice(1).join(". ");
+    const part = (b: S, l: S) => say([[b]], [obs([l])], "FAIL").replace(/ Also slow without load: .*$/, "").split(". ").slice(1).join(". ");
     // Almost all of the time is app API in both, but what grew is the browser part.
     expect(part(st("s", 3000, 0, 100), st("s", 3000, 0, 900))).toBe("The extra time went mainly to the browser and other work (+0.8 s).");
     expect(part(st("s", 0, 100, 100), st("s", 0, 900, 100))).toContain("third-party services (+0.8 s)");
@@ -2735,6 +2791,78 @@ describe("k6 browser users", () => {
     expect(customerStatement(d)).toBe("1 of 15 customers could not finish: Save Order did not show its result within 30 s during load (Steady). Cause not established.");
     expect(customerStatement(data([obs(1, [STUCK]), obs(2, [st("open", 5, { result: "failed", error: "x" })]), obs(3, [STUCK])]))).toContain("3 of 3 customers could not finish: Save Order did not show its result within 30 s (2); Open failed (1)");
   });
+  const fact = (status: number, path = "/api/items") => ({ n: 1, bad: status < 400 ? 0 : 1, blind: 0, calls: [["GET", path, 1, "a", status, 0, 0]] });
+  it("a stuck customer: what the server did is a fact after \"cause not established\", and changes no verdict", () => {
+    const list = (server?: object, k = 1) => [...many(6, 400), ...Array.from({ length: k }, (_, i) => obs(20 + i, [{ ...STUCK, ...(server ? { server } : {}) }]))];
+    expect(customerStatement(data(list(fact(200)), many(3, 400)))).toBe("1 of 7 customers could not finish: Save Order did not show its result within 30 s during load (Steady). Cause not established; GET /api/items answered with HTTP 200, but the page did not show the result.");
+    for (const bu of [{}, { machine: M(92) }]) expect(data(list(fact(500)), [], bu).verdict_proposal).toEqual(data(list(), [], bu).verdict_proposal);
+    const two = customerStatement(data([...list(fact(200), 2), obs(30, [{ ...STUCK, server: fact(404) }])]));
+    expect(two).toContain("for 2 of 3 stuck customers: GET /api/items answered with HTTP 200, but the page did not show the result; for 1 of 3 stuck customers: GET /api/items answered with HTTP 404");
+    const other = customerStatement(data([obs(1, [{ ...STUCK, server: fact(404) }]), obs(2, [{ ...STUCK, id: "open", server: fact(503) }])]));
+    expect(other).toContain("Save Order: GET /api/items answered with HTTP 404; for 1 of 2 stuck customers: Open: GET /api/items answered with HTTP 503");
+  });
+  it("a stuck customer in a phase: the fact stands with that phase, also between two phases", () => {
+    const ps = steps(five(400), five(400), five(400));
+    ps[4].stuck = [{ ...STUCK, server: fact(502) }];
+    expect(say(phased("stress", ps))).toContain("cause not established; GET /api/items answered with HTTP 502");
+    const across = phased("stress", steps(five(400), five(400), five(400)), { extra: [obs(98, [{ ...STUCK, server: fact(503), ...over("step_2", "ramp_to_step_3", "step_3") }])] });
+    expect(say(across)).toContain("cause not established; GET /api/items answered with HTTP 503");
+    const later = steps(five(400), five(1900), five(400));
+    later[4].stuck = [{ ...STUCK, server: fact(504) }];
+    expect(say(phased("stress", later))).toContain("GET /api/items answered with HTTP 504");
+    expect(say(phased("custom", [{ name: "a", to: 5, ms: five(400), stuck: [{ ...STUCK, server: fact(505) }] }]))).toContain("GET /api/items answered with HTTP 505");
+    expect(say(phased("spike", spike({ ms: five(400) } as P, { ms: five(400), stuck: [{ ...STUCK, server: fact(506) }] } as any, { ms: five(400) } as P)))).toContain("GET /api/items answered with HTTP 506");
+  });
+  it("slow without load: from the median over the limit, for a page another limit, never on a busy machine, no change of the verdict", () => {
+    const note = (d: ReportData) => /Also slow without load: .*$/.exec(customerStatement(d))?.[0];
+    const run = (base: S[][], x: S = {}, bu: S = {}) => Object.assign(data(many(5, 400), base.map((s, i) => obs(i + 1, s)), bu), x);
+    const three = (ms: number, x: S = {}) => [0, 1, 2].map((i) => [st("save_order", ms + i, x)]);
+    expect(note(run(three(999)))).toBeUndefined(); // median 1000: not over
+    expect(note(run(three(1000)))).toBe("Also slow without load: Save Order, 1 s, mostly in the app API.");
+    const page = { nav: { ttfb_ms: 5, first_paint_ms: 9 }, app_api_ms: 100, other_ms: 2900 };
+    expect(note(run(three(2400, page)))).toBeUndefined();
+    expect(note(run(three(3000, page)))).toBe("Also slow without load: Save Order, 3 s, mostly in loading the page and other browser work.");
+    // No part has 60%, or the split is not known: no place is named. One slow journey of three is no median.
+    expect(note(run(three(2200, { app_api_ms: 1100, third_party_ms: 1100, other_ms: 0 })))).toBe("Also slow without load: Save Order, 2.2 s.");
+    expect(note(run(three(2200, { app_api_ms: undefined, split_unknown: "x" })))).toBe("Also slow without load: Save Order, 2.2 s.");
+    expect(note(run([[st("save_order", 400)], [st("save_order", 400)], [st("save_order", 9000)]]))).toBeUndefined();
+    expect(note(run([[st("save_order", 2200, { app_api_ms: 0, third_party_ms: 2200, other_ms: 0 })]]))).toBe("Also slow without load: Save Order, 2.2 s (single sample), mostly in third-party services.");
+    // A range counts only when even its lower end is over the limit. Setup steps and hidden tabs never count.
+    const range = (a: number, b: number) => ({ duration_ms: null, duration_range_ms: [a, b], t_end_source: "late", app_api_ms: undefined, split_unknown: "x" });
+    expect(note(run(three(1, range(900, 5000))))).toBeUndefined();
+    expect(note(run(three(1, range(1500, 5000))))).toBe("Also slow without load: Save Order, at least 1.5 s.");
+    for (const x of [{ kind: "setup" }, { tab_visible: false }]) expect(note(run(three(2200, x)))).toBeUndefined();
+    expect(note(run(three(2200), {}, { baseline: { machine: M(92), web_vitals: {} } }))).toBeUndefined();
+    expect(note(run([]))).toBeUndefined();
+    // The limits of the profile.
+    const limits = (step_seconds: number, page_seconds: number) => ({ profile: { thresholds: {}, load: { mode: "rate" }, browser_observation: { slow_without_load: { step_seconds, page_seconds } } } });
+    expect(note(run(three(2200), limits(3, 2.5)))).toBeUndefined();
+    expect(note(run(three(400), limits(0.3, 2.5)))).toContain("Save Order, 0.4 s");
+    expect(run(three(5000)).verdict_proposal).toEqual(run(three(5)).verdict_proposal);
+  });
+  it("slow without load and slower under load are said apart; three steps at the top, all in technical.html", () => {
+    const d = data(many(5, 3400), many(3, 2200));
+    expect(customerStatement(d)).toMatch(/^Save Order was slower during load: .* 2\.2 s without load .*\. Also slow without load: Save Order, 2\.2 s, mostly in the app API\.$/);
+    const wide = (ms: number) => [0, 1, 2].map((i) => obs(i + 1, ["a", "b", "c", "d", "e"].map((id, k) => st(id, ms + k * 100))));
+    const five5 = data([...wide(2000), ...wide(2000)], wide(2000));
+    expect(customerStatement(five5)).toContain("Also slow without load: E, 2.4 s, mostly in the app API; D, 2.3 s, mostly in the app API; C, 2.2 s, mostly in the app API; 2 more in technical.html.");
+    const full = (x: ReportData) => renderTechnicalHtml(Object.assign(x, { journey: "bu", test_type: "load", environment: "e", base_url: "", load_model: "x", per_journey: [], timeseries: [], overall: { iterations: 1, business_success_rate: 1, http_error_rate: 0, p95_ms: 1, p99_ms: 1, avg_ms: 1 }, duration_s: 60, t0: null, thresholds: [] }));
+    const table = full(five5).split("<h3>Slow without load</h3>")[1];
+    for (const id of ["a", "b", "c", "d", "e"]) expect(table).toContain(`<code>${id}</code>`);
+    expect(table).toContain("2000 ms (median of 3 journeys)");
+    expect(full(data(many(5, 400), many(3, 400)))).not.toContain("low without load</h3>");
+  });
+  it("slow_without_load: 1 s and 2.5 s unless the profile says otherwise", () => {
+    const p = (bo: string) => validateYamlText(`test_type: load\njourney: demo\nenvironment: env\nload: { journeys_per_minute: 10, duration: 5m }\nbrowser_observation: ${bo}\nthresholds: { response_time: { p95_ms: 800 }, business_success_rate_percent: 99 }`, Profile) as any;
+    expect(p("{ enabled: true }").value.browser_observation.slow_without_load).toEqual({ step_seconds: 1, page_seconds: 2.5 });
+    expect(p("{ slow_without_load: { step_seconds: 3 } }").value.browser_observation.slow_without_load).toEqual({ step_seconds: 3, page_seconds: 2.5 });
+    expect(p("{ slow_without_load: { step_seconds: 0 } }").ok).toBe(false);
+  });
+  it("a page that did not open or froze says so instead of naming calls", async () => {
+    const late = await go([{ id: "a", url: "https://x.test/" }], { goto: never });
+    expect(serverText(late.out[0].server)).toContain("the page itself did not open");
+    expect(serverText((await go([{ id: "a" }], { evaluate: never })).out[0].server)).toContain("stopped responding");
+  });
   it("a crashed browser is never a PASS and never a FAIL by itself: INCONCLUSIVE", () => {
     const some = data([...many(4, 400), obs(5, [], GONE)], many(3, 400));
     expect(some.verdict_proposal.verdict).toBe("INCONCLUSIVE");
@@ -3141,8 +3269,8 @@ const FAILS: [ReturnType<typeof T>, string][] = [
 ];
 describe.skipIf(!k6Available().ok)("form controls in a real k6 browser", () => {
   const CONTROLS_S = 90;
-  const run = async (plans: (base: string) => object[]): Promise<any[]> => {
-    const web = createServer((_, r) => r.writeHead(200, { "content-type": "text/html" }).end(readFileSync("test/fixtures/controls.html")));
+  const run = async (plans: (base: string) => object[], serve?: Parameters<typeof createServer>[1]): Promise<any[]> => {
+    const web = createServer(serve ?? ((_, r) => r.writeHead(200, { "content-type": "text/html" }).end(readFileSync("test/fixtures/controls.html"))));
     await new Promise<void>((r) => web.listen(0, "127.0.0.1", r));
     const dir = mkdtempSync(join(tmpdir(), "perf-controls-"));
     try {
@@ -3157,6 +3285,7 @@ describe.skipIf(!k6Available().ok)("form controls in a real k6 browser", () => {
       if (!recs.length) throw new Error(log.slice(0, 2000));
       return recs;
     } finally {
+      web.closeAllConnections();
       web.close();
       rmSync(dir, { recursive: true, force: true });
     }
@@ -3164,6 +3293,32 @@ describe.skipIf(!k6Available().ok)("form controls in a real k6 browser", () => {
   it("each supported control takes its value and the page notices", async () => {
     const recs = await run((base) => [controls(WORKS, base)]);
     expect(recs.filter((r) => r.id).map((r) => [r.id, r.result, r.error])).toEqual(WORKS.map((s) => [s.id, "ok", null]));
+  }, CONTROLS_S * 1000);
+  it("a step that waits in vain says what the server did, for fetch, XHR and a click that opens a page", async () => {
+    const button = (id: string, js: string) => `<button id="${id}" onclick="${js}">${id}</button>`;
+    const xhr = (url: string) => `const x = new XMLHttpRequest(); x.open('POST', '${url}'); x.send('{}')`;
+    const page = `<h1>stuck</h1>${button("good", "fetch('/api/good?q=1').then((r) => r.json())")}${button("error", xhr("/api/bad/42"))}${button("hang", "fetch('/api/hang')")}${button("hang_xhr", xhr("/api/hang"))}${button("cut", "fetch('/api/cut')")}${button("twin", "fetch('/api/twin'); fetch('/api/twin')")}${button("reused", "const x = new XMLHttpRequest(); x.open('GET', '/api/good'); x.onloadend = () => { x.onloadend = null; x.open('GET', '/api/bad'); x.send(); }; x.send()")}${button("none", "")}${button("leave", "fetch('/api/bad', { method: 'PUT' }).then(() => { location.href = '/next'; })")}`;
+    let twins = 0;
+    const serve: Parameters<typeof createServer>[1] = (q, r) => {
+      if (q.url!.startsWith("/api/hang") || (q.url === "/api/twin" && twins++)) return;
+      if (q.url!.startsWith("/api/cut")) return void q.socket.destroy();
+      if (q.url!.startsWith("/api/bad")) return void r.writeHead(503, { "content-type": "application/json" }).end("{}");
+      if (q.url!.startsWith("/api/")) return void r.writeHead(200, { "content-type": "application/json" }).end("{}");
+      r.writeHead(200, { "content-type": "text/html" }).end(page);
+    };
+    const want: [string, string][] = [
+      ["good", "GET /api/good answered with HTTP 200, but the page did not show the result"],
+      ["error", "POST /api/bad/:id answered with HTTP 503"],
+      ["hang", "GET /api/hang never finished: there was no answer when the time was over"],
+      ["hang_xhr", "POST /api/hang never finished: there was no answer when the time was over"],
+      ["cut", "GET /api/cut ended without an answer the page could read (connection failed, cancelled or blocked by the browser)"],
+      ["twin", "2 API calls ran and it is not clear which one matters: the last, GET /api/twin, never finished: there was no answer when the time was over"],
+      ["reused", "2 API calls ran and it is not clear which one matters: the last, GET /api/bad, answered with HTTP 503"],
+      ["none", "no API call was seen in this step"],
+      ["leave", "PUT /api/bad answered with HTTP 503; whether another call was still open is not known"],
+    ];
+    const recs = await run((base) => want.map(([id]) => controls([{ ...T(id, "click", `#${id}`, id === "leave" ? { navigates: true } : {}, "never there"), max_wait: "2s" }], base)), serve);
+    expect(recs.filter((r) => r.id).map((r) => [r.id, r.result, serverText(r.server)])).toEqual(want.map(([id, t]) => [id, "timeout", t]));
   }, CONTROLS_S * 1000);
   it("what does not work fails and says why", async () => {
     const recs = await run((base) => FAILS.map(([s]) => controls([s], base)));

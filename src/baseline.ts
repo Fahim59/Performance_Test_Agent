@@ -8,6 +8,7 @@ import { fitProblems, type ChromeTime } from "./chrome/fit.js";
 import { END_MARGIN_S, PACE_S, baselineStarts, everyPhase, isK6Browser, plannedJourneys } from "./browser/pace.js";
 import { startBrowserUsers, type BrowserUsersResult } from "./browser/users.js";
 import { readObservations, type AssembledObservation } from "./chrome/observation.js";
+import { serverText } from "./chrome/split.js";
 import { paths, readJson, writeJson, sha256File } from "./util/paths.js";
 
 /**
@@ -90,7 +91,8 @@ export function readBaseline(runId: string): Baseline {
   const list = readObservations(id);
   const good = list.filter((o) => o.status === "complete" && o.success_condition_met).length;
   const bad = list.find((o) => o.status !== "complete" || !o.success_condition_met);
-  const incomplete = good >= meta.journeys && !bad ? null : `${good} of ${meta.journeys} baseline journeys complete${bad ? ` (${bad.obs_id}: ${bad.error ?? "the expected result did not appear"})` : ""}`;
+  const fact = bad?.steps.map((s) => serverText(s.server)).find((t) => t);
+  const incomplete = good >= meta.journeys && !bad ? null : `${good} of ${meta.journeys} baseline journeys complete${bad ? ` (${bad.obs_id}: ${bad.error ?? "the expected result did not appear"}${fact ? `; ${fact}` : ""})` : ""}`;
   return { meta, list, invalid: null, incomplete };
 }
 
