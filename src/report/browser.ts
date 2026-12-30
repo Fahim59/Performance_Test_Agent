@@ -7,6 +7,7 @@ import { serverText } from "../chrome/split.js";
 import { paths, readJson } from "../util/paths.js";
 import { manySide, median, type Side } from "./baseline.js";
 import { finished, phasesOf, ranOutsideLoad, stuckAt, type Observation, type ObservationStep, type ReportData } from "./summarize.js";
+import { SLOWER_MIN_MS } from "./statement.js";
 import { human, secs } from "./summary.js";
 
 /** What only runs with the k6 browser users have. Undefined in every run with Claude in Chrome, whose reports stay as they were. */
@@ -225,4 +226,8 @@ export function vitalsText(d: ReportData): string {
 }
 
 export const enoughSamples = (base: number, load: number): boolean => base >= MIN_BASELINE && load >= MIN_LOAD;
+/** Journeys that did the step, also those whose time is not reliable. */
+export const didStep = (s: Side): number => s.samples + (s.unreliable ?? 0);
+/** Could a slowdown of this step hide behind too few reliable times? Not when even its longest time during load is under the smallest slowdown. */
+export const couldBeSlower = (load: Side): boolean => Math.max(load.slowest_ms ?? load.longest_ms ?? Infinity, load.unreliable_ms ?? 0) >= SLOWER_MIN_MS;
 export const inLoadJourneys = (d: ReportData): Observation[] => d.observations.list.filter((o) => !ranOutsideLoad(o));

@@ -32,7 +32,7 @@ You write the investigation part of the report for `run_id` in project `<project
       first, so a cold cache can make it look slower. Give no ratio for a range or a change under 100 ms. When a step also
       failed in the baseline, say it failed without load too. `baseline: null` or a `problem` means no comparison.
       With `browser_users` in report-data.json, several k6 browser users did the journey: times are medians. Say how many of how many
-      could not finish; one is enough for FAIL. Call a step slower only with 3 or more good journeys without load and 5 or more during it. When the notes say that the
+      could not finish; one is enough for FAIL. Call a step slower only with 3 or more good times of that step without load and 5 or more during it. A finished journey with a time that is not reliable is still a finished journey. When the notes say that the
       load machine was too busy, compare no times and name no cause. With `first_visits` the times are for returning customers; without it, for
       first-time visitors. With `browser_users.phase_machines` (stress, spike, custom, mixed) the browser users ran through all phases: judge each
       phase alone, as the table "per phase" does. A phase "not judged" is never "fine", and says nothing about the app. Never mix a first visit's time with a step time or use it for the verdict. A journey with `browser_gone` says nothing about the app.

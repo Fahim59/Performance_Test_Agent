@@ -1,7 +1,7 @@
 import { MIN_BASELINE, MIN_LOAD } from "../browser/pace.js";
 import type { PhaseStats } from "../run/stats.js";
 import { baselineGroups, type BaselineRow } from "./baseline.js";
-import { busyInBaseline, busyInPhase, enoughSamples, onlyTooLate, stepRows, stuckCustomers } from "./browser.js";
+import { busyInBaseline, busyInPhase, couldBeSlower, didStep, enoughSamples, onlyTooLate, stepRows, stuckCustomers } from "./browser.js";
 import { isSlower } from "./statement.js";
 import { finished, phasesOf, stuckAt, type Observation, type ReportData } from "./summarize.js";
 import { human, secs } from "./summary.js";
@@ -78,7 +78,9 @@ export function phaseResults(d: ReportData): PhaseResult[] {
     const enough = (r: BaselineRow) => enoughSamples(r.base.samples, r.load.samples);
     const grew = compared.filter((r) => isSlower(r.base.ms!, r.diff_ms!)).sort((a, b) => b.diff_ms! - a.diff_ms!);
     const slower = grew.filter((r) => !r.uneven && enough(r));
-    const good = Math.min(...(compared.length ? compared.map((r) => r.load.samples) : [journeys.filter(finished).length]));
+    // Journeys and reliable times are counted apart: one time that is not reliable makes no journey a bad one.
+    const good = Math.min(...(compared.length ? compared.map((r) => didStep(r.load)) : [journeys.filter(finished).length]));
+    const fewTimes = compared.find((r) => !enough(r) && couldBeSlower(r.load));
     const maybe = grew.find((r) => !enough(r)), uneven = grew.find((r) => r.uneven);
     const noTime = [...known].filter((id) => !compared.some((r) => r.id === id));
     const why =
@@ -89,7 +91,8 @@ export function phaseResults(d: ReportData): PhaseResult[] {
       : !d.baseline?.list.length ? "there is no time without load to compare with"
       : busyInBaseline(d) ? busyInBaseline(d)
       : good < MIN_LOAD ? `only ${count(good, "good browser journey")} in it, ${MIN_LOAD} are needed${maybe ? `; ${human(maybe.id)} looked slower, which could be chance` : ""}`
-      : compared.some((r) => r.base.samples < MIN_BASELINE) ? `fewer than ${MIN_BASELINE} good journeys without load`
+      : compared.some((r) => didStep(r.base) < MIN_BASELINE) ? `fewer than ${MIN_BASELINE} good journeys without load`
+      : fewTimes ? `only ${count(fewTimes.load.samples, "reliable time")} of ${human(fewTimes.id)} in it and ${fewTimes.base.samples} without load, ${MIN_LOAD} and ${MIN_BASELINE} are needed${maybe ? `; ${human(maybe.id)} looked slower, which could be chance` : ""}`
       : uneven ? `${human(uneven.id)} took longer in third-party services, but the browser users had waited differently without load`
       : !compared.length ? "no step has an exact time on both sides"
       : noTime.length ? `${noTime.map(human).join(", ")} has no exact time in it`

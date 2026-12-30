@@ -10,7 +10,7 @@ export const LEAD_S = 5;
 export const END_MARGIN_S = 10;
 /** Assumed length of one journey until the baseline has measured it. */
 export const JOURNEY_GUESS_S = 30;
-/** A slowdown is named without "could be chance" only with this many good journeys on each side. */
+/** A slowdown is named without "could be chance" only with this many good times of that step on each side. */
 export const MIN_BASELINE = 3;
 export const MIN_LOAD = 5;
 

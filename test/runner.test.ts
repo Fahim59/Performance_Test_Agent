@@ -1,7 +1,7 @@
 import { Environment, healthCheckUrl, secretNames } from "../src/schema/environment.js";
 import { validationStatus, precheckInputs, staleInputs } from "../src/precheck.js";
 import type { ValidationVerdict } from "../src/run/smoke.js";
-import { describe, it, expect } from "vitest";
+import { afterAll, describe, it, expect } from "vitest";
 import { readFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync, existsSync, readdirSync, utimesSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { createServer } from "node:http";
@@ -48,7 +48,12 @@ import { ChromeSteps } from "../src/schema/journey.js";
 /** Limit for a test that starts a process or a server: slow on a busy CI machine. Other tests keep the 5 s of vitest. */
 const PROCESS_MS = 20_000;
 
-const projectsDir = mkdtempSync(join(tmpdir(), "perf-projects-"));
+/** Temp folders of this suite: remembered, and only these are removed when it ends. */
+const tempDirs: string[] = [];
+const tempDir = (prefix: string): string => { const d = mkdtempSync(join(tmpdir(), prefix)); tempDirs.push(d); return d; };
+afterAll(() => { for (const d of tempDirs) rmSync(d, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }); });
+
+const projectsDir = tempDir("perf-projects-");
 initProject("demo", projectsDir);
 useProject("demo", projectsDir);
 
@@ -99,7 +104,7 @@ describe("projects", () => {
     expect(() => initProject("../x", projectsDir)).toThrow("usage");
   });
   it("remove-project deletes only the named, confirmed project, and never during a test", () => {
-    const dir = mkdtempSync(join(tmpdir(), "perf-remove-"));
+    const dir = tempDir("perf-remove-");
     for (const n of ["shop", "shop2"]) initProject(n, dir);
     const run = join(dir, "shop", "runs", "r1");
     mkdirSync(run, { recursive: true });
@@ -1201,6 +1206,18 @@ describe("end of a step and tab state", () => {
     const s = await step((show) => show(), () => { g.document.visibilityState = "visible"; g.requestAnimationFrame = (f: () => void) => setTimeout(f, 1000); });
     expect(s).toMatchObject({ result: "ok", tab_visible: false });
   });
+  it("a page in front that draws nothing for a moment is not in the background", async () => {
+    const pause = (ms: number) => () => { const from = performance.now(); g.requestAnimationFrame = (f: () => void) => { if (performance.now() - from > ms) setTimeout(f, 5); }; };
+    expect((await step((show) => show(), pause(800))).tab_visible).toBe(true); // 768 ms measured in a hidden k6 Chrome
+    expect(await step((show) => show(), pause(1e9))).toMatchObject({ result: "ok", tab_visible: false });
+  }, 10_000);
+  it("two slow frames of a background tab never count as drawn, also when its timers are slow", async () => {
+    const real = globalThis.setTimeout;
+    try {
+      const s = await step((show) => show(), () => { g.requestAnimationFrame = (f: () => void) => real(f, 350); let n = 0; g.setTimeout = (f: () => void, ms: number) => real(f, ms === 200 && n++ ? 900 : ms); });
+      expect(s.tab_visible).toBe(false);
+    } finally { g.setTimeout = real; }
+  }, 20_000);
   it("hidden for a moment during the step counts, hidden before it does not", async () => {
     const slow = (show: () => void) => void setTimeout(show, 150);
     expect((await history([["visible", -900], ["hidden", 60], ["visible", 70]], () => step(slow))).tab_visible).toBe(false);
@@ -1285,7 +1302,7 @@ describe("time of steps that open a page", () => {
 
 describe("failure screenshot", () => {
   it("is copied next to the observation and survives temp cleanup", () => {
-    const d = mkdtempSync(join(tmpdir(), "perf-shot-"));
+    const d = tempDir("perf-shot-");
     const shot = join(d, "screenshot-1.jpg");
     writeFileSync(shot, "img");
     const kept = keepScreenshot(shot, join(d, "steady-1"));
@@ -2390,7 +2407,7 @@ describe("k6 browser users", () => {
     expect(e).toEqual({ PATH: "p", K6_NO_USAGE_REPORT: "true", K6_BROWSER_HEADLESS: "true", TEMP: "D:/perf-browser-abc123", TMP: "D:/perf-browser-abc123", TMPDIR: "D:/perf-browser-abc123" });
   });
   it("closes only Chromes of this run, by process id, never the user's own", () => {
-    const dir = mkdtempSync(join(tmpdir(), "perf-browser-"));
+    const dir = tempDir("perf-browser-");
     const p = (pid: number, ppid: number, cmd: string, name = "chrome.exe", started = 100): Proc => ({ pid, ppid, name, cmd, started });
     const all = [
       p(1, 0, "chrome.exe"), p(2, 1, "chrome.exe --type=renderer --user-data-dir=C:/Users/me/Chrome"),
@@ -2676,7 +2693,7 @@ describe("k6 browser users", () => {
   }, PROCESS_MS);
   it("the password never reaches k6.log or the events of the load", async () => {
     process.env.BU_PASSWORD = "pw-of-the-test";
-    const dir = mkdtempSync(join(tmpdir(), "perf-k6-"));
+    const dir = tempDir("perf-k6-");
     mkdirSync(join(dir, "j"));
     const apiPort = await freePort(); // a fixed port below 1024 is refused on Linux
     const seen: any[] = [];
@@ -2934,8 +2951,25 @@ describe("k6 browser users", () => {
     expect(customerStatement(data(load(5), many(2, 400)))).toContain("Only 2 good journeys without load and 5 during it, could be chance.");
     // Background and failed journeys are no good samples.
     const hidden = data([...load(4), obs(5, [st("save_order", 9000, { tab_visible: false })])], many(3, 400));
-    expect(customerStatement(hidden)).toContain("could be chance");
+    expect(customerStatement(hidden)).toContain("All 5 journeys during load finished; the time of 1 step was not reliable. Only 3 reliable times of Save Order without load and 4 during it, could be chance.");
     expect(customerStatement(data(many(5, 420), many(3, 400)))).toContain("No clear slowdown");
+  });
+  it("one unreliable time lowers the count of its own step only, and says nothing about finished journeys", () => {
+    const j = (k: number, save: number, bad: S = {}, on = -1) => Array.from({ length: k }, (_, i) => obs(i + 1, [st("save_order", save, on === i && bad.save ? { tab_visible: false } : {}), st("type_name", 17, on === i && bad.type ? { tab_visible: false } : {})]));
+    const no = "No clear slowdown for the customer at this load.";
+    expect(customerStatement(data(j(13, 400), j(3, 400)))).toBe(no);
+    // The step cannot have been slower: its longest time is far below a slowdown.
+    expect(customerStatement(data(j(13, 400), j(3, 400, { type: 1 }, 0)))).toBe(`${no}\nAll 3 journeys without load finished; the time of 1 step was not reliable.`);
+    expect(customerStatement(data(j(13, 400, { type: 1 }, 0), j(3, 400)))).toBe(no); // 12 reliable times are enough
+    // This one can: it stays "could be chance", with the count of that step.
+    expect(customerStatement(data(j(13, 400), j(3, 400, { save: 1 }, 0)))).toBe(`${no}\nAll 3 journeys without load finished; the time of 1 step was not reliable. Only 2 reliable times of Save Order without load and 13 during it, could be chance.`);
+    // Another step is slower: its own count is full, so it is named firmly.
+    const slow = customerStatement(data(j(5, 1500), j(3, 400, { type: 1 }, 0)));
+    expect(slow).toContain("Save Order was slower during load");
+    expect(slow).not.toMatch(/chance|reliable/);
+    // Really too few journeys: as before.
+    expect(customerStatement(data(j(13, 400), j(2, 400)))).toContain("Only 2 good journeys without load and 13 during it, could be chance.");
+    for (const bad of [{ type: 1 }, { save: 1 }]) expect(data(j(13, 400, bad, 0), j(3, 400, bad, 0)).verdict_proposal).toEqual(data(j(13, 400), j(3, 400)).verdict_proposal);
   });
   it("first visits are reported apart, and never change a time, the ratio, the statement or the verdict", () => {
     const visit = (ms: number, x: S = {}): S => ({ user: 1, ms, at_most: false, total_ms: ms + 1000, kb: 3072, error: null, ...x });
@@ -3121,6 +3155,17 @@ describe("k6 browser users", () => {
     expect(phased("stress", missed).verdict_proposal.verdict).toBe("FAIL");
     expect(say(phased("stress", missed))).toContain("The planned load was not reached there (70%)");
   });
+  it("a phase with one unreliable time: only a step that can have been slower keeps it from being called fine", () => {
+    const with1 = (ms: number, where: "load" | "base") => { const d = phased("stress", steps(five(ms), five(ms)), { base: [ms, ms, ms] }); (where === "load" ? d.observations.list[5] : d.baseline!.list[0]).steps![0].tab_visible = false; return d; };
+    expect(phaseResults(with1(20, "load")).filter((r) => r.state === "fine").map((r) => r.phase.name)).toEqual(["step_1", "step_2"]);
+    expect(phaseResults(with1(20, "base")).filter((r) => r.state === "fine")).toHaveLength(2);
+    expect(say(with1(400, "load"))).toMatch(/up to Step 1.*Step 2 \(20\/min\) was not judged: only 4 reliable times of Save Order in it and 3 without load, 5 and 3 are needed/);
+    expect(phaseResults(with1(400, "base")).filter((r) => r.state === "fine")).toHaveLength(0);
+    const slower = phased("stress", steps(five(400), five(1900)));
+    slower.observations.list[5].steps![0].tab_visible = false;
+    expect(phaseResults(slower).at(-1)).toMatchObject({ state: "unknown" });
+    expect(say(slower)).toContain("Save Order looked slower, which could be chance");
+  });
   it("stress: what is not known is said, and never called fine", () => {
     const few = phased("stress", steps(five(400), [400, 400, 400, 400], five(1900)));
     expect(say(few)).toMatch(/at Step 3.*last level that was fine is Step 1 \(10\/min\).*Step 2 \(20\/min\) was not judged: only 4 good browser journeys in it, 5 are needed/);
@@ -3297,7 +3342,7 @@ describe.skipIf(!k6Available().ok)("form controls in a real k6 browser", () => {
   const run = async (plans: (base: string) => object[], serve?: Parameters<typeof createServer>[1]): Promise<any[]> => {
     const web = createServer(serve ?? ((_, r) => r.writeHead(200, { "content-type": "text/html" }).end(readFileSync("test/fixtures/controls.html"))));
     await new Promise<void>((r) => web.listen(0, "127.0.0.1", r));
-    const dir = mkdtempSync(join(tmpdir(), "perf-controls-"));
+    const dir = tempDir("perf-controls-");
     try {
       const file = join(dir, "plans.json").replace(/\\/g, "/");
       writeFileSync(file, JSON.stringify(plans(`http://127.0.0.1:${(web.address() as AddressInfo).port}`)));
@@ -3344,6 +3389,13 @@ describe.skipIf(!k6Available().ok)("form controls in a real k6 browser", () => {
     ];
     const recs = await run((base) => want.map(([id]) => controls([{ ...T(id, "click", `#${id}`, id === "leave" ? { navigates: true } : {}, "never there"), max_wait: "2s" }], base)), serve);
     expect(recs.filter((r) => r.id).map((r) => [r.id, r.result, serverText(r.server)])).toEqual(want.map(([id, t]) => [id, "timeout", t]));
+  }, CONTROLS_S * 1000);
+  it("a short pause in drawing is no background tab, a page that draws once a second is", async () => {
+    const page = (js: string) => `<h1>frames</h1><button id="go" onclick="document.querySelector('h1').textContent = 'done'">go</button><script>const real = requestAnimationFrame.bind(window), from = performance.now(); ${js}</script>`;
+    const serve: Parameters<typeof createServer>[1] = (q, r) => void r.writeHead(200, { "content-type": "text/html" }).end(page(
+      q.url!.startsWith("/pause") ? "let t0; requestAnimationFrame = (f) => { t0 ??= performance.now(); return performance.now() - t0 > 700 ? real(f) : 0; };" : q.url!.startsWith("/slow") ? "requestAnimationFrame = (f) => setTimeout(f, 1000);" : ""));
+    const recs = await run((base) => ["/normal", "/pause", "/slow"].map((p) => controls([T("go", "click", "#go", {}, "done")], `${base}${p}`)), serve);
+    expect(recs.filter((r) => r.id).map((r) => [r.result, r.tab_visible])).toEqual([["ok", true], ["ok", true], ["ok", false]]);
   }, CONTROLS_S * 1000);
   it("what does not work fails and says why", async () => {
     const recs = await run((base) => FAILS.map(([s]) => controls([s], base)));
