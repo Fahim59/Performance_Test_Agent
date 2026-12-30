@@ -4,10 +4,11 @@ import { formatDuration } from "../util/duration.js";
 import { finalVerdict, finished, ranOutsideLoad, resultText, type ReportData } from "./summarize.js";
 import { latencies, renderSummaryHtml, splitCells, callCells, hasBackground, hasSplit, hasRange, BACKGROUND_NOTE, SPLIT_HEAD, STEP_HEAD, SPLIT_NOTE, CALLS_NOTE, RANGE_NOTE } from "./summary.js";
 import { measuredText, stepTime } from "../chrome/duration.js";
+import { serverText } from "../chrome/split.js";
 import { BASELINE_HEAD, baselineCells, baselineGroups, baselineNotes, takenAt } from "./baseline.js";
 import { browserUserNotes, firstVisitTexts, machineText, stepRows, visitorText, vitalsText } from "./browser.js";
 import { PHASE_HEAD, PHASE_NOTE, phaseRows } from "./phases.js";
-import { STATEMENT_TITLE, customerStatement } from "./statement.js";
+import { STATEMENT_TITLE, statement } from "./statement.js";
 import { renderTechnicalHtml } from "./technical.js";
 
 const table = (head: string[], rows: (string | number | null | undefined)[][]) =>
@@ -135,7 +136,7 @@ export function renderMarkdown(d: ReportData): string {
         `**${o.obs_id} steps**\n\n` +
         table(
           ["#", "Step", "Kind", "Started in", "Ended in", "Duration", ...(hasSplit(o.steps) ? [...SPLIT_HEAD, "Calls (app + third party)", "Slowest call"] : []), "Result", "Evidence"],
-          o.steps.map((s, i) => [i + 1, s.id, s.kind, s.start_phase, s.end_phase, stepTime(s, (ms) => `${ms}ms`), ...(hasSplit(o.steps) ? [...splitCells(s), ...callCells(s)] : []), s.result === "ok" ? "ok" : `**${s.result}**`, (s.error ?? s.evidence ?? "").slice(0, 160)]),
+          o.steps.map((s, i) => [i + 1, s.id, s.kind, s.start_phase, s.end_phase, stepTime(s, (ms) => `${ms}ms`), ...(hasSplit(o.steps) ? [...splitCells(s), ...callCells(s)] : []), s.result === "ok" ? "ok" : `**${s.result}**`, [(s.error ?? s.evidence ?? "").slice(0, 160), serverText(s.server)].filter(Boolean).join("; ")]),
         ) +
         (hasSplit(o.steps) ? `\n\n_${SPLIT_NOTE} ${CALLS_NOTE}_` : "") +
         (hasRange(o.steps) ? `\n\n_${RANGE_NOTE}_` : "") +
@@ -154,7 +155,7 @@ export function renderMarkdown(d: ReportData): string {
     ? table(["Check", "Count (sampled)", "Example evidence"], d.failed_samples.map((f) => [f.check, f.count, JSON.stringify(f.example).slice(0, 200)]))
     : "_none_";
 
-  const fv = finalVerdict(d);
+  const fv = finalVerdict(d), answer = statement(d);
   const vars: Record<string, string> = {
     journey: d.journey,
     test_type: d.test_type,
@@ -168,7 +169,8 @@ export function renderMarkdown(d: ReportData): string {
     generated_at: takenAt(new Date().toISOString(), "medium"),
     verdict: fv.verdict,
     verdict_note: fv.downgraded ? ` (the automatic checks gave ${fv.mechanical}; the investigation lowered it: ${fv.why})` : "",
-    customer_statement: `**${STATEMENT_TITLE}** ${customerStatement(d)}`,
+    // Two spaces at the end of a line: a line break in Markdown. In italics: the small grey line.
+    customer_statement: [`**${STATEMENT_TITLE}**`, ...answer.lines, ...(answer.small ? [`*${answer.small}*`] : [])].join("  \n> "),
     observation_sentence: observationSentence(d),
     load_table: loadTable,
     load_model: d.load_model,

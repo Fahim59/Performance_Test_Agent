@@ -14,7 +14,7 @@ import type { Environment } from "../schema/environment.js";
 export const CALLS_KEY = "perf_calls";
 /** Steps per output item, so an item stays below the browser tool's cut of about 1000 characters. */
 export const STEPS_PER_ITEM = 5;
-const MAX_ITEM_CHARS = 950;
+export const MAX_ITEM_CHARS = 950;
 /** How long the end of the journey waits for calls that are still running. */
 const LATE_CALL_WAIT_MS = 5000;
 const DEFAULT_BUFFER = 250;
@@ -29,6 +29,9 @@ export function appHosts(env: Pick<Environment, "base_url" | "variables">): stri
 /**
  * The part of the shared page script (page.ts) that notes the calls. Defines `total` and `splits`.
  *
+ * A call is noted as [start, end, is app, path, method, status, state]. States: "a" answered, "b" the answer began but did
+ * not end, "o" still open, "x" ended without an answer, "?" not known. Status 0: not known.
+ *
  * splits(ids) returns {"splits":[[id, app_api_ms, third_party_ms, other_ms, app calls, third-party calls, then for the
  * call that ran longest inside the step: path, whole ms, is app, method, ms inside the step, carried over; then the
  * number of calls carried over], ...]}, or [id, reason] when the split is unknown.
@@ -41,7 +44,10 @@ export function splitJs(hosts: string[], obsKey: string): string {
 const HOSTS = ${JSON.stringify(hosts)}, notes = [], lost = [];
 const clean = (u) => { try { const x = new URL(u && u.url || u, location.href); x.hash = ''; return /^http/.test(x.protocol) ? x.href : null; } catch (e) { return null; } };
 const note = (u, m) => { const n = { url: clean(u), m: String(m || 'GET').toUpperCase().slice(0, 10), s: P.now() }; if (n.url) notes.push(n); return n; };
-const mask = (p) => p.split('/').map((x) => (/^v\\d+$/i.test(x) || !/[\\d@%=;]/.test(x) && x.length <= 40 ? x : ':id')).join('/').slice(0, 60);
+// Hidden: what looks like an id or random text, and what follows a word like "token" or "reset".
+const odd = (x) => /[\\d@%=;]|[A-Z]{8}|[bcdfghjklmnpqrstvwxz]{7}/.test(x) || x.length > 40 || x.length >= 12 && (x.match(/[a-z][A-Z]/g) || []).length * 4 > x.length;
+const mask = (p) => p.split('/').map((x, i, a) => (/^v\\d+$/i.test(x) || !odd(x) && !(x && /token|secret|passw|invit|reset|verif|activat|confirm|magic|otp|session|api-?key|share|code/i.test(a[i - 1])) && !(/[._]/.test(x) && /^(user|member|customer|account|profile)s?$/i.test(a[i - 1])) ? x : ':id')).join('/').slice(0, 60);
+const born = P.now(); let loose = false;
 const off = () => Date.now() - P.now();
 const all = P.getEntriesByType('resource');
 if (all.length >= ${DEFAULT_BUFFER}) lost.push([Math.max(...all.map((e) => e.startTime + e.duration)) + off(), Date.now()]);
@@ -52,24 +58,36 @@ if (G.fetch) { const f = G.fetch; G.fetch = function (...a) { const n = note(a[0
   // it would count as handled here, and the browser would not raise unhandledrejection.
   // A call that throws at once never runs: without an end it would look like one that never finished.
   let p; try { p = f.apply(this, a); } catch (e) { n.e = P.now(); throw e; }
-  return p.then((r) => { n.e = P.now(); n.r = r; return r; }, (e) => { n.e = P.now(); throw e; }); }; }
+  return p.then((r) => { n.e = P.now(); n.r = r; n.st = r && r.status; return r; }, (e) => { n.e = P.now(); n.x = 1; throw e; }); }; }
 if (G.XMLHttpRequest) { const X = G.XMLHttpRequest.prototype, open = X.open, send = X.send, reqs = new WeakMap();
   X.open = function (...a) { reqs.set(this, a); return open.apply(this, a); };
-  X.send = function (...a) { const [m, u] = reqs.get(this) || [], n = note(u, m); this.addEventListener('loadend', () => { n.e ??= P.now(); }); try { return send.apply(this, a); } catch (e) { n.e = P.now(); throw e; } }; }
+  // The app may already use the object for its next call when this one ends: then the status counts that was noted when the answer began.
+  X.send = function (...a) { const q = reqs.get(this), [m, u] = q || [], n = note(u, m), mine = () => reqs.get(this) === q; this.addEventListener('readystatechange', () => { if (mine() && this.readyState > 1 && this.status) n.st = this.status; }); this.addEventListener('loadend', () => { n.e ??= P.now(); if (mine()) n.st = this.status; if (!n.st) n.x = 1; }, { once: true }); try { return send.apply(this, a); } catch (e) { n.e = P.now(); throw e; } }; }
 const read = () => { const o = off(), listed = new Set();
   const es = P.getEntriesByType('resource').filter((e) => e.initiatorType === 'fetch' || e.initiatorType === 'xmlhttprequest');
-  const call = (url, s, e, m) => { const u = new URL(url); return [Math.round(s + o), Math.round(e + o), HOSTS.includes(u.host) ? 1 : 0, mask(u.pathname), m]; };
+  const call = (url, s, e, m, st, how) => { const u = new URL(url); return [Math.round(s + o), e === null ? null : Math.round(e + o), HOSTS.includes(u.host) ? 1 : 0, mask(u.pathname), m, st || 0, how || (st ? 'a' : '?')]; };
   // Chrome's list has no method: it is known only for calls noted here, so not for calls made before this script.
-  const calls = es.map((e) => { const n = notes.findLast((n) => !listed.has(n) && n.url === clean(e.name) && n.s <= e.startTime + 5); if (n) listed.add(n);
-    return call(e.name, e.startTime, e.startTime + e.duration, n ? n.m : ''); });
+  // Several calls to one address at the same moment: the one that ended, with this status, comes first.
+  const calls = es.map((e) => { const fits = (n) => !listed.has(n) && n.url === clean(e.name) && n.s <= e.startTime + 5, n = notes.findLast((n) => fits(n) && n.e !== undefined && (!e.responseStatus || n.st === e.responseStatus)) || notes.findLast(fits); if (n) listed.add(n); else if (e.startTime > born) loose = true;
+    return call(e.name, e.startTime, e.startTime + e.duration, n ? n.m : '', n && n.st || e.responseStatus, n && n.x ? 'x' : ''); });
   const pending = [];
   // Not listed: ended when the answer came, unless the app is still reading its body.
-  for (const n of notes) if (!listed.has(n)) { if (n.e !== undefined && !(n.r && n.r.bodyUsed)) calls.push(call(n.url, n.s, n.e, n.m)); else pending.push([Math.round(n.s + o), null]); }
+  for (const n of notes) if (!listed.has(n)) { if (n.e !== undefined && !(n.r && n.r.bodyUsed)) calls.push(call(n.url, n.s, n.e, n.m, n.st, n.x ? 'x' : '')); else pending.push(call(n.url, n.s, null, n.m, n.st, !n.st ? 'o' : lost.length ? 'a' : 'b')); }
   return { calls, pending, lost }; };
 const stored = () => JSON.parse(sessionStorage.getItem('${CALLS_KEY}') || '{"calls":[],"pending":[],"lost":[]}');
 const total = () => { const a = stored(), b = read(); return { calls: [...a.calls, ...b.calls], pending: [...a.pending, ...b.pending], lost: [...a.lost, ...b.lost] }; };
-G.addEventListener && G.addEventListener('pagehide', () => { try { const t = total(), now = Date.now(); const end = (x) => x.map(([s, e]) => [s, e === null ? now : e]);
+G.addEventListener && G.addEventListener('pagehide', () => { try { const t = total(), now = Date.now(); const end = (x) => x.map(([s, e, ...more]) => [s, e === null ? now : e, ...more]);
   sessionStorage.setItem('${CALLS_KEY}', JSON.stringify({ calls: t.calls, pending: end(t.pending), lost: end(t.lost) })); } catch (e) {} });
+// What the server did while a step waited in vain from \`since\` to \`to\`: the last call, and the last other one that did not
+// answer normally. A third-party call counts only when it went wrong, or when the app made none. \`blind\`: a call that was
+// still open may have been missed, because the script came late or the app calls a fetch of its own.
+const server = (since, to, late) => {
+  const t = total(), bad = (c) => c[6] !== 'a' || c[5] >= 400;
+  let cs = [...t.calls, ...t.pending.map((p) => (p[1] === null ? p : [...p.slice(0, 6), 'x']))].filter((c) => c[0] < to && (c[1] === null || c[1] > since)).sort((a, b) => a[0] - b[0]);
+  if (cs.some((c) => c[2])) cs = cs.filter((c) => c[2] || bad(c) && c[6] !== '?');
+  const last = cs.at(-1), other = cs.filter((c) => c !== last && bad(c)).at(-1);
+  const row = (c) => [c[4], c[3], c[2], c[6], c[5], c[0] < since - 2 ? 1 : 0, c[1] !== null && to - c[1] < 500 ? 1 : 0];
+  return { n: cs.length, bad: cs.filter(bad).length, blind: late || loose ? 1 : 0, calls: [last, other].filter(Boolean).map(row) }; };
 // One wait for the whole journey.
 let until;
 const splits = async (ids) => {
@@ -113,6 +131,36 @@ export interface StepSplit {
   slowest_call?: { path: string; ms: number; party: "app" | "third party"; method?: string; in_step_ms?: number; carried?: boolean } | null;
   /** Set instead of the numbers when they cannot be known. */
   split_unknown?: string;
+}
+
+const count = (n: number, one: string) => `${n} ${one}${n === 1 ? "" : "s"}`;
+
+/**
+ * What is known about the server while a step waited in vain for its result, or null. Facts only, never a cause. Reads the
+ * `server` of a step record (see `server` in splitJs); anything unexpected gives null, and older records have none.
+ */
+export function serverText(v: any): string | null {
+  if (v?.why === "page") return "the page itself did not open in that time, so nothing is known about its API calls";
+  if (v?.why === "frozen") return "the page stopped responding, so it is not known what the server answered";
+  if (!Number.isInteger(v?.n) || !Array.isArray(v.calls)) return null;
+  const { n, bad, blind } = v;
+  if (!n) return blind ? "no finished API call was seen; whether one was still open is not known" : "no API call was seen in this step";
+  const calls = v.calls.filter((c: any) => Array.isArray(c) && c.length >= 7);
+  if (!calls.length) return null;
+  const name = ([method, path, app, , , carried]: any[]) =>
+    `${/^[A-Z]{1,10}$/.test(method) ? `${method} ` : ""}${/^\/[^\s?#]*$/.test(path) ? path : "(path left out)"}${app ? "" : " (third party)"}${carried ? " (begun in an earlier step)" : ""}`;
+  const did = ([, , , how, status, , late]: any[]) =>
+    how === "a" ? `answered with HTTP ${Number(status)}${late ? " only just before the time limit" : ""}`
+    : how === "b" ? `began to answer with HTTP ${Number(status)}, but the answer never finished`
+    : how === "o" ? "never finished: there was no answer when the time was over"
+    : how === "x" ? "ended without an answer the page could read (connection failed, cancelled or blocked by the browser)"
+    : "ended, but its status is not known";
+  const [last, other] = calls;
+  const hidden = ", but the page did not show the result", more = blind ? "; whether another call was still open is not known" : "";
+  if (n === 1) return `${name(last)} ${did(last)}${bad ? "" : hidden}${more}`;
+  if (!bad) return `all ${n} ${last[2] ? "app API" : "third-party"} calls answered without an HTTP error (the last: ${name(last)}, HTTP ${Number(last[4])})${hidden}${more}`;
+  const lastBad = last[3] !== "a" || last[4] >= 400, rest = bad - (lastBad ? 1 : 0) - (other ? 1 : 0);
+  return `${n} API calls ran and it is not clear which one matters: the last, ${name(last)}, ${did(last)}${other ? `; before it, ${name(other)} ${did(other)}` : ""}${rest > 0 ? `; ${count(rest, "more call")} did not answer normally` : ""}${more}`;
 }
 
 const UNKNOWN: Record<string, string> = {

@@ -779,6 +779,13 @@ Chrome. The report then shows, per
 step, the time without load next to the time during load. It never changes the verdict. If the baseline fails, Claude shows
 you the failed step and asks; it does not repeat it and does not start the load by itself.
 
+A step that is slow even then gets its own note, for example "Also slow without load: Save Item, 2.2 s, mostly in third-party services". Slow
+means a median over 1 s inside a page, or over 2.5 s for opening one. Change it with `slow_without_load` in the profile. It is a note, not a load
+problem, and never changes the verdict. The three slowest are at the top of the report, all of them in `technical.html`.
+
+When a customer gets stuck, the report also says what the server did meanwhile, for example "GET /api/items answered with HTTP 200, but the page
+did not show the result". That is a fact, not the cause.
+
 With the k6 browser users there is a pause of about a minute after the first visits ([why](#k6-browser-users-the-default-in-new-profiles)).
 
 Only with Claude in Chrome: **click Claude's new tab once when it opens, for the baseline and again during the load.** Claude cannot put its own tab
@@ -854,7 +861,7 @@ reports/item_creation/item_creation-load-<date>-<time>/technical.html
 | Section | What it tells you |
 |---|---|
 | Header | load model, which journey the browser followed, run time, **proposed verdict** |
-| What did the customer feel? | under the verdict, at most two sentences by fixed rules: did the customer get stuck, which step was slower during load, and where the extra time went. A step counts as slower from +300 ms and +20%. It never changes the verdict |
+| What did the customer feel? | under the verdict, short lines by fixed rules: did the customer get stuck or which step was slower during load, where the extra time went or what the server did, and what is slow without load too. The small grey line says how sure that is: number of journeys, slowest values, "could be chance". A step without an exact time is named only when it could hide something slow; otherwise it is only in `technical.html`. A step counts as slower from +300 ms and +20%. It never changes the verdict |
 | 1. Was the target load achieved? | per phase: target vs actual. Mixed tests add one row per journey. Charts. |
 | 2. Thresholds | every rule you set, marked pass or **FAIL** |
 | 3. API results | response times, business success, HTTP errors, failed checks with examples |

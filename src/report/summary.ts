@@ -7,7 +7,7 @@ import { isEvaluated } from "../run/runner.js";
 import { BACKGROUND, inBackground, leastMs, measuredText, stepRange, stepTime } from "../chrome/duration.js";
 import { browserUserNotes, firstVisitTexts, machineText, stepRows, stuckCustomers, visitorText, vitalsText } from "./browser.js";
 import { PHASE_HEAD, PHASE_NOTE, phaseResults, phaseRows } from "./phases.js";
-import { STATEMENT_TITLE, customerStatement } from "./statement.js";
+import { statementHtml } from "./statement.js";
 import { BASELINE_HEAD, baselineCells, baselineGroups, baselineNotes, notableRows } from "./baseline.js";
 import { finalVerdict, finished, resultText, browserLimitUnsure, cutOffNote, ranOutsideLoad, verdictWhy, phaseLimitFailures, isBelowSuccessLimit, type ObservationStep, type ReportData } from "./summarize.js";
 
@@ -258,7 +258,7 @@ export function renderSummaryHtml(d: ReportData): string {
 <h1>${esc(title)} – Performance Test Summary</h1>
 <p class="sub">Tested on ${esc(date)} · Environment: ${esc(human(d.environment))} · ${esc(testName)}</p>
 <div class="banner" style="--c:${pal.c};--bg:${pal.bg};--bd:${pal.bd}"><b>${pal.i} Result: ${pal.t}</b><br>${bannerText}<br><span class="note">${fv.downgraded ? `The automatic checks gave ${fv.mechanical}; the investigation lowered it to ${v}. ` : ""}Proposed by the test tool. The decision is at the end of this page.</span>${why ? `<br><b>${v === "PASS" ? "Note" : "Why"}:</b> ${esc(why)}` : ""}</span></div>
-<p class="answer"><b>${STATEMENT_TITLE}</b><br>${esc(customerStatement(d))}</p>
+<p class="answer">${statementHtml(d, esc)}</p>
 <div class="cards">${cards.map(([big, lbl, bad]) => `<div class="card"><div class="big${bad ? " bad" : ""}">${esc(big)}</div><div class="lbl">${lbl}</div></div>`).join("")}</div>
 <h2>What did we test?</h2>${what}
 <h2>Did the system pass?</h2>

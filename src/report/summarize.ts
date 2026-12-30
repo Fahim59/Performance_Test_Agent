@@ -19,6 +19,8 @@ export interface ObservationStep extends StepSplit, StepTime {
   max_wait_ms?: number;
   /** k6 browser users only: the server answered with this error while the step waited for its result. */
   http_error?: number;
+  /** Only when the result did not appear in time: what the page's API calls did meanwhile. Read by serverText(). */
+  server?: unknown;
   id: string;
   kind: "setup" | "measured";
   started_at_ms: number;

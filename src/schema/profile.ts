@@ -177,6 +177,9 @@ export const LoadTolerance = z
   .strict()
   .prefault({});
 
+/** From these times on, a step counts as slow without load. A note in the report, never part of the verdict. */
+export const SLOW_WITHOUT_LOAD = { step_seconds: 1, page_seconds: 2.5 };
+
 export const BrowserObservation = z
   .object({
     enabled: z.boolean().default(true),
@@ -193,6 +196,11 @@ export const BrowserObservation = z
       .default(30),
     max_steps: z.number().int().min(1).max(50).default(20),
     settle: durationField("settle").default(30),
+    /** A median over this, measured without load, gets a note: a step inside a page, and a step that opens a page. */
+    slow_without_load: z
+      .object({ step_seconds: z.number().positive().default(SLOW_WITHOUT_LOAD.step_seconds), page_seconds: z.number().positive().default(SLOW_WITHOUT_LOAD.page_seconds) })
+      .strict()
+      .prefault({}),
     /** Mixed tests only: which journey Chrome follows. Default: the first journey in the list. */
     journey: z.string().optional(),
   })
@@ -265,7 +273,7 @@ export function observedJourney(p: Profile): string {
 export const KNOWN_KEYS: string[] = [
   "test_type", "journey", "name", "environment", "virtual_users", "expected_journey_seconds", "max",
   "load_tolerance", "min_achieved_percent", "max_dropped_percent",
-  "browser_observation", "enabled", "driver", "browser_users", "observe_during", "journeys_per_phase", "baseline_journeys", "max_wait_for_result", "max_steps", "settle",
+  "browser_observation", "enabled", "driver", "browser_users", "observe_during", "journeys_per_phase", "baseline_journeys", "max_wait_for_result", "max_steps", "settle", "slow_without_load", "step_seconds", "page_seconds",
   "thresholds", "response_time", "p95_ms", "p99_ms", "avg_ms", "business_success_rate_percent",
   "http_error_rate_max_percent", "browser_journey_max_seconds", "live_summary_every",
   "load", "journeys_per_minute", "duration", "warmup", "users", "iterations", "iterations_per_user", "max_duration",

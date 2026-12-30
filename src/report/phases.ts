@@ -44,7 +44,7 @@ export const surelyStuck = (d: ReportData, o: Observation): boolean => {
 /** The step in which the customer got stuck ran in more than one phase: nobody can say which one was too much. */
 const crossedPhases = (o: Observation): boolean => phasesOf(stuckAt(o)!).length > 1;
 
-export interface Crossing { phases: string[]; where: string; what: string }
+export interface Crossing { phases: string[]; where: string; what: string; stuck: Observation[] }
 /** Customers who got stuck in such a step, by the phases it ran in; the earliest first. */
 export function crossings(d: ReportData): Crossing[] {
   const list = d.observations.list, by = new Map<string, Observation[]>();
@@ -54,7 +54,7 @@ export function crossings(d: ReportData): Crossing[] {
     const phases = [...phasesOf(stuckAt(stuck[0])!)].sort((a, b) => at(a) - at(b)), text = (n: string) => phaseText(d, d.load.phases[at(n)]);
     const ran = list.filter((o) => (o.steps ?? []).some((s) => s.result !== "not_run" && phasesOf(s).some((p) => phases.includes(p))));
     const c = stuckCustomers(ran.filter((o) => stuck.includes(o) || !stuckAt(o)))!;
-    return { phases, where: `between ${text(phases[0])} and ${text(phases.at(-1)!)}`, what: `${c.stuck} of ${count(c.of, "customer")} could not finish: ${c.what}` };
+    return { phases, where: `between ${text(phases[0])} and ${text(phases.at(-1)!)}`, what: `${c.stuck} of ${count(c.of, "customer")} could not finish: ${c.what}`, stuck };
   }).sort((a, b) => at(a.phases[0]) - at(b.phases[0]));
 }
 
