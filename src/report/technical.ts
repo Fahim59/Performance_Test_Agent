@@ -9,7 +9,7 @@ import { measuredText, stepTime } from "../chrome/duration.js";
 import { serverText } from "../chrome/split.js";
 import { BASELINE_HEAD, baselineCells, baselineGroups, baselineNotes, takenAt } from "./baseline.js";
 import { PHASE_HEAD, PHASE_NOTE, phaseRows } from "./phases.js";
-import { STATEMENT_LIMITS, STATEMENT_TITLE, customerStatement, slowWithoutLoad } from "./statement.js";
+import { STATEMENT_LIMITS, slowWithoutLoad, statement, statementHtml } from "./statement.js";
 import { observationSentence } from "./render.js";
 import { browserUserNotes, firstVisitTexts, machineText, stepRows, visitorText, vitalsText } from "./browser.js";
 
@@ -136,7 +136,7 @@ export function renderTechnicalHtml(d: ReportData): string {
       `<p class="note">Every journey step by step is in <code>report-data.json</code> in the run folder. Below are only the journeys that did not finish.</p>`
     : "";
   const obsSteps = usersHtml + o.list.filter((x) => !d.browser_users || !finished(x)).map((x) => `<h3>${esc(x.obs_id)} steps</h3>` + tbl(["#", "Step", "What it does", "Kind", "Duration", ...(hasSplit(x.steps) ? [...SPLIT_HEAD, "Calls (app + third party)", "Slowest call"] : []), "Result", "Started in → ended in"], x.steps.map((s, i) => [String(i + 1), `<code>${esc(s.id)}</code>`, esc(steps.get(s.id) ?? human(s.id)), s.kind, stepTime(s, (ms) => `${ms} ms`), ...(hasSplit(x.steps) ? [...splitCells(s), ...callCells(s)].map(esc) : []), `<span class="${s.result === "ok" ? "ok" : "no"}">${esc(s.result)}</span>${s.error ? "<br><span class=\"note\">" + esc([s.error.slice(0, 160), serverText(s.server)].filter(Boolean).join("; ")) + "</span>" : ""}`, esc(s.start_phase === s.end_phase ? s.start_phase ?? "-" : `${s.start_phase} → ${s.end_phase}`)]), "4") + (hasSplit(x.steps) ? `<p class="note">${SPLIT_NOTE} ${CALLS_NOTE}</p>` : "") + (hasRange(x.steps) ? `<p class="note">${RANGE_NOTE}</p>` : "") + (hasBackground(x.steps) ? `<p class="note">${BACKGROUND_NOTE}</p>` : "") + (x.screenshot ? `<p class="note">Failure screenshot: <code>${esc(x.screenshot)}</code></p>` : "")).join("");
-  const notes = baselineNotes(d);
+  const { left_out } = statement(d), notes = [...baselineNotes(d), ...(left_out ? [left_out] : [])];
   const baseline = notes.length
     ? `<h3>With and without load</h3>` + baselineGroups(d).map((g) => `<p><b>${esc(g.phase)}</b></p>` + tbl(BASELINE_HEAD, g.rows.map((r) => [`<code>${esc(r.id)}</code>`, ...baselineCells(r).map(esc)]))).join("") + `<p class="note">${notes.map(esc).join(" ")}</p>`
     : "";
@@ -153,7 +153,7 @@ export function renderTechnicalHtml(d: ReportData): string {
 <h1>${esc(human(d.journey))} ${esc(human(d.test_type))} Test – Full Report</h1>
 <p class="sub">Complete version with all technical details. Each section starts with a short plain-language explanation. The shorter summary is report.html in this folder.</p>
 <div class="banner" style="--c:${pal.c};--bg:${pal.bg};--bd:${pal.bd}"><b class="t">${pal.i} Proposed verdict: ${pal.t}</b><br>${observationSentence(d).replace(/\*\*(.+?)\*\*/g, "<b>$1</b>")} ${fv.downgraded ? ` The automatic checks gave <b>${fv.mechanical}</b>; the investigation (section 5) lowered it.` : ""} Release, risk and rerun decisions stay with the human reviewer (see section 6).${why ? `<br><b>${v === "PASS" ? "Note" : "Why"}:</b> ${esc(why)}` : ""}</div>
-<div class="plain"><b>${STATEMENT_TITLE}</b><br>${esc(customerStatement(d))}<br><span class="note">${esc(STATEMENT_LIMITS)}</span></div>
+<div class="plain">${statementHtml(d, esc)}<br><span class="note">${esc(STATEMENT_LIMITS)}</span></div>
 <div class="cards">${cards.map(([b, l, bad]) => `<div class="card"><div class="big${bad ? " bad" : ""}">${esc(b)}</div><div class="lbl">${esc(l)}</div></div>`).join("")}</div>
 <h2>Test details</h2>${details}
 <ul class="toc">${toc.map(([id, t]) => `<li><a href="#${id}">${esc(t)}</a></li>`).join("")}</ul>

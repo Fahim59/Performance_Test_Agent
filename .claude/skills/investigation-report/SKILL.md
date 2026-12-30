@@ -12,10 +12,10 @@ conversation, list the folders in `projects/` and ask. Never pick one yourself, 
 1. If no run id was given, list the newest folders in `projects/<project>/runs/` that contain `run-meta.json` and ask which.
 2. Spawn the `investigation-reporter` agent with the project and the run id. It runs `summarize`, writes `analysis.md`
    and renders the report with `npm run -s perf -- report <id> --project <project>`.
-3. Show the human, in at most 8 lines:
+3. Show the human, in at most 8 lines, not counting `customer_statement`:
    - "Load achieved: yes/no" first (per phase if any phase was not reached),
    - verdict and the main reason,
-   - `customer_statement` from report-data.json, word for word ("What did the customer feel, and where did the time go?"),
+   - `customer_statement` from report-data.json, word for word and line by line ("What did the customer feel, and where did the time go?"),
    - "Based on N browser observations (complete/incomplete/skipped)",
    - the report paths: `projects/<project>/reports/<journey>/<id>/report.html` (summary to share) and `technical.md` / `technical.html` (same folder).
 4. End with: "Release, risk and rerun decisions are yours. Section 6 of the report is for that decision."

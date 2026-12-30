@@ -36,7 +36,9 @@ You write the investigation part of the report for `run_id` in project `<project
       load machine was too busy, compare no times and name no cause. With `first_visits` the times are for returning customers; without it, for
       first-time visitors. With `browser_users.phase_machines` (stress, spike, custom, mixed) the browser users ran through all phases: judge each
       phase alone, as the table "per phase" does. A phase "not judged" is never "fine", and says nothing about the app. Never mix a first visit's time with a step time or use it for the verdict. A journey with `browser_gone` says nothing about the app.
-   6. `customer_statement` in report-data.json is printed under the verdict in every report. It is written by fixed rules.
+   6. `customer_statement` in report-data.json is printed under the verdict in every report, one line per fact. It is written by fixed rules.
+      Its last line (number of journeys, slowest values, "could be chance", printed small) says how sure the lines above are: it counts
+      as much as they do. A step without an exact time is named there only when it could hide a problem.
       Do not contradict it, and do not rewrite it: name no other slowest or slower step as the customer's slowdown, no
       cause where it says "cause not established", "not known" or "no single part explains it", and no slowdown where it
       says there is no clear one (smaller changes are only "within the limits of the statement"). If you see evidence

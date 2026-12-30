@@ -34,8 +34,10 @@ export interface Side {
   why?: "range" | "background" | "failed" | "not run";
   /** Several journeys (k6 browser users) only. */
   slowest_ms?: number | null;
-  /** Several journeys, and the median is only known as a range: it was at least this. */
+  /** Only a range is known: the median was at least, and at most, this (Infinity: no upper end); the longest any journey can have taken. */
   least_ms?: number;
+  most_ms?: number;
+  longest_ms?: number;
 }
 
 export interface BaselineRow {
@@ -83,7 +85,7 @@ function side(steps: ObservationStep[], fmt: Fmt): Side {
     return { ...none, text, why: "background", background_ms: Math.max(...ran.map(mostMs)) };
   }
   // One sample without an exact time makes the whole set a range: leaving it out would favour the others.
-  if (ran.some(stepRange)) return { ...none, why: "range", text: spread(ran, fmt), app: "unknown" };
+  if (ran.some(stepRange)) return { ...none, why: "range", text: spread(ran, fmt), app: "unknown", least_ms: median(ran.map(leastMs)), most_ms: median(ran.map(mostMs)), longest_ms: Math.max(...ran.map(mostMs)) };
   const mid = middle([...ran].sort((a, b) => a.duration_ms! - b.duration_ms!));
   const ms = mean(mid.map((s) => s.duration_ms!));
   const parts = ran.some((s) => s.app_api_ms === undefined) ? null : { app: mean(mid.map((s) => s.app_api_ms!)), third: mean(mid.map((s) => s.third_party_ms!)), other: mean(mid.map((s) => s.other_ms!)) };
@@ -108,7 +110,7 @@ export function manySide(steps: ObservationStep[], fmt: Fmt): Side {
   const more = [failed ? `${failed} more failed` : "", hidden ? `${hidden} more in the background` : ""].filter(Boolean).map((t) => `, ${t}`).join("");
   const text = `${between(least, most)} (${good.length === 1 ? "single sample" : `slowest ${between(Math.max(...low), Math.max(...high))}, ${good.length} journeys`}${more})`;
   const slowest_ms = Math.max(...low) === Math.max(...high) ? Math.max(...low) : null;
-  if (least !== most) return { ...none, text, app: "unknown", why: "range", slowest_ms, least_ms: least };
+  if (least !== most) return { ...none, text, app: "unknown", why: "range", slowest_ms, least_ms: least, most_ms: most, longest_ms: Math.max(...high) };
   const mid = middle([...good].sort((a, b) => leastMs(a) - leastMs(b)));
   const parts = mid.some((s) => stepRange(s) || s.app_api_ms === undefined) ? null : { app: mean(mid.map((s) => s.app_api_ms!)), third: mean(mid.map((s) => s.third_party_ms!)), other: mean(mid.map((s) => s.other_ms!)) };
   return { ms: least, text, app: !parts ? "unknown" : least < MIN_SPLIT_MS ? "too short" : fmt(parts.app), samples: good.length, parts, slowest_ms };

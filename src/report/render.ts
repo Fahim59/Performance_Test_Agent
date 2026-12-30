@@ -8,7 +8,7 @@ import { serverText } from "../chrome/split.js";
 import { BASELINE_HEAD, baselineCells, baselineGroups, baselineNotes, takenAt } from "./baseline.js";
 import { browserUserNotes, firstVisitTexts, machineText, stepRows, visitorText, vitalsText } from "./browser.js";
 import { PHASE_HEAD, PHASE_NOTE, phaseRows } from "./phases.js";
-import { STATEMENT_TITLE, customerStatement } from "./statement.js";
+import { STATEMENT_TITLE, statement } from "./statement.js";
 import { renderTechnicalHtml } from "./technical.js";
 
 const table = (head: string[], rows: (string | number | null | undefined)[][]) =>
@@ -155,7 +155,7 @@ export function renderMarkdown(d: ReportData): string {
     ? table(["Check", "Count (sampled)", "Example evidence"], d.failed_samples.map((f) => [f.check, f.count, JSON.stringify(f.example).slice(0, 200)]))
     : "_none_";
 
-  const fv = finalVerdict(d);
+  const fv = finalVerdict(d), answer = statement(d);
   const vars: Record<string, string> = {
     journey: d.journey,
     test_type: d.test_type,
@@ -169,7 +169,8 @@ export function renderMarkdown(d: ReportData): string {
     generated_at: takenAt(new Date().toISOString(), "medium"),
     verdict: fv.verdict,
     verdict_note: fv.downgraded ? ` (the automatic checks gave ${fv.mechanical}; the investigation lowered it: ${fv.why})` : "",
-    customer_statement: `**${STATEMENT_TITLE}** ${customerStatement(d)}`,
+    // Two spaces at the end of a line: a line break in Markdown. In italics: the small grey line.
+    customer_statement: [`**${STATEMENT_TITLE}**`, ...answer.lines, ...(answer.small ? [`*${answer.small}*`] : [])].join("  \n> "),
     observation_sentence: observationSentence(d),
     load_table: loadTable,
     load_model: d.load_model,
