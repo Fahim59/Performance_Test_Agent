@@ -190,6 +190,7 @@ own names. Use letters, digits, `_` and `-` for the project, and lowercase lette
    | Line | What to write |
    |---|---|
    | `name` | `shop`, the same as the file name |
+   | `type` | `dev`, `staging` or `test`. Ask the owner of the website. `production` is always refused |
    | `base_url` | the address of the website |
    | `health_check` | a page that answers without a login, and the status it answers with |
    | `max_journeys_per_minute` | the safety cap. Ask the owner of the website; `120` is only an example |
@@ -227,6 +228,7 @@ This example is the Acme file:
 2. Fill it in:
    ```yaml
    name: acme
+   type: dev                      # dev, staging or test; production is always refused
    base_url: https://<acme-frontend>
    health_check:                  # the tool runs every check before every test
      - name: frontend
@@ -243,6 +245,10 @@ This example is the Acme file:
      API_BASE_URL: https://<acme-backend>
    # source_repo: [C:/code/shop-backend, C:/code/shop-frontend]   # optional, see Step 3
    ```
+
+**`type` is required.** Without it, or with `production`, the tool stops before it opens the site or sends load: `validate`,
+`precheck`, `baseline`, `run`, `validate-journey` and `chrome-dry-run` all refuse. The tool never guesses it from the address and
+cannot check that it is true, so ask the owner. Environment files from before this rule need the line added by hand, and then a new precheck.
 
 **Why two health checks?** Acme's frontend and backend run on different hosts. A single-page app
 answers 200 for every page, even when its backend is down, so the backend is checked too: `url` uses the
@@ -261,6 +267,9 @@ Every check must pass, or nothing starts.
   PERF_PASSWORD=...
   ```
 - `.env` is never committed to git, like everything in `projects/`.
+- k6 gets only the variables named in `required_env_vars` and `variables`, `K6_*` and proxy settings, and what k6 and Chrome need
+  from the system. A variable that `k6.js` reads as `__ENV.<NAME>` but that is not named here is empty.
+- What is stored where, and what Claude gets to see: [SECURITY.md](SECURITY.md).
 
 Agree `max_journeys_per_minute` with whoever owns the environment (Acme dev: 100). On public demo sites, keep it small.
 
@@ -921,7 +930,8 @@ Follow [section 2.2](#22-new-project-from-start-to-first-report).
 ### 14.2 Project data stays out of git
 
 Git ignores the whole `projects/` folder: it holds your system's addresses, test data and reports. It exists only on
-your computer, so back it up yourself, for example in a synced private folder.
+your computer, so back it up yourself. The folder also holds the passwords (`.env`): read [SECURITY.md](SECURITY.md) before you put it
+in a synced folder.
 
 ### 14.3 Update or fix the tool
 
@@ -956,6 +966,9 @@ The repository forces LF line endings (`.gitattributes`). Do not change this. On
 | `peak rate 120/min exceeds environment cap max_journeys_per_minute=100` | load too high for this site | lower the load, or ask the environment owner to raise the cap |
 | `... = about 120 journeys/min, above the environment cap` | users test too high for the cap | lower `users`, or set `expected_journey_seconds` to the real journey time |
 | `missing: PERF_PASSWORD (set in shell or .env)` | secret not set | add it to `.env` |
+| `type: the type of this environment is missing` | the environment file does not say what kind of site it is | add `type: dev`, `staging` or `test` to `environments/<site>.yaml`; ask the owner |
+| `type: this is a production environment` | the tool never tests production | use a dev, staging or test copy of the site |
+| a value from `__ENV.<NAME>` is empty in `k6.js` | the name is not in the environment file | add it to `required_env_vars` (secret) or `variables` |
 | `environment reachable ... failed` | site down or wrong `base_url` | check the site and `environments/<site>.yaml` |
 | `not approved by a human yet` | Step 1 not approved | run `/discover_journey` and approve |
 | `never validated: run journey preparation` | Step 2 not done | run `/prepare_journey <journey> --project <project>` |
@@ -981,6 +994,7 @@ The repository forces LF line endings (`.gitattributes`). Do not change this. On
 - No automatic retries or self-fixing during a test.
 - No load and no Chrome when a precheck fails.
 - The environment safety cap is always enforced.
+- An environment without a `type`, or with `type: production`, is refused.
 - Secrets stay in `.env`, never in YAML files.
 - Release, risk and rerun decisions belong to you.
 

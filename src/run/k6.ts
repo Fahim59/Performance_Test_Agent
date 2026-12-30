@@ -6,9 +6,26 @@ import { cleanOutput, redactor } from "../../lib/browser-core.js";
 import { secretNames, type Environment } from "../schema/environment.js";
 import type { K6Options } from "../mapping/k6.js";
 
+/** What k6 and Chrome need from the shell on Windows, macOS and Linux: programs, folders, screen, language, certificates, proxy. */
+const SYSTEM = new Set(
+  ("PATH PATHEXT SYSTEMROOT WINDIR SYSTEMDRIVE COMSPEC OS PROCESSOR_ARCHITECTURE NUMBER_OF_PROCESSORS TEMP TMP TMPDIR " +
+    "USERPROFILE HOMEDRIVE HOMEPATH USERNAME APPDATA LOCALAPPDATA PROGRAMDATA PROGRAMFILES PROGRAMFILES(X86) PROGRAMW6432 " +
+    "HOME USER LOGNAME SHELL LANG LANGUAGE TZ DISPLAY WAYLAND_DISPLAY XAUTHORITY DBUS_SESSION_BUS_ADDRESS LD_LIBRARY_PATH " +
+    "FONTCONFIG_FILE FONTCONFIG_PATH SSL_CERT_FILE SSL_CERT_DIR HTTP_PROXY HTTPS_PROXY NO_PROXY ALL_PROXY").split(" "),
+);
+
+/**
+ * The part of the shell's environment that k6 may see: a journey script can read and send every variable it gets, so
+ * other passwords and tokens of the user stay out. Names count in any case: Windows writes `Path`, Linux `https_proxy`.
+ */
+export function k6Env(from: NodeJS.ProcessEnv, required: string[] = []): NodeJS.ProcessEnv {
+  const system = Object.entries(from).filter(([k]) => SYSTEM.has(k.toUpperCase()) || /^(K6|LC|XDG)_/i.test(k));
+  return Object.fromEntries([...system, ...required.filter((k) => from[k] !== undefined).map((k) => [k, from[k]] as const)]);
+}
+
 export function k6Available(): { ok: boolean; version?: string } {
   // One command line: Node 24+ prints a security warning for a shell with separate arguments.
-  const r = spawnSync("k6 version", { encoding: "utf8", shell: true });
+  const r = spawnSync("k6 version", { encoding: "utf8", shell: true, env: k6Env(process.env) });
   if (r.status !== 0) return { ok: false };
   return { ok: true, version: r.stdout.trim().split("\n")[0] };
 }
@@ -38,7 +55,7 @@ export interface LogEvent {
  */
 export function startK6(l: K6Launch, onLog: (e: LogEvent) => void): ChildProcess {
   const env: NodeJS.ProcessEnv = {
-    ...process.env,
+    ...k6Env(process.env, l.env.required_env_vars),
     ...l.env.variables,
     BASE_URL: l.env.base_url.replace(/\/$/, ""),
     PERF_OPTIONS: JSON.stringify(l.options),

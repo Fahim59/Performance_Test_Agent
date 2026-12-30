@@ -1,7 +1,13 @@
 // Stands in for k6 in the tests. node k6.cjs <mode> run ... --address <host:port>
-const { appendFileSync } = require("node:fs");
+const { appendFileSync, writeFileSync } = require("node:fs");
+const { dirname, join } = require("node:path");
 const { createServer, get } = require("node:http");
 const [mode, ...args] = process.argv.slice(2);
+if (mode === "env") {
+  // Beside summary.json for the load, beside the script for the browser users.
+  writeFileSync(join(dirname(process.env.PERF_SUMMARY_FILE ?? args.at(-1)), "child-env.json"), JSON.stringify(process.env));
+  process.exit(0);
+}
 const out = (e) => console.log(JSON.stringify({ level: "info", source: "console", msg: typeof e === "string" ? e : `PERF_BROWSER ${JSON.stringify(e)}` }));
 const [host, port] = args[args.indexOf("--address") + 1].split(":");
 createServer((q, r) => { q.resume(); r.end("{}"); setTimeout(() => process.exit(105), 50); }).listen(Number(port), host, () => {

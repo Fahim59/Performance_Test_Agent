@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { cleanOutput, redactor } from "../../lib/browser-core.js";
 import { secretNames, type Environment } from "../schema/environment.js";
-import { freePort, stopK6 } from "../run/k6.js";
+import { freePort, k6Env, stopK6 } from "../run/k6.js";
 import { ensureDir, paths, readJson, writeJson } from "../util/paths.js";
 import { sampleMachine, type Machine } from "./machine.js";
 import type { Start } from "./pace.js";
@@ -95,8 +95,8 @@ export const sizeText = (kb: number): string => (kb >= 1000 ? `${(kb / 1024).toF
 export const VISIT_MAX_S = 160;
 
 /** The user's k6 settings must not reach this process: they could point it to a running Chrome or write raw metrics. */
-export function browserEnv(from: NodeJS.ProcessEnv, profileDir: string): NodeJS.ProcessEnv {
-  const kept = Object.entries(from).filter(([k]) => !/^K6_/i.test(k) || k.toUpperCase() === "K6_BROWSER_EXECUTABLE_PATH");
+export function browserEnv(from: NodeJS.ProcessEnv, profileDir: string, required: string[] = []): NodeJS.ProcessEnv {
+  const kept = Object.entries(k6Env(from, required)).filter(([k]) => !/^K6_/i.test(k) || k.toUpperCase() === "K6_BROWSER_EXECUTABLE_PATH");
   return { ...Object.fromEntries(kept), K6_NO_USAGE_REPORT: "true", K6_BROWSER_HEADLESS: "true", TEMP: profileDir, TMP: profileDir, TMPDIR: profileDir };
 }
 
@@ -145,7 +145,7 @@ export async function startBrowserUsers(o: BrowserUsersOptions): Promise<Browser
   const port = await freePort();
   const [bin, ...pre] = o.command ?? ["k6"];
   const child = spawn(bin, [...pre, "run", "--quiet", "--no-color", "--log-format=json", "--address", `127.0.0.1:${port}`, file("browser.k6.js")], {
-    env: { ...browserEnv(process.env, profileDir), ...variables, PERF_BROWSER: JSON.stringify(config) },
+    env: { ...browserEnv(process.env, profileDir, o.env.required_env_vars), ...variables, PERF_BROWSER: JSON.stringify(config) },
     stdio: ["ignore", "pipe", "pipe"],
     windowsHide: true,
   });

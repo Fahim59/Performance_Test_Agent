@@ -2,11 +2,11 @@ import { Environment, healthCheckUrl, secretNames } from "../src/schema/environm
 import { validationStatus, precheckInputs, staleInputs } from "../src/precheck.js";
 import type { ValidationVerdict } from "../src/run/smoke.js";
 import { afterAll, describe, it, expect } from "vitest";
-import { readFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync, existsSync, readdirSync, utimesSync } from "node:fs";
+import { readFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync, existsSync, readdirSync, utimesSync, cpSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { EventEmitter } from "node:events";
 import { join, resolve } from "node:path";
 import { paths, useProject, initProject, projectContents, removeProject, projectFile, projectRoot, readJson } from "../src/util/paths.js";
@@ -35,7 +35,7 @@ import { latencies, secs, thresholdRow, renderSummaryHtml, splitCells, callCells
 import { renderTechnicalHtml } from "../src/report/technical.js";
 import { observationSentence, renderMarkdown } from "../src/report/render.js";
 import { phaseResults, phaseRows } from "../src/report/phases.js";
-import { k6Available, parseLogLine, startK6, stopK6, freePort } from "../src/run/k6.js";
+import { k6Available, k6Env, parseLogLine, startK6, stopK6, freePort } from "../src/run/k6.js";
 import { buildChromePlan } from "../src/chrome/plan.js";
 import { appHosts, serverText } from "../src/chrome/split.js";
 import { PAGE_PROPERTY, installJs } from "../src/chrome/page.js";
@@ -146,7 +146,7 @@ describe("defaults", () => {
     expect(p.virtual_users).toEqual({ expected_journey_seconds: 5 });
     expect(p.browser_observation).toEqual({ enabled: true, driver: "claude_in_chrome", browser_users: 3, journeys_per_phase: 1, baseline_journeys: 1, max_wait_for_result: 30, max_steps: 20, settle: 30, slow_without_load: { step_seconds: 1, page_seconds: 2.5 } });
     expect(p.live_summary_every).toBe(30);
-    const e = Environment.parse({ name: "e", base_url: "https://x.test", max_journeys_per_minute: 1 });
+    const e = Environment.parse({ name: "e", type: "test", base_url: "https://x.test", max_journeys_per_minute: 1 });
     expect(e.health_check).toEqual([{ path: "/", expect_status: 200, timeout_seconds: 10 }]);
   });
 });
@@ -1315,7 +1315,7 @@ describe("failure screenshot", () => {
 });
 
 describe("environment health checks", () => {
-  const env = (hc: unknown) => Environment.safeParse({ name: "e", base_url: "https://web.test/", max_journeys_per_minute: 10, variables: { API_BASE_URL: "https://api.test" }, health_check: hc });
+  const env = (hc: unknown) => Environment.safeParse({ name: "e", type: "test", base_url: "https://web.test/", max_journeys_per_minute: 10, variables: { API_BASE_URL: "https://api.test" }, health_check: hc });
 
   it("a single check stays valid and becomes a list", () => {
     const r = env({ path: "/login" });
@@ -1803,9 +1803,87 @@ describe("login without stopRun", () => {
   it("does not warn when nothing logs in", () => expect(warn("j.request('GET', '/api/products', null, { step: 'search' });")).toEqual([]));
 });
 
+describe("environment type", () => {
+  const yaml = (type: string) => `name: e\n${type}base_url: http://127.0.0.1:9\nmax_journeys_per_minute: 100\n`;
+  const check = (type: string) => { const r = validateYamlText(yaml(type), Environment); return r.ok ? "ok" : r.errors.map((e) => `${e.path}: ${e.message}`).join("\n"); };
+  it("dev, staging and test are allowed", () => {
+    for (const t of ["dev", "staging", "test"]) expect(check(`type: ${t}\n`)).toBe("ok");
+  });
+  it("production is refused, a missing or unknown type says what to add", () => {
+    expect(check("type: production\n")).toMatch(/^type: .*production.*refuse/);
+    expect(check("")).toMatch(/^type: .*missing.*add a line "type: <value>".*dev, staging, test/);
+    for (const t of ["prod", "Production", "live", '""']) expect(check(`type: ${t}\n`)).toMatch(/^type: .*dev, staging, test/);
+  });
+  it("the template names no type for the human: it must be filled in", () => {
+    const r = validateYamlText(readFileSync("templates/environment.yaml", "utf8"), Environment);
+    expect(r.ok ? [] : r.errors.map((e) => e.path)).toEqual(["type"]);
+  });
+
+  // The real commands, in a copy of the tool with a project of its own. Nothing listens on the address.
+  it("precheck, validate-journey, run, baseline and chrome-dry-run stop before they send or write anything", () => {
+    const dir = tempDir("perf-cli-");
+    for (const d of ["src", "lib", "templates", "package.json", "tsconfig.json"]) cpSync(d, join(dir, d), { recursive: true });
+    symlinkSync(resolve("node_modules"), join(dir, "node_modules"), "junction");
+    const put = (f: string, text: string) => { const at = join(dir, "projects", "p", f); mkdirSync(join(at, ".."), { recursive: true }); writeFileSync(at, text); };
+    put("journeys/j/k6.js", "// k6");
+    put("journeys/j/journey.yaml", "name: j\ntitle: t\nuser_story: s\ndefault_environment: e\nstart: { path: /, description: d }\nend: { description: d }\nsuccess_condition: { business: b, ui: u, api: a }\nactions: [{ id: a, name: a, kind: measured }]\napproval: { approved_by: h, approved_at: '2026-01-01', approved_items: [start, end, success_condition] }\n");
+    put("profiles/j/load.yaml", "test_type: load\njourney: j\nenvironment: e\nload: { journeys_per_minute: 30, duration: 5m }\nbrowser_observation: { enabled: false }\nthresholds: { response_time: { p95_ms: 800 }, business_success_rate_percent: 99 }\n");
+    const perf = (...a: string[]) => { const r = spawnSync(process.execPath, ["--import", "tsx", "src/cli.ts", ...a, "--project", "p"], { cwd: dir, encoding: "utf8" }); return { code: r.status, text: r.stdout + r.stderr }; };
+    for (const [type, message] of [["", /type: .*missing.*add a line/], ["type: production\n", /type: .*production.*refuse/]] as const) {
+      put("environments/e.yaml", yaml(type));
+      for (const a of [["precheck", "profiles/j/load.yaml"], ["validate-journey", "j"], ["run", "profiles/j/load.yaml", "--run-id", "r"], ["baseline", "profiles/j/load.yaml", "--run-id", "r"], ["chrome-dry-run", "j"]]) {
+        const r = perf(...a);
+        expect(r.text, a[0]).toMatch(message);
+        expect(r.code, a[0]).toBe(2);
+      }
+    }
+    expect(existsSync(join(dir, "projects", "p", "runs"))).toBe(false);
+  }, PROCESS_MS * 3);
+});
+
+describe("what k6 gets from the shell", () => {
+  const shell = {
+    Path: "p", SystemRoot: "w", LOCALAPPDATA: "l", "ProgramFiles(x86)": "x", HOME: "h", DISPLAY: ":0", LC_ALL: "C", XDG_RUNTIME_DIR: "r", TMPDIR: "t", SSL_CERT_FILE: "c",
+    https_proxy: "http://proxy", NO_PROXY: "localhost", K6_DNS: "ttl=0", PERF_PASSWORD: "pw",
+    AWS_SECRET_ACCESS_KEY: "aws", GITHUB_TOKEN: "gh", ANTHROPIC_API_KEY: "key", NODE_OPTIONS: "n", npm_config_token: "npm", OTHER_PROJECT_PASSWORD: "o", PATH_TO_KEY: "k",
+  };
+  const kept = ["DISPLAY", "HOME", "K6_DNS", "LC_ALL", "LOCALAPPDATA", "NO_PROXY", "PERF_PASSWORD", "Path", "ProgramFiles(x86)", "SSL_CERT_FILE", "SystemRoot", "TMPDIR", "XDG_RUNTIME_DIR", "https_proxy"];
+  it("keeps the system, K6_*, proxy and required variables on every system, and drops the rest", () => {
+    expect(Object.keys(k6Env(shell, ["PERF_PASSWORD", "PERF_NOT_SET"])).sort()).toEqual(kept);
+  });
+
+  /** What the started process really got: the fake writes it down. */
+  const started = async (start: (dir: string) => Promise<string>) => {
+    Object.assign(process.env, { PERF_TEST_FOREIGN_TOKEN: "foreign", ENVTEST_PASSWORD: "pw-env", K6_ENVTEST: "1" });
+    try { return readJson<any>(await start(tempDir("perf-env-"))); } finally { for (const k of ["PERF_TEST_FOREIGN_TOKEN", "ENVTEST_PASSWORD", "K6_ENVTEST"]) delete process.env[k]; }
+  };
+  const environment = () => Environment.parse({ name: "e", type: "test", base_url: "https://x.test", max_journeys_per_minute: 1, required_env_vars: ["ENVTEST_PASSWORD"], variables: { API: "https://api.test" } });
+  const fake = [process.execPath, resolve("test/fakes/k6.cjs"), "env"];
+  it("the load process gets nothing else", async () => {
+    const env = await started(async (dir) => {
+      mkdirSync(join(dir, "j"));
+      const c = startK6({ script: join(dir, "j", "k6.js"), options: {} as any, env: environment(), runDir: dir, mode: "smoke", runId: "x", command: fake }, () => {});
+      await new Promise((r) => c.on("close", r));
+      return join(dir, "child-env.json");
+    });
+    expect(env).toMatchObject({ ENVTEST_PASSWORD: "pw-env", API: "https://api.test", BASE_URL: "https://x.test", PERF_MODE: "smoke", K6_ENVTEST: "1" });
+    expect(env).not.toHaveProperty("PERF_TEST_FOREIGN_TOKEN");
+  }, PROCESS_MS);
+  it("the browser users' process gets nothing else, and still none of the user's K6_* settings", async () => {
+    const env = await started(async () => {
+      const u = await startBrowserUsers({ folder: "env-users", journey: "j", env: environment(), users: 1, phase: "steady", max_s: 5, command: fake });
+      await u.done;
+      return paths.runFile("env-users", "child-env.json");
+    });
+    expect(env).toMatchObject({ ENVTEST_PASSWORD: "pw-env", API: "https://api.test", BASE_URL: "https://x.test", PERF_BROWSER: expect.any(String), K6_BROWSER_HEADLESS: "true" });
+    expect(env).not.toHaveProperty("PERF_TEST_FOREIGN_TOKEN");
+    expect(env).not.toHaveProperty("K6_ENVTEST");
+  }, PROCESS_MS);
+});
+
 describe("environment source_repo", () => {
   it("is optional", () => {
-    const base = { name: "e", base_url: "https://x.example.com", max_journeys_per_minute: 5 };
+    const base = { name: "e", type: "test", base_url: "https://x.example.com", max_journeys_per_minute: 5 };
     expect(Environment.safeParse(base).success).toBe(true);
     expect(Environment.safeParse({ ...base, source_repo: "C:/code/app" }).success).toBe(true);
     expect(Environment.safeParse({ ...base, source_repo: ["C:/code/api", "C:/code/web"] }).success).toBe(true);
@@ -1820,7 +1898,7 @@ describe("baseline without load", () => {
   let seq = 0;
   /** Journey, profile and passed precheck on disk; `bo` replaces lines of browser_observation. */
   const setup = (bo = (y: string) => y) => {
-    put(paths.environment("blenv"), "name: blenv\nbase_url: https://x.test\nmax_journeys_per_minute: 100\n");
+    put(paths.environment("blenv"), "name: blenv\ntype: test\nbase_url: https://x.test\nmax_journeys_per_minute: 100\n");
     put(paths.journeyK6("bl"), "// k6");
     put(paths.journeyChrome("bl"), chrome());
     put(paths.journeyRecord("bl"), record);
@@ -2298,7 +2376,7 @@ describe("k6 browser users", () => {
   const chromeMd = `---\njourney: bu\nstart_url: "{{base_url}}/new"\nstop_rule: stop\nsuccess: { text: done }\nsteps:\n  - { id: fill, kind: measured, do: fill, action: type, selector: "#a", value: "{{uid}}", expect_text: a }\n  - { id: save, kind: measured, do: save, action: click, selector: "#s", expect_text: done, commits: true }\n---\n`;
   /** Journey, environment and profile on disk. `load` and `bo` replace the lines of the template. */
   const project = (o: { load?: string; bo?: string; cap?: number } = {}) => {
-    put(paths.environment("buenv"), `name: buenv\nbase_url: https://x.test\nmax_journeys_per_minute: ${o.cap ?? 120}\nrequired_env_vars: [BU_USER, BU_PASSWORD]\n`);
+    put(paths.environment("buenv"), `name: buenv\ntype: test\nbase_url: https://x.test\nmax_journeys_per_minute: ${o.cap ?? 120}\nrequired_env_vars: [BU_USER, BU_PASSWORD]\n`);
     put(paths.journeyK6("bu"), "// k6");
     put(paths.journeyChrome("bu"), chromeMd);
     put(paths.journeyLogin("bu"), LOGIN);
@@ -2488,7 +2566,7 @@ describe("k6 browser users", () => {
     expect(b.local().token).toBe("t2");
   });
   it("the first visit does the steps before the one that creates data, and nothing of that step", () => {
-    put(paths.environment("buenv"), "name: buenv\nbase_url: https://x.test\nmax_journeys_per_minute: 120\n");
+    put(paths.environment("buenv"), "name: buenv\ntype: test\nbase_url: https://x.test\nmax_journeys_per_minute: 120\n");
     const planOf = (steps: string) => { put(paths.journeyChrome("bu"), chromeMd.replace(/steps:\n[\s\S]*---\n$/, `steps:\n${steps}---\n`)); const cs = loadChromeSteps("bu"); if (!cs.ok) throw new Error(cs.report); return { visit: firstVisitPlan(buildChromePlan(cs.value, "https://x.test", 30, 20)), dry: buildChromePlan(cs.value, "https://x.test", 30, 20, { mode: "dry-run" }) }; };
     const nav = (url: string) => `  - { id: open, kind: setup, do: open, action: navigate, url: "{{base_url}}/${url}", expect_text: ready }\n`;
     const type = '  - { id: name, kind: measured, do: name, action: type, selector: "#a", value: x, expect_text: a }\n';
@@ -3346,7 +3424,7 @@ describe.skipIf(!k6Available().ok)("form controls in a real k6 browser", () => {
     try {
       const file = join(dir, "plans.json").replace(/\\/g, "/");
       writeFileSync(file, JSON.stringify(plans(`http://127.0.0.1:${(web.address() as AddressInfo).port}`)));
-      const k6 = spawn("k6", ["run", "--quiet", "--log-format=raw", "--address", `127.0.0.1:${await freePort()}`, "-e", `PLANS=${file}`, "test/fixtures/controls.k6.js"], { env: { ...process.env, K6_BROWSER_HEADLESS: "true", K6_NO_USAGE_REPORT: "true" } });
+      const k6 = spawn("k6", ["run", "--quiet", "--log-format=raw", "--address", `127.0.0.1:${await freePort()}`, "-e", `PLANS=${file}`, "test/fixtures/controls.k6.js"], { env: browserEnv(process.env, dir) });
       let log = "";
       k6.stdout.on("data", (d) => (log += d));
       k6.stderr.on("data", (d) => (log += d));
