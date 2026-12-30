@@ -26,8 +26,11 @@ export interface Side {
   app: string;
   /** Set (and ms null) when the tab was in the background in at least one journey: longest time seen. */
   background_ms?: number;
-  /** Journeys that did the step. */
+  /** Good samples of this step: journeys that did it, with a reliable time. */
   samples: number;
+  /** Several journeys only: more journeys did the step, but their time is not reliable (tab in the background), and the longest of those times. */
+  unreliable?: number;
+  unreliable_ms?: number;
   /** Where the time went, of the same journeys the median comes from, so the parts add up to it. Null when not known. */
   parts: Parts | null;
   /** Why ms is null. */
@@ -100,8 +103,9 @@ function side(steps: ObservationStep[], fmt: Fmt): Side {
 export function manySide(steps: ObservationStep[], fmt: Fmt): Side {
   const ran = steps.filter((s) => s.result !== "not_run" && !(s.result !== "ok" && TOOLING.test(s.error ?? "")));
   const good = ran.filter((s) => s.result === "ok" && !inBackground(s));
-  const failed = ran.filter((s) => s.result !== "ok").length, hidden = ran.length - good.length - failed;
-  const none = { ms: null, app: "-", samples: good.length, parts: null };
+  const failed = ran.filter((s) => s.result !== "ok").length, unsure = ran.filter((s) => s.result === "ok" && inBackground(s)), hidden = unsure.length;
+  const marked = hidden ? { unreliable: hidden, unreliable_ms: Math.max(...unsure.map(mostMs)) } : {};
+  const none = { ms: null, app: "-", samples: good.length, parts: null, ...marked };
   if (!ran.length) return { ...none, text: "-", why: "not run" };
   if (!good.length) return failed ? { ...none, text: `failed (${failed} of ${ran.length})`, why: "failed" } : { ...none, text: BACKGROUND, why: "background" };
   const low = good.map(leastMs), high = good.map(mostMs);
@@ -113,7 +117,7 @@ export function manySide(steps: ObservationStep[], fmt: Fmt): Side {
   if (least !== most) return { ...none, text, app: "unknown", why: "range", slowest_ms, least_ms: least, most_ms: most, longest_ms: Math.max(...high) };
   const mid = middle([...good].sort((a, b) => leastMs(a) - leastMs(b)));
   const parts = mid.some((s) => stepRange(s) || s.app_api_ms === undefined) ? null : { app: mean(mid.map((s) => s.app_api_ms!)), third: mean(mid.map((s) => s.third_party_ms!)), other: mean(mid.map((s) => s.other_ms!)) };
-  return { ms: least, text, app: !parts ? "unknown" : least < MIN_SPLIT_MS ? "too short" : fmt(parts.app), samples: good.length, parts, slowest_ms };
+  return { ms: least, text, app: !parts ? "unknown" : least < MIN_SPLIT_MS ? "too short" : fmt(parts.app), samples: good.length, parts, slowest_ms, ...marked };
 }
 
 const duringLoad = (s: ObservationStep) => !!s.start_phase && !!s.end_phase && s.start_phase !== "after_test" && s.end_phase !== "after_test";
@@ -185,7 +189,7 @@ export function baselineNotes(d: ReportData): string[] {
     for (const why of [busyInLoad(d), busyInBaseline(d)]) if (why) out.push(`${why[0].toUpperCase()}${why.slice(1)}. So there is no difference, no ratio and no cause.`);
     const w = unevenWaits(d);
     if (w) out.push(`Warning: the waits differed: ${waitText(w)}. Opening it again costs time that has nothing to do with the load. So no slowdown is named for third-party time.`);
-    out.push(`A slowdown is called one only with at least ${MIN_BASELINE} good journeys without load and ${MIN_LOAD} during it; with fewer it could be chance.`);
+    out.push(`A step is called slower only with at least ${MIN_BASELINE} good times of that step without load and ${MIN_LOAD} during it; with fewer it could be chance.`);
   }
   if (!groups.length) out.push("Chrome did no step during the load, so there is nothing to compare.");
   else

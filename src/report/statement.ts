@@ -1,11 +1,11 @@
 import { inBackground, leastMs, stepRange } from "../chrome/duration.js";
-import { MIN_LOAD } from "../browser/pace.js";
+import { MIN_BASELINE, MIN_LOAD } from "../browser/pace.js";
 import { SLOW_WITHOUT_LOAD } from "../schema/profile.js";
 import { baselineGroups, manySide, type BaselineRow, type Parts, type Side } from "./baseline.js";
 import { finalVerdict, finished, phaseLimitFailures, phasesOf, ranOutsideLoad, stuckAt, type Observation, type ObservationStep, type ReportData } from "./summarize.js";
 import { MIN_SPLIT_MS, human, secs } from "./summary.js";
 import { crossings, isHeld, neverCompared, phaseResults, phaseText, stuckInPhase, type PhaseResult } from "./phases.js";
-import { browserGone, busyInBaseline, busyInLoad, busyInPhase, enoughSamples, inLoadJourneys, loadSides, serverFacts, stuckCustomers, stuckText, unevenWaits, waitText } from "./browser.js";
+import { browserGone, busyInBaseline, busyInLoad, busyInPhase, couldBeSlower, didStep, enoughSamples, inLoadJourneys, loadSides, serverFacts, stuckCustomers, stuckText, unevenWaits, waitText } from "./browser.js";
 
 /**
  * The answer under the verdict: what did the customer feel, and where did the time go? Short lines, written from the data
@@ -372,20 +372,28 @@ function loadStatement(d: ReportData): Statement {
   const slower = compared.filter((r) => !r.uneven && isSlower(r.base.ms!, r.diff_ms!)).sort((a, b) => b.diff_ms! - a.diff_ms!)[0];
   const chance = (rs: typeof compared, single: string): Text => {
     if (!d.browser_users) return rs.some((r) => r.base.samples === 1 || r.load.samples === 1) && single;
-    const r = rs.find((x) => !enoughSamples(x.base.samples, x.load.samples));
-    return r && `only ${r.base.samples} good journey${r.base.samples === 1 ? "" : "s"} without load and ${r.load.samples} during it, could be chance`;
+    const few = rs.find((x) => !enoughSamples(didStep(x.base), didStep(x.load)));
+    if (few) return `only ${didStep(few.base)} good journey${didStep(few.base) === 1 ? "" : "s"} without load and ${didStep(few.load)} during it, could be chance`;
+    // Enough journeys, but too few reliable times of a step. It matters only for a step that can have been slower.
+    const r = rs.find((x) => !enoughSamples(x.base.samples, x.load.samples) && couldBeSlower(x.load));
+    return r && `only ${r.base.samples} reliable time${r.base.samples === 1 ? "" : "s"} of ${human(r.id)} without load and ${r.load.samples} during it, could be chance`;
   };
+  /** Finished journeys and reliable times are different things. Said only when a step has too few reliable times left. */
+  const unreliable = (rs: typeof compared): Text[] => !d.browser_users ? [] : ([["base", MIN_BASELINE, d.baseline!.list, "without load"], ["load", MIN_LOAD, inLoadJourneys(d), "during load"]] as const).map(([side, min, journeys, when]) => {
+    const n = new Set(rs.filter((r) => r[side].unreliable && r[side].samples < min).map((r) => r.id)).size, done = journeys.filter((o) => finished(o)).length;
+    return n > 0 && `${done === journeys.length ? `all ${done}` : `${done} of ${journeys.length}`} journeys ${when} finished; the time of ${n} step${n === 1 ? "" : "s"} was not reliable`;
+  });
   if (slower) {
     const { base, load, diff_ms } = slower;
     const grew = base.parts && load.parts ? mainPart({ app: load.parts.app - base.parts.app, third: load.parts.third - base.parts.third, other: load.parts.other - base.parts.other }, diff_ms!) : undefined;
     return answer(`${human(slower.id)} was slower during load: ${secs(load.ms)}, without load ${secs(base.ms)}`, [
       grew ? `the extra time went mainly to ${grew[0]} (+${secs(grew[1])}${grew[1] > diff_ms! ? ", while the rest got shorter" : ""})` : grew === null ? "no single part explains it" : "where the extra time went is not known",
-    ], notes, [samplesOf(slower, places(slower.phases)), chance([slower], "could be chance"), verdict === "PASS" && "the agreed limits were still met", waited], left_out);
+    ], notes, [samplesOf(slower, places(slower.phases)), ...unreliable([slower]), chance([slower], "could be chance"), verdict === "PASS" && "the agreed limits were still met", waited], left_out);
   }
 
   // 6. No clear slowdown. Say so without sounding like a pass when the test was not one.
   return answer("No clear slowdown for the customer at this load", [], [
     verdict === "FAIL" ? "the test still failed, for the reasons given in this report" : verdict === "INCONCLUSIVE" && "the test as a whole is still inconclusive, for the reasons given in this report",
     ...notes,
-  ], [chance(compared, "single sample, could be chance"), waited], left_out);
+  ], [...unreliable(compared), chance(compared, "single sample, could be chance"), waited], left_out);
 }

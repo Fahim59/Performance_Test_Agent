@@ -65,8 +65,9 @@ Small problems that are known and not fixed. As far as we know, none of them giv
   that the page only shows as text gives INCONCLUSIVE. Low.
 - If the list of processes cannot be read, the temporary profile stays in the temp folder and the report does not say so. Very low on
   Windows. On macOS the clean-up is not tested and probably does not find Chrome.
-- Now and then the first step of a journey is marked "tab was in the background" although the browser is hidden (1 of 7 in the local run).
-  That sample is left out of the median.
+- Runs made up to 2026-12-30 can have a step marked "tab was in the background" although no tab can be in front of another there: the
+  hidden Chrome had only stopped drawing for a moment. That time is left out of the median of its step. New runs look again for 1.5 s.
+- A tab that comes to the front within 1.5 s after a step ended, and whose hiding Chrome did not record, is not marked for that step. Very low.
 
 ### Stress, spike, custom and mixed tests
 

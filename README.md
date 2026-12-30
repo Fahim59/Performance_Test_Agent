@@ -692,7 +692,7 @@ browser_observation:
 
 The runner then starts hidden Chromes itself, with a temporary profile, never your own Chrome. They do the same saved steps from
 `chrome.md`, first without load and then during it. You click nothing. The report shows the median, the slowest and the number of journeys, and one
-journey that cannot finish means FAIL. It calls a step slower only with at least 3 good journeys without load and 5 during it.
+journey that cannot finish means FAIL. It calls a step slower only with at least 3 good times of that step without load and 5 during it.
 
 **When do they run?** In a load test they start when the load is reached. In stress, spike, custom and mixed tests they start with the load
 and go on through all phases until it ends. Every phase is then judged alone:

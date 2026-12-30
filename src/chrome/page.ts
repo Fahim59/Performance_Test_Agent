@@ -55,12 +55,21 @@ const VIS = `const vis = (el) => !!el && !!(el.offsetWidth || el.offsetHeight ||
 /**
  * Is the page really being drawn? A tab in the background, or in a minimised or covered window, draws about one frame
  * per second. document.visibilityState alone is not enough: while the browser tool is attached to the tab, a hidden
- * page says "visible". true: two frames came quickly; false: none did although timers ran on time; undefined: the page
- * was too busy to tell. Runs outside the timed part of a step.
+ * page says "visible". true: two frames came quickly; false: that never happened although timers ran on time; undefined:
+ * the page was too busy to tell. Runs outside the timed part of a step.
+ * One missed look proves nothing: a hidden k6 Chrome that is in front now and then draws nothing for a moment (768 ms
+ * measured). So it looks again for DRAWN_MS. Two frames of a background tab are about a second apart, never quick.
+ * A page known not to be drawn (`dark`) is believed at once, so a journey in the background loses this time only once per page.
+ * shortcut: a tab that comes to the front within DRAWN_MS after a step is not marked, unless Chrome's history shows it; note frames during the step if that matters.
  */
-const DRAWN = `const drawn = async () => { for (let i = 0; i < 3; i++) { if (document.visibilityState === 'hidden') return false; const t = performance.now();
-const v = await new Promise((r) => { requestAnimationFrame(() => requestAnimationFrame(() => r(true))); setTimeout(() => r(performance.now() - t < 300 ? false : undefined), 200); });
-if (v !== undefined) return v; } };
+const DRAWN_MS = 1500;
+const DRAWN = `let dark = false;
+const drawn = async () => { for (let from = performance.now(), missed = false;;) { if (document.visibilityState === 'hidden') { dark = true; return false; }
+const t = performance.now(), quick = () => performance.now() - t < 300;
+const v = await new Promise((r) => { requestAnimationFrame(() => requestAnimationFrame(() => r(quick() || undefined))); setTimeout(() => r(quick() ? false : undefined), 200); });
+if (v) { dark = false; return true; }
+if (v === false) missed = true;
+if (dark && missed || performance.now() - from >= ${DRAWN_MS}) { dark = missed; return missed ? false : undefined; } } };
 // Was the page hidden at any time between a and b? Chrome keeps the history, so a short change is not missed.
 const hiddenIn = (a, b) => { const off = Date.now() - performance.now(), es = performance.getEntriesByType('visibility-state');
 return document.visibilityState === 'hidden' || es.some((e, i) => e.name === 'hidden' && e.startTime + off < b && (es[i + 1] ? es[i + 1].startTime + off : Infinity) > a + 2); };`;
