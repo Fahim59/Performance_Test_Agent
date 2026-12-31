@@ -102,6 +102,21 @@ Small problems that are known and not fixed. As far as we know, none of them giv
 - Two calls to the same address at the same moment with the same status can swap their times. Low.
 - A step that could not act (for example a button that was not found) and a first visit that failed do not say what the server did. Low.
 
+## "Where to look first"
+
+- No hint when k6 had to create more users during the test, but did not reach its maximum. k6 drops one journey for each user it creates on demand.
+  With enough of them the load counts as not reached, and the rules then allow a server hint only when k6 ran out of users. The report says
+  "nothing shows that the server held it back", which is too strong when the times had clearly grown. Seen once, in the fault run "small worker
+  pool, load reached": 8 of 80 journeys were dropped, 56 users were active, 49 were ready at the start and 200 were allowed. Raising
+  `virtual_users.expected_journey_seconds` gives k6 more users from the start. Medium for a server that gets much slower than expected.
+- Runs without `k6.json` never get a hint. Runs from before the load machine was always measured get weak hints only. Certain for old runs.
+- A slowdown of fewer than 25% of the requests of a call, that does not double its median, is not called slow. Medium for rare slow answers.
+- A call that is slow from the first request on, but under the p95 limit of the profile, is not noticed. Without a p95 limit only a rise counts. Low.
+- A journey with a single write call cannot tell "only writes are slow" from "this one API is slow". The hint says so.
+- Other errors, such as HTTP 500 or 429, have no pattern of their own. They are listed under "No clear pattern". Medium.
+- Requests that k6 cut off when the test ended are not in its data, so the slowest ones at the very end can be missing. Low.
+- `technical.md` and `compare` do not show the hints.
+
 ## Secrets in raw files
 
 - `k6.json` can hold a token that is part of the path of an address (`/reset/<token>`), that `k6.js` puts into a request or check name, or that is in an
@@ -112,6 +127,11 @@ Small problems that are known and not fixed. As far as we know, none of them giv
   secret. No text of the runs saved so far would have changed. Low.
 
 ## Not yet proven
+
+- The hints were tried in fault runs on a small local shop only, each fault once. Shown there: one slow API, all APIs slow, only writes slow,
+  growing times, HTTP 503, slow third party, a small worker pool when k6 runs out of users, and no hint for a healthy shop, also with too few
+  k6 users. Not shown: the small worker pool while the load is reached (see above), slow connecting, HTTP 502 and connection resets, and
+  completed requests that do not follow the load in tests by users. These are only covered by tests with made-up data.
 
 - The k6 browser users have run against one real app so far (sign-in, first visits, baseline and load). Other kinds of sign-in, and how their
   times compare with those of Claude in Chrome, are not proven yet.
