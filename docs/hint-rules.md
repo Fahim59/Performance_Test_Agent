@@ -5,6 +5,9 @@ look first. It never says what the cause is, and it never changes the verdict.
 
 If a rule changes after a fault run, all fault runs are repeated.
 
+Changed once, after the first ten fault runs and before the next ones: a hint may also follow when k6 dropped journeys while
+it created extra users (section 2), and a call with failed requests is never called fine (section 1).
+
 ## 1. The data
 
 - **k6 request:** one request in the raw file `k6.json`, with its timing parts, status and error code.
@@ -26,7 +29,16 @@ A call is **slow** in a phase, with at least 20 times there, when one of these i
 - at least 25% of its times are at or over the p95 limit of the profile, or
 - its median is at least 2 times its median at the start of the run, and at least 200 ms higher.
 
-A few slow outliers are therefore not called slow. A call with 20 times that is not slow is **fine**.
+A few slow outliers are therefore not called slow.
+
+A request **failed** when k6 did not expect its status: no answer, a timeout, or a status outside 200 to 399. When the journey
+tells k6 that it expects another status (`http.setResponseCallback(http.expectedStatuses(...))`), that status is not failed. A
+check in the journey alone does not tell k6, so such a status counts as failed, as it does in the error rate of the report.
+
+A measured call is **failing** in a phase when at least 5 of its requests, and at least 2% of them, failed there. A failing call can be
+slow too. Failing is no pattern of its own: it is shown next to a hint, with status and count.
+
+A call with 20 times that is neither slow nor failing is **fine**.
 
 ## 2. What is said first
 
@@ -40,14 +52,17 @@ In this order, before any hint:
 
 When the load was not reached, a server hint may follow only if all of these are true for every phase that missed it:
 
-- k6 ran out of users: it logged `Insufficient VUs`, or as many users were active as it may use;
+- k6 was short of users. Either it ran out of them: it logged `Insufficient VUs`, or as many users were active as it may use. Or
+  it dropped journeys while it created extra users: in that phase journeys were dropped, and the number of users k6 had made
+  (`vus_max`) rose above the number that was ready before the load;
 - waiting for the server is more than half of the whole request time (with opening connections);
 - the average wait per request is at least 2 times, and at least 200 ms more than, what the same calls took at the start;
 - the average time to get a connection grew by at most a quarter of that growth, and at most 10% of the requests could
   not open one;
 - the load machine was not too busy, or was not measured.
 
-Otherwise there is no server hint, and the report says which condition failed.
+Otherwise there is no server hint, and the report says which condition failed. It states what was measured. It does not
+suggest that the server was fine.
 
 ## 3. The patterns
 
@@ -99,7 +114,8 @@ found in several phases is one hint, with the numbers of the phase where it is s
 
 ### 3.6 Only writes are slow, reads are fine
 - **Minimum samples:** 20 times for at least one write call and one read call.
-- **Threshold:** every measured write call with enough times is slow, every measured read call with enough times is fine.
+- **Threshold:** every measured write call with enough times is slow, no measured read call with enough times is slow, and at least
+  one of those reads is fine.
 - **Where to look:** what happens only when data is saved.
 - **Could also be:** a slow check, mail or outside call during the save. With a single write call in the journey, it can also
   be just that one API: the two cannot be told apart, and the hint says so.
@@ -121,8 +137,9 @@ found in several phases is one hint, with the numbers of the phase where it is s
 
 ## 4. No hint
 
-- **No pattern fits:** "No clear pattern". The report then lists the slow calls and errors it did see, and which server data
-  is needed.
+- **No pattern fits:** "No clear pattern". The report then lists the slow calls it did see, and which server data is needed.
+- **Failed requests** are always listed with status, API and phase, also below hints and when no hint is allowed. This list covers
+  every phase and the setup calls too.
 - **Too few samples:** the pattern is listed as "not enough data", with the reason. It is never reported as "no problem".
 
 ## 5. Expected results of the fault runs
@@ -131,18 +148,21 @@ On a small local test shop, whose journey opens a list, saves an item, loads the
 A result is **correct** when the first hint is the expected one and every further hint is in the last column. A missing or
 different first hint, or any other further hint, is wrong. Any hint in a run without a fault is wrong.
 
-| Run | Said first | First hint | Further hints that are also true |
-|---|---|---|---|
-| No fault | - | none ("No clear pattern") | none |
-| One slow API: the search | - | 3.7, for the search call | none |
-| All APIs slow | - | 3.8 | none |
-| Writes wait on one lock | - | 3.6 | none |
-| Delay grows with time | - | 3.4 | 3.8 |
-| Small worker pool, enough k6 users | - | 3.3 | 3.4, 3.8 |
-| Small worker pool, k6 runs out of users | load not reached | 3.3 | 3.8 |
-| Every fifth answer is a 503 | - | 3.1 | none |
-| Slow third party during load | - | 3.5 | none |
-| Healthy shop, too few k6 users | load not reached | none, with the reason | none |
+| Nr | Run | Said first | First hint | Further hints that are also true | Failed requests listed |
+|---|---|---|---|---|---|
+| 1 | No fault | - | none ("No clear pattern") | none | none |
+| 2 | One slow API: the search | - | 3.7, for the search call | none | none |
+| 3 | All APIs slow | - | 3.8 | none | none |
+| 4 | Writes wait on one lock | - | 3.6 | none | none |
+| 5 | Delay grows with time | - | 3.4 | 3.8 | none |
+| 6 | Small worker pool, k6 must create extra users | load not reached | 3.3 | 3.8 | timeouts possible |
+| 7 | Small worker pool, k6 runs out of users | load not reached | 3.3 | 3.8 | timeouts possible |
+| 8 | Every fifth answer is a 503 | - | 3.1 | none | HTTP 503 |
+| 9 | Slow third party during load | - | 3.5 | none | none |
+| 10 | Healthy shop, too few k6 users | load not reached | none, with the reason | none | none |
+| 11 | Small worker pool, enough ready k6 users | - | 3.3 | 3.4, 3.8 | timeouts possible |
+| 12 | Healthy shop with a steady answer time, k6 must create extra users | load not reached | none, with the reason | none | none |
+| 13 | Slow search, and every fourth save quickly gets HTTP 500 | - | 3.7, for the search call; the save is shown as failing, not as fine | none | HTTP 500 at the save |
 
 Slow connecting (3.2) cannot be shown on a local shop: connections on one machine open at once. Pattern 3.3 for tests by
 users is not part of these runs either. Both are only covered by tests with made-up data.
