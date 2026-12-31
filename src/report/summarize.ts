@@ -3,6 +3,7 @@ import { readBaseline } from "../baseline.js";
 import type { StepSplit } from "../chrome/split.js";
 import { BACKGROUND, inBackground, leastMs, measuredText, measuredTime, stepRange, type MeasuredTime, type StepTime } from "../chrome/duration.js";
 import { customerStatement } from "./statement.js";
+import { hintsOf, readHintInput, type Hints } from "./hints.js";
 import { browserGone, browserUserNotes, browserUsersOf, busyFor, busyInLoad, busyInPhase, busyPhases, onlyTooLate, stuckCustomers, type BrowserUsersData } from "./browser.js";
 import { existsSync, readFileSync } from "node:fs";
 import { paths, readJson, writeJson } from "../util/paths.js";
@@ -115,6 +116,8 @@ export interface ReportData {
   verdict_proposal: { verdict: Verdict; reasons: string[] };
   /** For the investigation, which must agree with it. The reports write it again, with the final verdict. */
   customer_statement?: string;
+  /** "Where to look first". It only informs: the verdict never reads it. */
+  hints?: Hints;
   timeseries: Bucket[];
 }
 
@@ -226,6 +229,7 @@ export function summarize(runId: string): ReportData {
   };
   data.verdict_proposal = proposeVerdict(data);
   data.customer_statement = customerStatement(data);
+  data.hints = hintsOf(data, readHintInput(runId));
   writeJson(paths.runFile(runId, "report-data.json"), data);
   return data;
 }

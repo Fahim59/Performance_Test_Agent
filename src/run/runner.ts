@@ -295,7 +295,7 @@ export async function runTest(b: Bundle, runId: string, commands: { k6?: string[
     endedMs = Date.now();
     emit("load_not_started", { reason: noLoad });
   } else if (!stopRequested) {
-    machine = k6Browser ? sampleMachine() : null;
+    machine = sampleMachine();
     const apiPort = await freePort();
     const child = startK6({ script, options, env: b.env, runDir: dir, mode: "load", runId, apiPort, command: commands.k6 }, onLog);
     child.on("close", (c) => {
