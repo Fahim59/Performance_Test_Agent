@@ -5,6 +5,7 @@ import { loadYamlLoose } from "../validate.js";
 import { BUCKET_S } from "../run/stats.js";
 import { isEvaluated } from "../run/runner.js";
 import { BACKGROUND, inBackground, leastMs, measuredText, stepRange, stepTime } from "../chrome/duration.js";
+import { hintsHtml } from "./hints.js";
 import { browserUserNotes, firstVisitTexts, machineText, stepRows, stuckCustomers, visitorText, vitalsText } from "./browser.js";
 import { PHASE_HEAD, PHASE_NOTE, phaseResults, phaseRows } from "./phases.js";
 import { statementHtml } from "./statement.js";
@@ -264,6 +265,7 @@ export function renderSummaryHtml(d: ReportData): string {
 <h2>Did the system pass?</h2>
 <table><thead><tr><th>What we checked</th><th>Goal</th><th>Result</th><th></th></tr></thead><tbody>${rows.join("")}</tbody></table>
 <p class="note">Example: “95% of requests under ${secs(p95)}” means only about 1 in 20 requests took longer than that.</p>
+${hintsHtml(d.hints, esc)}
 <h2>How fast was it over time?</h2>${charts}
 <h2>What a real user experienced</h2>${real}
 <h2>Good to know</h2><ul>${good.map((g) => `<li>${g}</li>`).join("")}</ul>

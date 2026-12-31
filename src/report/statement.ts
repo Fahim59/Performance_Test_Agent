@@ -45,7 +45,7 @@ const answer = (result: string, where: Text[], more: Text[], small: Text[] = [],
   ({ lines: kept([result, kept(where).join("; "), ...more]).map(sentence), small: kept(small).map(sentence).join(" "), left_out });
 
 /** The one part that makes up at least PART_MIN_PERCENT of the whole; null when none does, or more than one. */
-function mainPart(p: Parts, whole: number): [string, number] | null {
+export function mainPart(p: Parts, whole: number): [string, number] | null {
   const big = PART_NAMES.filter(([k]) => p[k] * 100 >= whole * PART_MIN_PERCENT);
   return big.length === 1 ? [big[0][1], p[big[0][0]]] : null;
 }

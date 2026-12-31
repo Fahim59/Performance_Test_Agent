@@ -11,6 +11,7 @@ import { BASELINE_HEAD, baselineCells, baselineGroups, baselineNotes, takenAt } 
 import { PHASE_HEAD, PHASE_NOTE, phaseRows } from "./phases.js";
 import { STATEMENT_LIMITS, slowWithoutLoad, statement, statementHtml } from "./statement.js";
 import { observationSentence } from "./render.js";
+import { hintsHtml } from "./hints.js";
 import { browserUserNotes, firstVisitTexts, machineText, stepRows, visitorText, vitalsText } from "./browser.js";
 
 /**
@@ -155,6 +156,7 @@ export function renderTechnicalHtml(d: ReportData): string {
 <div class="banner" style="--c:${pal.c};--bg:${pal.bg};--bd:${pal.bd}"><b class="t">${pal.i} Proposed verdict: ${pal.t}</b><br>${observationSentence(d).replace(/\*\*(.+?)\*\*/g, "<b>$1</b>")} ${fv.downgraded ? ` The automatic checks gave <b>${fv.mechanical}</b>; the investigation (section 5) lowered it.` : ""} Release, risk and rerun decisions stay with the human reviewer (see section 6).${why ? `<br><b>${v === "PASS" ? "Note" : "Why"}:</b> ${esc(why)}` : ""}</div>
 <div class="plain">${statementHtml(d, esc)}<br><span class="note">${esc(STATEMENT_LIMITS)}</span></div>
 <div class="cards">${cards.map(([b, l, bad]) => `<div class="card"><div class="big${bad ? " bad" : ""}">${esc(b)}</div><div class="lbl">${esc(l)}</div></div>`).join("")}</div>
+${hintsHtml(d.hints, esc)}
 <h2>Test details</h2>${details}
 <ul class="toc">${toc.map(([id, t]) => `<li><a href="#${id}">${esc(t)}</a></li>`).join("")}</ul>
 <h2 id="s1">1. Was the target load achieved?</h2>${plain(`We first confirm the test really sent the planned traffic. If it had not, the speed results would not describe the system at the requested load. ${s1}`)}${loadTable}${perJourney}${loadChart}
