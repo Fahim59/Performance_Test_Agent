@@ -31,6 +31,8 @@ export interface Hints {
   /** Said before any hint: load not reached, load machine too busy or not measured. */
   first: string[];
   hints: Hint[];
+  /** Every request that failed in the whole run, with or without a hint; null when there is none. */
+  failed: string | null;
   /** Why there is no hint; null when there is one. */
   none: string | null;
   /** Patterns that could not be judged. Never the same as "no problem". */
@@ -62,6 +64,8 @@ export interface Request {
   status: number;
   code: number;
   error: string;
+  /** k6 did not expect this status. A journey can tell k6 which other statuses it expects. */
+  failed: boolean;
 }
 
 /** What hints need from a run besides the report data. */
@@ -71,6 +75,8 @@ export interface HintInput {
   ended: number[];
   /** Active k6 users over time. */
   users: { at: number; n: number }[];
+  /** Users that k6 had made over time, active or not. */
+  made: { at: number; n: number }[];
   /** Some requests in the file had no timing parts. */
   broken: boolean;
   timeline: Timeline;
@@ -114,7 +120,7 @@ export function readHintInput(runId: string): HintInput | null {
   const file = paths.runFile(runId, "k6.json"), timeline = readJson<Timeline>(paths.runFile(runId, "timeline.json"));
   if (!existsSync(file) || !timeline) return null;
   const raw: { d: any; parts: Record<string, number> }[] = [];
-  const ended: number[] = [], users: { at: number; n: number }[] = [];
+  const ended: number[] = [], users: HintInput["users"] = [], made: HintInput["made"] = [];
   let zero: number | null = readJson(paths.runFile(runId, "run-meta.json"))?.t0_ms ?? null;
   for (const line of linesOf(file)) {
     if (!line.includes('"Point"')) continue;
@@ -126,6 +132,7 @@ export function readHintInput(runId: string): HintInput | null {
     if (j.metric === "http_req_duration") raw.push({ d: j.data, parts: {} });
     else if (j.metric === "business_success") ended.push((at - zero) / 1000);
     else if (j.metric === "vus") users.push({ at: (at - zero) / 1000, n: j.data.value });
+    else if (j.metric === "vus_max") made.push({ at: (at - zero) / 1000, n: j.data.value });
     else if (PARTS[j.metric] && raw.length) {
       // k6 writes all parts of one request right after its duration.
       const last = raw[raw.length - 1];
@@ -134,13 +141,14 @@ export function readHintInput(runId: string): HintInput | null {
   }
   const whole = raw.filter((r) => Object.keys(r.parts).length === 4);
   const requests = whole.map(({ d, parts }): Request => {
-    const t = d.tags ?? {}, method = String(t.method ?? "GET");
+    const t = d.tags ?? {}, method = String(t.method ?? "GET"), status = Number(t.status) || 0;
     return {
       at: (Date.parse(d.time) - zero! - d.value - parts.blocked) / 1000,
       ms: d.value, blocked: parts.blocked, opening: parts.connecting + parts.tls, waiting: parts.waiting,
       api: apiName(String(t.name ?? t.url ?? ""), method), step: t.pj ? `${t.pj}: ${t.step}` : String(t.step ?? ""),
       write: !["GET", "HEAD", "OPTIONS"].includes(method), measured: t.kind === "measured",
-      status: Number(t.status) || 0, code: Number(t.error_code) || 0, error: String(t.error ?? ""),
+      status, code: Number(t.error_code) || 0, error: String(t.error ?? ""),
+      failed: t.expected_response ? t.expected_response !== "true" : status < 200 || status >= 400,
     };
   }).sort((a, b) => a.at - b.at);
   const log = paths.runFile(runId, "k6.log");
@@ -148,14 +156,15 @@ export function readHintInput(runId: string): HintInput | null {
   let no_free_users = false;
   if (existsSync(log)) for (const line of linesOf(log)) if (line.includes("Insufficient VUs")) { no_free_users = true; break; }
   return {
-    requests, ended, users, broken: raw.length - whole.length > raw.length / 100, timeline,
+    requests, ended, users, made, broken: raw.length - whole.length > raw.length / 100, timeline,
     machine: readJson(paths.runFile(runId, "machine.json")) ?? null, no_free_users,
     max_users: !timeline.parts && scenarios.length && scenarios.every((s) => s.maxVUs) ? Math.max(...scenarios.map((s) => s.maxVUs)) : null,
   };
 }
 
 const timedOut = (r: Request) => r.code === 1050 || r.status === 504;
-const reset = (r: Request) => [502, 503].includes(r.status) || [1201, 1220].includes(r.code) || (!r.status && /\bEOF\b|connection reset|forcibly closed|broken pipe/i.test(r.error));
+const reset = (r: Request) => r.failed && isReset(r);
+const isReset = (r: Request) => [502, 503].includes(r.status) || [1201, 1220].includes(r.code) || (!r.status && /\bEOF\b|connection reset|forcibly closed|broken pipe/i.test(r.error));
 const notOpened = (r: Request) => !r.status && ((r.code >= 1010 && r.code < 1050) || (r.code >= 1100 && r.code < 1200) || (r.code >= 1210 && r.code < 1220) || (r.code >= 1300 && r.code < 1400));
 /** A quick error answer would make a call look fast. A timeout is a slow request, never missing data. */
 const hasTime = (r: Request) => timedOut(r) || (r.status > 0 && r.status < 500);
@@ -173,6 +182,8 @@ interface Call {
   write: boolean;
   median: number;
   slow: boolean;
+  /** Not slow and not failing. */
+  fine: boolean;
   text: string;
 }
 
@@ -188,7 +199,7 @@ const NAMES: Record<Rule, string> = {
 const SERVER_DATA = "Server data that is needed: CPU and memory of the app server, database load, lock waits and slow queries, and the server's own time per request, all for the time of the test.";
 
 export function hintsOf(d: ReportData, input: HintInput | null): Hints {
-  const out: Hints = { first: [], hints: [], none: null, not_enough: [] };
+  const out: Hints = { first: [], hints: [], failed: null, none: null, not_enough: [] };
   const stop = (none: string): Hints => ({ ...out, none });
   const evaluated = d.load.phases.filter(isEvaluated), missed = evaluated.filter((p) => !p.reached);
   for (const p of missed) out.first.push(`The planned load was not reached in ${human(p.name)}: ${sentText(d, p)}.`);
@@ -198,6 +209,7 @@ export function hintsOf(d: ReportData, input: HintInput | null): Hints {
 
   const { requests: all, timeline: tl, machine } = input;
   const held = evaluated.filter((p) => p.target_from === p.target_to);
+  out.failed = failedText(all, tl);
   const busy = [...new Set([...held, ...missed])].filter((p) => tooBusy(machine?.phases?.[p.name] ?? machine));
   if (busy.length) {
     out.first.push(`The load machine was too busy in ${list(busy.map((p) => human(p.name)))}, so it may have made the times longer itself.`);
@@ -217,7 +229,8 @@ export function hintsOf(d: ReportData, input: HintInput | null): Hints {
     // Tests with a fixed number of journeys end before their planned time.
     const end = tl.open_ended ? Math.min(p.end_s, (all.at(-1)?.at ?? 0) + 0.001) : p.end_s;
     const requests = all.filter((r) => r.at >= p.start_s && r.at < end);
-    return { p, end, requests, calls: callsOf(requests, start, limit), when: `${human(p.name)} (${formatDuration(Math.round(p.start_s))} to ${formatDuration(Math.round(end))} after the start)` };
+    const failing = failingOf(requests);
+    return { p, end, requests, failing, calls: callsOf(requests, start, limit, failing), when: `${human(p.name)} (${formatDuration(Math.round(p.start_s))} to ${formatDuration(Math.round(end))} after the start)` };
   });
   type Ph = (typeof phases)[number];
 
@@ -243,9 +256,9 @@ export function hintsOf(d: ReportData, input: HintInput | null): Hints {
       const now = mid(opened), was = before.length >= 5 ? mid(before) : null;
       if (!(manyFailed || now >= 1000 || (was !== null && rose(now, was))) || calls.some((c) => c.slow)) return no;
       return {
-        state: "hit", strength: now + failed, title: "Opening a connection is slow, but the server answers normally",
+        state: "hit", strength: now + failed, title: "Opening a connection is slow, but waiting for the server is not",
         look: "The network path, the TLS end point and the limit for new connections.",
-        evidence: `${when}: ${opened.length} new connections took ${secs(now)} each (median)${was === null ? "" : `, ${secs(was)} at the start of the run`}${failed ? `, and ${failed} could not be opened` : ""}. The calls themselves were fine: ${calls.map((c) => c.text).join("; ") || "no call has enough times"}.`,
+        evidence: `${when}: ${opened.length} new connections took ${secs(now)} each (median)${was === null ? "" : `, ${secs(was)} at the start of the run`}${failed ? `, and ${failed} could not be opened` : ""}. No measured call was slow: ${calls.map((c) => c.text).join("; ") || "no call has enough times"}.`,
         could_be: "the network of the load machine, DNS, a proxy or VPN.",
         confirm: "connection counts at the load balancer, TLS and accept-queue metrics, the same test from another network.",
       };
@@ -315,21 +328,21 @@ export function hintsOf(d: ReportData, input: HintInput | null): Hints {
     writes: ({ calls, when }) => {
       const writes = calls.filter((c) => c.write), reads = calls.filter((c) => !c.write);
       if (!writes.length || !reads.length) return few(`it needs a write and a read with ${MIN_SAMPLES} times each`);
-      if (!writes.every((c) => c.slow) || reads.some((c) => c.slow)) return no;
+      if (!writes.every((c) => c.slow) || reads.some((c) => c.slow) || !reads.some((c) => c.fine)) return no;
       const single = new Set(writes.map((c) => c.api)).size === 1;
       return {
-        state: "hit", strength: worst(writes), title: "Only writes are slow, reads are fine", look: `What happens only when data is saved (${list([...new Set(writes.map((c) => c.api))])}).`,
-        evidence: `${when}: slow: ${writes.map((c) => c.text).join("; ")}. Fine: ${reads.map((c) => c.text).join("; ")}.`,
+        state: "hit", strength: worst(writes), title: "Only writes are slow", look: `What happens only when data is saved (${list([...new Set(writes.map((c) => c.api))])}).`,
+        evidence: `${when}: slow: ${writes.map((c) => c.text).join("; ")}. Fine: ${reads.filter((c) => c.fine).map((c) => c.text).join("; ")}.`,
         could_be: `a slow check, mail or outside call during the save${single ? "; or just this one API, because the journey has only one write call" : ""}.`,
         confirm: "database lock waits, slow write statements, index and disk times, calls made during a save.",
       };
     },
     one_api: (x) => {
-      const { calls, when } = x, slow = calls.filter((c) => c.slow), fine = calls.filter((c) => !c.slow);
+      const { calls, when } = x, slow = calls.filter((c) => c.slow), fine = calls.filter((c) => c.fine);
       if (calls.length < 2) return few(`it needs two measured calls with ${MIN_SAMPLES} times each`);
       if (new Set(slow.map((c) => c.api)).size !== 1 || !fine.length || rules.writes(x).state === "hit") return no;
       return {
-        state: "hit", strength: worst(slow), title: "One API is slow, the others are fine", look: `The code and the queries of ${list(slow.map((c) => c.name))}.`,
+        state: "hit", strength: worst(slow), title: "One API is slow, the others are not", look: `The code and the queries of ${list(slow.map((c) => c.name))}.`,
         evidence: `${when}: slow: ${slow.map((c) => c.text).join("; ")}. Fine: ${fine.map((c) => c.text).join("; ")}.`,
         could_be: "larger answers or special test data for that call, a service that only this API uses.",
         confirm: "server traces and slow queries for that API, answer size, the same call by hand with the same data.",
@@ -352,16 +365,16 @@ export function hintsOf(d: ReportData, input: HintInput | null): Hints {
     const hits = found.flatMap(({ x, f }) => (f.state === "hit" ? [{ x, f }] : [])).sort((a, b) => b.f.strength - a.f.strength);
     if (hits.length) {
       const { state, strength, evidence, ...text } = hits[0].f;
+      const { failing } = hits[0].x;
+      const failingText = failing.size ? ` Failing there: ${[...failing.values()].join("; ")}.` : "";
       const also = hits.slice(1).map((h) => human(h.x.p.name));
-      out.hints.push({ rule, weak: !machine, ...text, evidence: also.length ? `${evidence} The same pattern in ${list(also)}.` : evidence });
+      out.hints.push({ rule, weak: !machine, ...text, evidence: `${evidence}${failingText}${also.length ? ` The same pattern in ${list(also)}.` : ""}` });
     } else if (found.every(({ f }) => f.state === "few")) out.not_enough.push(`${NAMES[rule]} (${(found[0].f as { why: string }).why})`);
   }
   out.hints = out.hints.slice(0, MAX_HINTS);
   if (!out.hints.length) {
     const slow = phases.flatMap((x) => x.calls.filter((c) => c.slow).map((c) => `${c.text} in ${human(x.p.name)}`));
-    const failed = phases.flatMap((x) => { const bad = x.requests.filter((r) => !r.status || r.status >= 400); return bad.length ? [`${count(bad.map((r) => `${r.status ? `HTTP ${r.status}` : timedOut(r) ? "timeout" : "no answer"} at ${r.api}`))} in ${human(x.p.name)}`] : []; });
-    const seen = [slow.length && `Slow: ${slow.join("; ")}.`, failed.length && `Failed requests: ${failed.join("; ")}.`].filter(Boolean).join(" ");
-    out.none = `No clear pattern. ${seen || "No measured call with enough requests was slow, and no request failed."} ${SERVER_DATA}`;
+    out.none = `No clear pattern. ${slow.length ? `Slow: ${slow.join("; ")}.` : `No measured call with enough requests was slow${out.failed ? "" : ", and no request failed"}.`} ${SERVER_DATA}`;
   }
   return out;
 }
@@ -381,6 +394,25 @@ function grouped(rs: Request[]): Map<string, Request[]> {
   return out;
 }
 
+const failure = (r: Request) => (r.status ? `HTTP ${r.status}` : timedOut(r) ? "timeout" : "no answer");
+
+/** Measured calls with enough failed requests in a phase, also those with too few times to judge. */
+function failingOf(rs: Request[]): Map<string, string> {
+  const out = new Map<string, string>();
+  for (const [name, v] of grouped(rs.filter((r) => r.measured))) {
+    const bad = v.filter((r) => r.failed);
+    if (bad.length >= MIN_ERRORS && bad.length >= v.length * MIN_ERROR_SHARE) out.set(name, `${name}: ${count(bad.map(failure))}, ${share(bad.length, v.length)} requests`);
+  }
+  return out;
+}
+
+/** All failed requests of the run, setup calls too, by the phase in which they were sent. */
+function failedText(all: Request[], tl: Timeline): string | null {
+  const bad = all.filter((r) => r.failed), place = (r: Request) => tl.phases.find((p) => r.at >= p.start_s && r.at < p.end_s)?.name;
+  const parts = [...new Set(bad.map(place))].map((name) => `${count(bad.filter((r) => place(r) === name).map((r) => `${failure(r)} at ${r.api}`))} ${name === undefined ? "outside the planned phases" : `in ${human(name)}`}`);
+  return parts.length ? `${parts.join("; ")}.` : null;
+}
+
 /** The first requests of each call, when the run had only just begun. Calls that came too late or too rarely have none. */
 function startOf(all: Request[], tl: Timeline): Map<string, Request[]> {
   const early = grouped(all.filter((r) => r.at < tl.total_s / 4 && hasTime(r)));
@@ -388,14 +420,14 @@ function startOf(all: Request[], tl: Timeline): Map<string, Request[]> {
 }
 
 /** The measured calls of a phase with enough times to judge. */
-function callsOf(rs: Request[], start: Map<string, Request[]>, limit: number | undefined): Call[] {
+function callsOf(rs: Request[], start: Map<string, Request[]>, limit: number | undefined, failing: Map<string, string>): Call[] {
   return [...grouped(rs.filter((r) => r.measured && hasTime(r)))].filter(([, v]) => v.length >= MIN_SAMPLES).map(([name, v]) => {
     const ms = v.map((r) => r.ms), median = mid(ms), over = limit ? ms.filter((t) => t >= limit).length : 0, late = v.filter(timedOut).length;
     const first = start.get(name), was = first ? mid(first.map((r) => r.ms)) : null;
     const slow = over >= OVER_LIMIT_SHARE * v.length && over > 0 || (was !== null && rose(median, was));
     const text = `${name}: median ${secs(median)}, p95 ${secs(percentile(ms, 95))}, ${v.length} requests` +
       (slow ? `${limit ? `, ${over} over the limit of ${secs(limit)}` : ""}${late ? `, ${late} timed out` : ""}${was === null ? "" : `, ${secs(was)} at the start of the run`}, ${waitShare(v)}% of the time spent waiting for the server` : "");
-    return { name, api: v[0].api, write: v[0].write, median, slow, text };
+    return { name, api: v[0].api, write: v[0].write, median, slow, fine: !slow && !failing.has(name), text };
   });
 }
 
@@ -409,15 +441,18 @@ function sentText(d: ReportData, p: PhaseStats): string {
 function noServerHint(p: PhaseStats, input: HintInput, start: Map<string, Request[]>): string | null {
   const active = input.users.filter((u) => u.at >= p.start_s && u.at < p.end_s).reduce((m, u) => Math.max(m, u.n), 0);
   const at = human(p.name);
-  if (!input.no_free_users && !(input.max_users !== null && active >= input.max_users)) return `k6 did not run out of users in ${at}, so nothing shows that the server held it back`;
   const here = input.requests.filter((r) => r.at >= p.start_s && r.at < p.end_s);
+  const ready = input.made[0]?.n ?? 0, made = input.made.filter((u) => u.at >= p.start_s && u.at < p.end_s).reduce((m, u) => Math.max(m, u.n), 0);
+  const ranOut = input.no_free_users || (input.max_users !== null && active >= input.max_users);
+  if (!ranOut && !(p.dropped > 0 && made > ready))
+    return `k6 was not measured to be short of users in ${at}: at most ${active} were active, and it did not drop journeys while creating extra ones${here.length ? `. The average wait for the server there was ${secs(mean(here.map((r) => r.waiting)))}` : ""}`;
   if (waitShare(here) <= 50) return `waiting for the server was only ${waitShare(here)}% of the request time in ${at}`;
   const rs = here.filter((r) => hasTime(r) && start.has(callName(r)));
   if (rs.length < MIN_SAMPLES) return `there are too few requests to compare ${at} with the start of the run`;
   // The same calls in the same mix, so that a rarer call does not look like a change.
   const was = (part: (r: Request) => number) => mean(rs.map((r) => mean(start.get(callName(r))!.map(part))));
   const wait = [was((r) => r.waiting), mean(rs.map((r) => r.waiting))], open = [was((r) => r.blocked), mean(rs.map((r) => r.blocked))];
-  if (!rose(wait[1], wait[0])) return `the server answered about as fast in ${at} as at the start of the run (average wait ${secs(wait[1])}, before ${secs(wait[0])}), so k6 may simply have had too few users`;
+  if (!rose(wait[1], wait[0])) return `the average wait for the server did not rise clearly: ${secs(wait[1])} in ${at}, ${secs(wait[0])} for the same calls at the start of the run`;
   if (open[1] - open[0] > (wait[1] - wait[0]) / 4 || here.filter(notOpened).length > here.length / 10) return `opening connections became slower too in ${at}, so the network may be the reason`;
   return null;
 }
@@ -429,5 +464,6 @@ export function hintsHtml(h: Hints | undefined, esc: (s: string) => string): str
     h.first.map((t) => `<p><b>${esc(t)}</b></p>`).join("") +
     (h.none ? `<p>${esc(h.none)}</p>` : `<p class="note">Hints from fixed rules, the most specific first. They say where to look, not what the cause is, and they do not change the result.</p>`) +
     h.hints.map((x, i) => `<p><b>${i + 1}. ${esc(x.title)}</b>${x.weak ? " (weak hint: the load machine was not measured)" : ""}</p><ul>${li("Look at", x.look)}${li("Evidence", x.evidence)}${li("Could also be", x.could_be)}${li("To confirm, check", x.confirm)}</ul>`).join("") +
+    (h.failed ? `<p><b>Failed requests:</b> ${esc(h.failed)}</p>` : "") +
     (h.not_enough.length ? `<p class="note">Not enough data to judge: ${esc(h.not_enough.join("; "))}.</p>` : "");
 }

@@ -17,7 +17,7 @@ afterAll(() => rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryD
 initProject("demo", dir);
 useProject("demo", dir);
 
-type R = { ms?: number; status?: number; code?: number; error?: string; blocked?: number; opening?: number };
+type R = { ms?: number; status?: number; code?: number; error?: string; expected?: boolean; blocked?: number; opening?: number };
 /** Request `i` of a call, sent `t` seconds after the start. */
 type Answer = (t: number, i: number) => R;
 const CALLS = { list: ["GET", "/api/items", "open_list"], detail: ["GET", "/api/items/481516", "open_item"], save: ["POST", "/api/items", "save_item"], stock: ["PUT", "/api/stock", "save_item"] } as const;
@@ -36,6 +36,8 @@ interface Run {
   /** When the journey sent at `t` ends; null: it never did. */
   ends?: (t: number) => number | null;
   users?: number;
+  /** Users that k6 has made, at second `t`. */
+  made?: (t: number) => number;
   log?: string;
   machine?: any;
   raw?: boolean;
@@ -55,8 +57,8 @@ function run(o: Run = {}): ReportData {
   const events = sent.map((t, i) => ({ t, add: () => {
     point("journey_started", t, 1);
     for (const [name, answer] of calls) {
-      const [method, path, step] = CALLS[name], { ms = 20, status = 200, code = 0, error = "", blocked = 0, opening = 0 } = answer(t, i);
-      const tags = { method, name: `${method} http://shop.local${path}?q=1`, step, kind: "measured", status: String(status), ...(code ? { error_code: String(code), error } : {}) }, end = t + (blocked + ms) / 1000;
+      const [method, path, step] = CALLS[name], { ms = 20, status = 200, code = 0, error = "", expected, blocked = 0, opening = 0 } = answer(t, i);
+      const tags = { method, name: `${method} http://shop.local${path}?q=1`, step, kind: "measured", status: String(status), ...(code ? { error_code: String(code), error } : {}), ...(expected === undefined ? {} : { expected_response: String(expected) }) }, end = t + (blocked + ms) / 1000;
       for (const [m, v] of [["duration", ms], ["blocked", blocked], ["connecting", opening], ["tls_handshaking", 0], ["sending", 0], ["waiting", ms], ["receiving", 0], ["failed", status >= 200 && status < 400 ? 0 : 1]] as const) point(`http_req_${m}`, end, v, tags);
     }
     const end = o.ends ? o.ends(t) : t + 0.1;
@@ -65,6 +67,7 @@ function run(o: Run = {}): ReportData {
   events.forEach((e) => e.add());
   if (o.dropped) point("dropped_iterations", tl.total_s / 2, o.dropped);
   for (let t = 0; t < tl.total_s; t++) point("vus", t, o.users ?? (tl.unit === "users" ? (tl.phases.find((x) => t < x.end_s)?.rate_to ?? 0) : 1));
+  for (let t = 0; t < tl.total_s; t++) point("vus_max", t, o.made?.(t) ?? 10);
   mkdirSync(paths.run(id), { recursive: true });
   const write = (f: string, v: unknown) => writeFileSync(paths.runFile(id, f), typeof v === "string" ? v : JSON.stringify(v));
   write("timeline.json", { ...tl, observe_phases: [] });
@@ -127,7 +130,7 @@ describe("where to look first: the patterns", () => {
     expect(rules(run({ calls: { list: every(40, { status: 502 }), save: fine } }))).toEqual([]);
     const e500 = run({ calls: { list: fine, save: every(2, { status: 500, ms: 3 }) } });
     expect(rules(e500)).toEqual([]);
-    expect(e500.hints!.none).toContain("60x HTTP 500 at POST /api/items in Steady");
+    expect(e500.hints!.failed).toContain("60x HTTP 500 at POST /api/items in Steady");
   });
   it("slow connecting with a normal server wait; not when the server is slow too", () => {
     const opening = (ms: number): Answer => (t) => ({ blocked: t < 20 ? 50 : ms, opening: t < 20 ? 50 : ms });
@@ -154,6 +157,43 @@ describe("where to look first: the patterns", () => {
   it("at most three hints", () => {
     const d = run({ calls: { list: (t, i) => (i % 5 ? { ms: 100 + t * 50 } : { status: 503 }), save: (t) => ({ ms: 100 + t * 50 }) }, ends: (t) => (t % 2 < 1 ? t + 1 : null) });
     expect(rules(d)).toEqual(["errors", "completed", "growing"]);
+  });
+});
+
+describe("where to look first: failed requests", () => {
+  const every = (k: number, r: R): Answer => (_, i) => (i % k === 0 ? r : {});
+  it("a call that quickly fails is shown as failing with status and count, never as fine", () => {
+    for (const status of [500, 429]) {
+      const d = run({ calls: { list: fine, detail: slow(), save: every(4, { status, ms: 3 }) } });
+      expect(rules(d)).toEqual(["one_api"]);
+      const { evidence } = d.hints!.hints[0], [, calm, failing] = /Fine: (.*)\. Failing there: (.*)\.$/.exec(evidence)!;
+      expect(calm).not.toContain("Save Item");
+      expect(failing).toBe(`POST /api/items in Save Item: 30x HTTP ${status}, 30 of 120 requests`);
+      for (const html of [renderSummaryHtml(d), renderTechnicalHtml(d)]) expect(html).toContain(`<b>Failed requests:</b> 30x HTTP ${status} at POST /api/items in Steady.`);
+    }
+  });
+  it("fewer than 5, or fewer than 2%, do not make a call failing, but are listed", () => {
+    const d = run({ calls: { list: fine, detail: slow(), save: every(30, { status: 500 }) } });
+    expect(d.hints!.hints[0].evidence).toMatch(/Fine: .*Save Item/);
+    expect(d.hints!.failed).toBe("4x HTTP 500 at POST /api/items in Steady.");
+    const rate = { test_type: "load", load: { journeys_per_minute: 300, duration: "2m" } }, sent = Array.from({ length: 600 }, (_, i) => i / 5);
+    expect(run({ profile: rate, sent, calls: { list: fine, detail: slow(), save: every(100, { status: 500 }) } }).hints!.hints[0].evidence).not.toContain("Failing");
+  });
+  it("without one read that is fine there is no hint about writes", () => {
+    expect(rules(run({ calls: { list: every(4, { status: 500 }), save: slow() } }))).toEqual([]);
+  });
+  it("a status that the journey told k6 to expect is not failed", () => {
+    for (const status of [404, 503]) {
+      const d = run({ calls: { list: fine, detail: slow(), save: every(4, { status, expected: true }) } });
+      expect(d.hints!.failed).toBeNull();
+      expect(rules(d)).toEqual(["one_api"]);
+      expect(d.hints!.hints[0].evidence).toMatch(/Fine: .*Save Item/);
+    }
+  });
+  it("they are listed for every phase, also when no hint is allowed", () => {
+    const d = run({ profile: { test_type: "load", load: { journeys_per_minute: 60, duration: "2m", warmup: "30s" } }, machine: { samples: 100, cpu_avg_percent: 92, cpu_max_percent: 100, peak_share: 0.5, memory_max_percent: 50 }, calls: { list: fine, save: every(4, { status: 500 }) } });
+    expect(d.hints!.hints).toEqual([]);
+    expect(d.hints!.failed).toBe("8x HTTP 500 at POST /api/items in Warmup; 30x HTTP 500 at POST /api/items in Steady.");
   });
 });
 
@@ -215,12 +255,23 @@ describe("where to look first: missing data, a busy load machine and load that w
     expect(rules(d)).toEqual(["completed", "all_apis"]);
     expect(rules(short({ users: 3, log: '{"level":"warning","msg":"Insufficient VUs, reached 10 active VUs"}', calls: { list: waiting, save: waiting } }))).toEqual(["completed", "all_apis"]);
   });
+  it("also when k6 dropped journeys while it created extra users beyond the ready ones", () => {
+    const d = short({ users: 3, made: (t) => (t < 60 ? 5 : 9), calls: { list: waiting, save: waiting } });
+    expect(d.hints!.first[0]).toContain("not reached");
+    expect(rules(d)).toEqual(["completed", "all_apis"]);
+  });
+  it("without a hint it says only what was measured, never that the server was fine", () => {
+    for (const calls of [{ list: waiting, save: waiting }, { list: slow(900), save: slow(900) }]) expect(short({ users: 3, calls }).hints!.none).not.toMatch(/held it back|simply|fine|nothing shows/);
+  });
   it("gives no server hint, and says why, when one condition fails", () => {
     const why = (o: Run) => { const d = short(o); expect(d.hints!.hints).toEqual([]); expect(d.hints!.first[0]).toContain("not reached"); return d.hints!.none; };
-    expect(why({ users: 3, calls: { list: waiting, save: waiting } })).toContain("k6 did not run out of users");
-    expect(why({ calls: { list: slow(900), save: slow(900) } })).toContain("answered about as fast");
+    expect(why({ users: 3, calls: { list: waiting, save: waiting } })).toContain("at most 3 were active, and it did not drop journeys while creating extra ones. The average wait for the server there was 3.37 s");
+    expect(why({ calls: { list: slow(900), save: slow(900) } })).toContain("the average wait for the server did not rise clearly: 0.9 s in Steady, 0.9 s for the same calls at the start");
     expect(why({ calls: { list: (t) => ({ ms: t < 20 ? 100 : 900, blocked: t < 20 ? 10 : 2000, opening: 1 }), save: (t) => ({ ms: t < 20 ? 100 : 900, blocked: t < 20 ? 10 : 2000, opening: 1 }) } })).toContain("only 32% of the request time");
     expect(why({ calls: { list: (t) => ({ ms: t < 20 ? 100 : 2000, blocked: t < 20 ? 10 : 1500, opening: 1 }), save: (t) => ({ ms: t < 20 ? 100 : 2000, blocked: t < 20 ? 10 : 1500, opening: 1 }) } })).toContain("opening connections became slower too");
+    expect(why({ users: 3, made: (t) => (t < 60 ? 5 : 9), calls: { list: slow(900), save: slow(900) } })).toContain("did not rise clearly");
+    // Extra users without a dropped journey: nothing was lost while k6 created them.
+    expect(why({ users: 3, dropped: 0, made: (t) => (t < 60 ? 5 : 9), calls: { list: waiting, save: waiting } })).toContain("did not drop journeys while creating extra ones");
     expect(why({ machine: busy, calls: { list: waiting, save: waiting } })).toContain("too busy");
   });
 });

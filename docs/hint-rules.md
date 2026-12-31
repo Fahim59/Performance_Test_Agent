@@ -145,7 +145,7 @@ found in several phases is one hint, with the numbers of the phase where it is s
 ## 5. Expected results of the fault runs
 
 On a small local test shop, whose journey opens a list, saves an item, loads the list again and searches for the item.
-A result is **correct** when the first hint is the expected one and every further hint is in the last column. A missing or
+A result is **correct** when the first hint is the expected one and every further hint is in the column "Further hints". A missing or
 different first hint, or any other further hint, is wrong. Any hint in a run without a fault is wrong.
 
 | Nr | Run | Said first | First hint | Further hints that are also true | Failed requests listed |
